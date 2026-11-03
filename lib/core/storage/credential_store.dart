@@ -27,10 +27,21 @@ class SystemCredentialStore implements CredentialStore {
   @override
   Future<String?> read() async {
     final reference = await _storage.read(key: '$_prefix.active');
-    if (reference != 'a' && reference != 'b') return null;
-    final current = await _storage.read(key: '$_prefix.$reference');
-    if (current != null) return current;
-    return _storage.read(key: '$_prefix.${reference == 'a' ? 'b' : 'a'}');
+    // A signed-out marker must never fall back to an older slot. Other
+    // invalid or missing references can occur after an interrupted secure
+    // storage write, so probe both slots and recover an available
+    // snapshot instead of silently turning the user into a guest.
+    if (reference == 'signed_out') return null;
+    final slots = switch (reference) {
+      'a' => const ['a', 'b'],
+      'b' => const ['b', 'a'],
+      _ => const ['a', 'b'],
+    };
+    for (final slot in slots) {
+      final value = await _storage.read(key: '$_prefix.$slot');
+      if (value != null) return value;
+    }
+    return null;
   }
 
   @override

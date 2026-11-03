@@ -2353,16 +2353,18 @@ class PlaybackSession extends ChangeNotifier {
     // Capture the old progress before invalidating the source. A same-source
     // reopen during the write must advance generation instead of reusing it.
     final savedProgress = _saveProgress();
+    // Start native stop without waiting on persistence. Closing a page must
+    // silence the player immediately even if progress storage is slow, while
+    // _saveProgress has already captured the pre-stop snapshot above.
+    final stopping = engine.stop();
     _cancelCloudResume();
     media = null;
     _resolving = false;
-    await savedProgress;
+    await Future.wait([savedProgress, stopping]);
     if (generation != _generation || _disposed) return;
     contentTarget = null;
     contentTitle = null;
     error = null;
-    await engine.stop();
-    if (generation != _generation || _disposed) return;
     danmaku.replaceEvents(const []);
     _notify();
   }

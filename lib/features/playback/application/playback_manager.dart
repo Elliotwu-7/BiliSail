@@ -73,13 +73,23 @@ final class PlaybackManager {
     return operation;
   }
 
-  void release(String tabId, PlaybackSession session) {
-    if (!identical(_sessions[tabId], session)) return;
+  Future<void> release(String tabId, PlaybackSession session) {
+    if (!identical(_sessions[tabId], session)) return Future.value();
     _sessions.remove(tabId);
     if (_selectedTabId == tabId) _selectedTabId = null;
     final closing = session.close();
     _releases.add(closing);
     unawaited(closing.whenComplete(() => _releases.remove(closing)));
+    return closing;
+  }
+
+  /// Releases a tab whose page is being removed before its retained provider
+  /// scope is torn down. This keeps visual tab removal and native playback
+  /// ownership in the same lifecycle.
+  Future<void> releaseTab(String tabId) async {
+    final session = _sessions[tabId];
+    if (session == null) return;
+    await release(tabId, session);
   }
 
   Future<void> stop() async {

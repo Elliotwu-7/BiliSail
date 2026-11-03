@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:bili_player/bili_player.dart';
@@ -49,6 +50,25 @@ void main() {
     }
   }
 
+  test('x86_64 Android keeps the experimental queue disabled by default', () {
+    expect(
+      resolveVideoFrameQueueEnabled(
+        isAndroid: true,
+        isAndroidX64: true,
+        buildOverride: '',
+      ),
+      isFalse,
+    );
+    expect(
+      resolveVideoFrameQueueEnabled(
+        isAndroid: true,
+        isAndroidX64: true,
+        enabledOverride: true,
+      ),
+      isTrue,
+    );
+  });
+
   test(
     'compiled build flag reaches the engine and platform default policy',
     () async {
@@ -59,12 +79,21 @@ void main() {
           'false' => false,
           _ => isAndroid,
         };
-        expect(resolveVideoFrameQueueEnabled(isAndroid: isAndroid), expected);
+        expect(
+          resolveVideoFrameQueueEnabled(
+            isAndroid: isAndroid,
+            isAndroidX64: false,
+          ),
+          expected,
+        );
       }
       final engine = MediaKitEngine();
       expect(
         engine.experimentalVideoFrameQueue,
-        resolveVideoFrameQueueEnabled(isAndroid: Platform.isAndroid),
+        resolveVideoFrameQueueEnabled(
+          isAndroid: Platform.isAndroid,
+          isAndroidX64: Platform.isAndroid && Abi.current() == Abi.androidX64,
+        ),
       );
       await engine.dispose();
       for (final enabled in [true, false]) {

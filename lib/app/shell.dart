@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' show ViewFocusEvent, ViewFocusState;
 
 import 'package:flutter/material.dart';
@@ -44,6 +45,7 @@ typedef WorkspacePageScopeBuilder = Widget Function(
   Widget child,
 );
 typedef DragRegionBuilder = Widget Function(BuildContext context, Widget child);
+typedef PlaybackTabCloseCallback = Future<void> Function(String tabId);
 typedef WorkspaceWindowBuilder = Widget Function(
   BuildContext context, {
   required Widget child,
@@ -138,6 +140,7 @@ final class BiliAppShell extends StatefulWidget {
     this.playbackWindowBuilder,
     this.onActivateBrowser,
     this.onExitRequested,
+    this.onPlaybackTabClosed,
   });
   final ShortcutSettings shortcuts;
   final WorkspaceNavigationMode? navigationMode;
@@ -149,6 +152,7 @@ final class BiliAppShell extends StatefulWidget {
   final WorkspaceWindowBuilder? playbackWindowBuilder;
   final VoidCallback? onActivateBrowser;
   final Future<void> Function()? onExitRequested;
+  final PlaybackTabCloseCallback? onPlaybackTabClosed;
   final String location;
   final Widget child;
   final WidgetBuilder? accountBuilder;
@@ -471,6 +475,14 @@ final class _BiliAppShellState extends State<BiliAppShell>
   }
 
   void _closeTab(String id) {
+    final tab = _workspace.tabs.firstWhere(
+      (candidate) => candidate.id == id,
+      orElse: () => _workspace.active,
+    );
+    final onPlaybackTabClosed = widget.onPlaybackTabClosed;
+    if (tab.isPlayback && onPlaybackTabClosed != null) {
+      unawaited(onPlaybackTabClosed(id));
+    }
     final wasActive = id == _workspace.activeId;
     if (!_workspace.close(id)) return;
     _tabKeys.removeWhere((key, _) => key.$1 == id || key.$3 == id);

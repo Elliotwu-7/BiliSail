@@ -104,6 +104,7 @@ GoRouter createBiliRouter({
       observers: [?inputObserver?.child()],
       builder: (context, state, child) => Consumer(
         builder: (context, ref, _) {
+          final playback = ref.watch(playbackManagerProvider);
           final settings =
               ref.watch(settingsControllerProvider).value ??
               AppSettings.defaults(
@@ -144,6 +145,7 @@ GoRouter createBiliRouter({
             playbackWindowBuilder: playbackWindowBuilder,
             onActivateBrowser: onActivateBrowser,
             onExitRequested: onExitRequested,
+            onPlaybackTabClosed: playback?.releaseTab,
             pageScopeBuilder: (context, tab, child) => _WorkspacePageScope(
               tab: tab,
               observeAccount: accountBuilder != null,
@@ -250,7 +252,9 @@ final class _WorkspacePageScope extends ConsumerWidget {
         if (playback != null)
           playbackSessionProvider.overrideWith((ref) {
             final session = playback.acquire(tab.id);
-            ref.onDispose(() => playback.release(tab.id, session));
+            ref.onDispose(() {
+              unawaited(playback.release(tab.id, session));
+            });
             return session;
           }),
         feedControllerProvider.overrideWith(FeedController.new),

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 
 import 'package:media_kit/media_kit.dart' as mk;
@@ -27,6 +28,7 @@ final class MediaKitEngine
   MediaKitEngine({this.onDiagnostic, bool? experimentalVideoFrameQueue})
     : experimentalVideoFrameQueue = resolveVideoFrameQueueEnabled(
         isAndroid: Platform.isAndroid,
+        isAndroidX64: Platform.isAndroid && Abi.current() == Abi.androidX64,
         enabledOverride: experimentalVideoFrameQueue,
       ) {
     _nativeErrors = NativeErrorMonitor(
