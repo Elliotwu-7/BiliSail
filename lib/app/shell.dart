@@ -326,7 +326,12 @@ final class _BiliAppShellState extends State<BiliAppShell>
     _workspace.setSingleMode(_singlePage);
     if (widget.navigationMode != oldWidget.navigationMode) _revealActiveTab();
     if (widget.location != oldWidget.location) {
-      if (!_workspace.acceptRoute(Uri.parse(widget.location))) {
+      final playbackTabIds = _playbackTabIds;
+      final activePlaybackId = _workspace.active.isPlayback
+          ? _workspace.activeId
+          : null;
+      final location = Uri.parse(widget.location);
+      if (!_workspace.acceptRoute(location)) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
           showAppNotice(context, '最多打开 16 个标签页，请先关闭不用的标签');
@@ -334,6 +339,14 @@ final class _BiliAppShellState extends State<BiliAppShell>
         });
         return;
       }
+      _notifyPlaybackTabsClosed(
+        playbackTabIds,
+        explicitlyClosedIds:
+            WorkspaceTab(id: '', location: location).isRoot &&
+                activePlaybackId != null
+            ? {activePlaybackId}
+            : const {},
+      );
       _prunePages();
       _rememberSection(_displayTab.location, compact: _compactChannels);
       _restoreSearch();
@@ -474,6 +487,24 @@ final class _BiliAppShellState extends State<BiliAppShell>
     if (tab.id == _workspace.activeId) _commitWorkspace();
   }
 
+  Set<String> get _playbackTabIds => {
+    for (final tab in _workspace.tabs)
+      if (tab.isPlayback) tab.id,
+  };
+
+  void _notifyPlaybackTabsClosed(
+    Set<String> previousIds, {
+    Set<String> explicitlyClosedIds = const {},
+  }) {
+    final onPlaybackTabClosed = widget.onPlaybackTabClosed;
+    if (onPlaybackTabClosed == null) return;
+    final retainedIds = _playbackTabIds;
+    for (final id
+        in previousIds.difference(retainedIds).union(explicitlyClosedIds)) {
+      unawaited(onPlaybackTabClosed(id));
+    }
+  }
+
   void _closeTab(String id) {
     final tab = _workspace.tabs.firstWhere(
       (candidate) => candidate.id == id,
@@ -494,6 +525,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
 
   bool _goBack() {
     if (_goBackWithinPage()) return true;
+    final playbackTabIds = _playbackTabIds;
     if (!(_canReturnFromMessages
         ? _workspace.returnFromMessages()
         : _desktopDual
@@ -501,6 +533,7 @@ final class _BiliAppShellState extends State<BiliAppShell>
         : _workspace.goBack())) {
       return false;
     }
+    _notifyPlaybackTabsClosed(playbackTabIds);
     _prunePages();
     setState(() {});
     _commitWorkspace();
@@ -554,8 +587,10 @@ final class _BiliAppShellState extends State<BiliAppShell>
     final id = _workspace.playbackId;
     if (id == null) return;
     if (_pageBack[id]?.goBack() ?? false) return;
+    final playbackTabIds = _playbackTabIds;
     _workspace.select(id);
     if (!_workspace.goBack()) return;
+    _notifyPlaybackTabsClosed(playbackTabIds);
     _prunePages();
     setState(() {});
     _commitWorkspace();
@@ -569,7 +604,9 @@ final class _BiliAppShellState extends State<BiliAppShell>
   }
 
   void _playbackHome() {
+    final playbackTabIds = _playbackTabIds;
     _workspace.returnFromPlayback();
+    _notifyPlaybackTabsClosed(playbackTabIds);
     _prunePages();
     setState(() {});
     _commitWorkspace();

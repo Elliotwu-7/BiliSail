@@ -205,6 +205,8 @@ class PlaybackSession extends ChangeNotifier {
   int _subtitleGeneration = 0;
   bool _disposed = false;
   bool _closing = false;
+  Future<void>? _stopping;
+  int? _stoppingGeneration;
   bool _resolving = false;
   bool _desiredPlaying = true;
   ({
@@ -2315,13 +2317,39 @@ class PlaybackSession extends ChangeNotifier {
     }
   }
 
-  Future<void> stop({bool clearCheckpoints = true}) async {
-    _audioRecovery = null;
-    _nextSourceIntent = null;
+  Future<void> stop({bool clearCheckpoints = true}) {
     if (clearCheckpoints) {
       _checkpoints.clear();
       _navigationCheckpoints.clear();
     }
+    final activeStop = _stopping;
+    if (activeStop != null && _stoppingGeneration == _generation) {
+      return activeStop;
+    }
+
+    final completer = Completer<void>();
+    final operation = completer.future;
+    _stopping = operation;
+    _stoppingGeneration = _generation + 1;
+    unawaited(() async {
+      try {
+        await _performStop();
+        completer.complete();
+      } catch (error, stackTrace) {
+        completer.completeError(error, stackTrace);
+      } finally {
+        if (identical(_stopping, operation)) {
+          _stopping = null;
+          _stoppingGeneration = null;
+        }
+      }
+    }());
+    return operation;
+  }
+
+  Future<void> _performStop() async {
+    _audioRecovery = null;
+    _nextSourceIntent = null;
     _activeOwner = null;
     _openingPosition = null;
     _temporaryRateOriginal = null;

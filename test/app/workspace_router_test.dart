@@ -145,6 +145,25 @@ void main() {
         tester.view.physicalSize = const Size(390, 844);
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
+        const applicationWindow = MethodChannel('bilisail/application_window');
+        tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          applicationWindow,
+          (call) async => call.method == 'getWindowFocus'
+              ? <String, Object?>{
+                  'revision': 1,
+                  'viewId': tester.view.viewId,
+                  'active': true,
+                  'responder': true,
+                  'diagnostics': false,
+                }
+              : null,
+        );
+        addTearDown(
+          () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+            applicationWindow,
+            null,
+          ),
+        );
         final settings = _SettingsRepository(
           navigationMode: WorkspaceNavigationMode.singlePage,
         );
@@ -268,6 +287,8 @@ void main() {
           expect(identical(sessions.first, session), isTrue);
         }
         await tester.binding.handlePopRoute();
+        expect(engines, isNotEmpty);
+        expect(engines.every((engine) => engine.stops > 0), isTrue);
         await tester.pumpAndSettle();
         expect(router.routeInformationProvider.value.uri.path, '/');
         expect(find.byType(VideoScreen, skipOffstage: false), findsNothing);
@@ -284,6 +305,98 @@ void main() {
       platform: platform,
     );
   }
+
+  _workspaceTestWidgets(
+    'single page primary navigation stops playback before route scope disposal',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1200, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      const applicationWindow = MethodChannel('bilisail/application_window');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        applicationWindow,
+        (call) async => call.method == 'getWindowFocus'
+            ? <String, Object?>{
+                'revision': 1,
+                'viewId': tester.view.viewId,
+                'active': true,
+                'responder': true,
+                'diagnostics': false,
+              }
+            : null,
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          applicationWindow,
+          null,
+        ),
+      );
+      final settings = _SettingsRepository(
+        navigationMode: WorkspaceNavigationMode.singlePage,
+      );
+      final engines = <CardFakeEngine>[];
+      final manager = PlaybackManager(
+        createSession: () {
+          final engine = CardFakeEngine();
+          engines.add(engine);
+          return PlaybackSession(
+            engine: engine,
+            repository: _UnusedPlaybackRepository(),
+            progress: _UnusedProgressRepository(),
+            accountScope: () => 'guest',
+          );
+        },
+      );
+      addTearDown(manager.close);
+      final router = createBiliRouter(
+        initialLocation: '/video/BV1234567890?cid=2',
+        playerBuilder: (_, _, part) => Consumer(
+          builder: (context, ref, _) {
+            ref.watch(playbackSessionProvider);
+            return Text('正在播放 ${part.cid}');
+          },
+        ),
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            settingsRepositoryProvider.overrideWithValue(settings),
+            playbackManagerProvider.overrideWithValue(manager),
+            videoRepositoryProvider.overrideWithValue(_VideoRepository()),
+            relatedVideosProvider.overrideWith((ref, id) async => []),
+            videoTagsProvider.overrideWith((ref, id) async => []),
+            feedRepositoryProvider.overrideWithValue(_FeedRepository()),
+            homeRepositoryProvider.overrideWithValue(_HomeRepository()),
+          ],
+          child: InputTestApp.router(routerConfig: router),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(VideoScreen), findsOneWidget);
+      expect(engines, hasLength(1));
+
+      await tester.tap(
+        find.byKey(const ValueKey('workspace-nav-home')).hitTestable(),
+      );
+      await tester.pumpAndSettle();
+
+      expect(router.routeInformationProvider.value.uri.path, '/');
+      expect(find.byType(VideoScreen), findsNothing);
+      expect(engines.single.stops, greaterThan(0));
+      expect(tester.takeException(), isNull);
+
+      await tester.pumpWidget(const SizedBox());
+      final closing = manager.close();
+      for (var frame = 0; frame < 5; frame++) {
+        await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+        await tester.pump();
+      }
+      await closing;
+    },
+    platform: TargetPlatform.android,
+  );
 
   for (final mode in WorkspaceNavigationMode.values) {
     for (final platform in [TargetPlatform.android, TargetPlatform.windows]) {

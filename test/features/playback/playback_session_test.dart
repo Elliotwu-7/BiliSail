@@ -4878,6 +4878,36 @@ void main() {
   );
 
   test(
+    'stop after reopening during an earlier stop stops the latest source',
+    () async {
+      final engine = _FakeEngine();
+      final session = PlaybackSession(
+        engine: engine,
+        repository: _FakeRepository(autoResolve: true),
+        progress: _FakeProgress(),
+        accountScope: () => 'guest',
+      );
+      await session.open(_detail('one'), _part('one'));
+      final firstStopGate = Completer<void>();
+      engine.nextStop = firstStopGate;
+      final firstStop = session.stop();
+      await _flush();
+
+      await session.open(_detail('one'), _part('one'));
+      final stopsBeforeLatestStop = engine.stopCount;
+      final latestStop = session.stop();
+      await _flush();
+      expect(engine.stopCount, stopsBeforeLatestStop + 1);
+
+      firstStopGate.complete();
+      await Future.wait([firstStop, latestStop]);
+      expect(session.media, isNull);
+      expect(engine.currentSnapshot.phase, PlaybackPhase.idle);
+      await session.close();
+    },
+  );
+
+  test(
     'short video does not prefetch a segment beyond resolved duration',
     () async {
       final engine = _FakeEngine(openDuration: Duration.zero);
