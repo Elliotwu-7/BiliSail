@@ -19,7 +19,12 @@ final class WindowInputFocus with WidgetsBindingObserver {
   static const _channel = MethodChannel('bilisail/application_window');
 
   Future<void> synchronizeNativeFocusIfSupported() async {
-    if (Platform.isMacOS) await synchronizeNativeFocus();
+    // Only query the native macOS application window channel when bootstrapped
+    // via main.dart's WindowInputFocus.instance.initialize(); widget tests on
+    // macOS hosts without that native channel must not leak timeout timers.
+    if (Platform.isMacOS && _applicationLifetime) {
+      await synchronizeNativeFocus();
+    }
   }
 
   // Read keyWindow after native creation, not mainWindow or a focus request.

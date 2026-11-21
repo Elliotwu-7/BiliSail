@@ -669,6 +669,7 @@ final class _AboutSettingsContent extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final version = ref.watch(installedAppVersionProvider);
     final update = ref.watch(appUpdateControllerProvider);
+    final publishedChannel = ref.watch(publishedUpdateChannelProvider);
     final controller = ref.read(appUpdateControllerProvider.notifier);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -717,7 +718,11 @@ final class _AboutSettingsContent extends ConsumerWidget {
           label: Text(update.checking ? '正在检查更新…' : '检查更新'),
         ),
         const SizedBox(height: 8),
-        const Text('每天首次打开应用时会自动检查更新，同一版本仅自动提醒一次（不区分构建号）。'),
+        Text(
+          publishedChannel.value == false
+              ? '独立测试版不接收正式版更新，请使用同签名测试安装包覆盖升级。'
+              : '每天首次打开应用时会自动检查更新，同一版本仅自动提醒一次（不区分构建号）。',
+        ),
         if (update.message case final message?) ...[
           const SizedBox(height: 8),
           Text(message),

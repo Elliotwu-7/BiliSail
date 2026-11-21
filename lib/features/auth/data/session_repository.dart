@@ -201,6 +201,10 @@ class SessionRepository
     );
     _emit(const AuthState(status: AuthStatus.creatingQr));
     try {
+      if (credentials case final CredentialStoreAvailability availability) {
+        await availability.ensureAvailable();
+        if (generation != _generation) return;
+      }
       final device = await loadAppDevice?.call() ?? _fallbackDevice;
       if (generation != _generation) return;
       final passport = AppPassportClient(client, clock: _clock);
@@ -276,6 +280,15 @@ class SessionRepository
           AuthState(
             status: AuthStatus.failed,
             message: mapApiFailure(error).message,
+          ),
+        );
+      }
+    } on CredentialStorageUnavailable {
+      if (generation == _generation) {
+        _emit(
+          const AuthState(
+            status: AuthStatus.failed,
+            message: CredentialStorageUnavailable.message,
           ),
         );
       }
@@ -467,6 +480,10 @@ class SessionRepository
     final client = _loginClientFactory();
     _emit(const AuthState(status: AuthStatus.authenticating));
     try {
+      if (credentials case final CredentialStoreAvailability availability) {
+        await availability.ensureAvailable();
+        if (generation != _generation) return;
+      }
       if (cookies.isEmpty ||
           cookies.length > 128 ||
           cookies.any(
@@ -515,6 +532,15 @@ class SessionRepository
           AuthState(
             status: AuthStatus.failed,
             message: mapApiFailure(error).message,
+          ),
+        );
+      }
+    } on CredentialStorageUnavailable {
+      if (generation == _generation) {
+        _emit(
+          const AuthState(
+            status: AuthStatus.failed,
+            message: CredentialStorageUnavailable.message,
           ),
         );
       }

@@ -65,6 +65,7 @@ class PlaybackPanel extends ConsumerStatefulWidget {
 class _PlaybackPanelState extends ConsumerState<PlaybackPanel>
     with WidgetsBindingObserver {
   late final PlaybackSession _session;
+  late final CarMediaCoordinator? _carMedia;
   late FlutterView _view;
   late final PlaybackShortcutController _shortcuts;
   late final ValueNotifier<AppSettings> _settings;
@@ -101,6 +102,7 @@ class _PlaybackPanelState extends ConsumerState<PlaybackPanel>
     super.initState();
     _settings = ValueNotifier(widget.settings);
     _session = ref.read(playbackSessionProvider)..attach(this);
+    _carMedia = ref.read(carMediaCoordinatorProvider);
     _session.snapshots.addListener(_updateFullScreenOrientation);
     _session.snapshots.addListener(_onPlaybackCompleted);
     _shortcuts = PlaybackShortcutController(
@@ -137,16 +139,15 @@ class _PlaybackPanelState extends ConsumerState<PlaybackPanel>
       if (mounted) {
         _pageCommands.value = commands;
         _navigation.value = navigation;
-        final carMedia = ref.read(carMediaCoordinatorProvider);
         if (active) {
-          carMedia?.attach(
+          _carMedia?.attach(
             session: _session,
             previous: commands?.previousPart ?? _noop,
             next: commands?.nextPart ?? _noop,
             canNext: commands?.hasNext ?? false,
           );
         } else {
-          carMedia?.detach(_session);
+          _carMedia?.detach(_session);
         }
       }
     });
@@ -285,7 +286,7 @@ class _PlaybackPanelState extends ConsumerState<PlaybackPanel>
     _session.snapshots.removeListener(_onPlaybackCompleted);
     _dismissFullScreen();
     _shortcuts.dispose();
-    ref.read(carMediaCoordinatorProvider)?.detach(_session);
+    _carMedia?.detach(_session);
     _session.detach(this);
     _settings.dispose();
     _controlsVisible.dispose();
@@ -760,6 +761,36 @@ class _PlayerViewState extends State<_PlayerView> with WidgetsBindingObserver {
   late int _sourceGeneration;
   late bool _hasError;
   late PlayerControlsMode _controlsMode;
+  String? _cachedControlsFontFamily;
+  List<String>? _cachedControlsFontFallback;
+  ThemeData? _cachedControlsTheme;
+
+  ThemeData _controlsTheme(TextStyle? appTextStyle) {
+    final fontFamily = appTextStyle?.fontFamily;
+    final fontFallback = appTextStyle?.fontFamilyFallback;
+    final cached = _cachedControlsTheme;
+    if (cached != null &&
+        _cachedControlsFontFamily == fontFamily &&
+        listEquals(_cachedControlsFontFallback, fontFallback)) {
+      return cached;
+    }
+    _cachedControlsFontFamily = fontFamily;
+    _cachedControlsFontFallback = fontFallback == null
+        ? null
+        : List.of(fontFallback);
+    return _cachedControlsTheme =
+        ThemeData(
+          brightness: Brightness.dark,
+          useMaterial3: true,
+          fontFamily: fontFamily,
+          fontFamilyFallback: fontFallback,
+        ).copyWith(
+          colorScheme: ColorScheme.fromSeed(
+            seedColor: const Color(0xffdf6589),
+            brightness: Brightness.dark,
+          ),
+        );
+  }
 
   bool get _dynamicControls => _controlsMode == PlayerControlsMode.dynamic;
   bool get _appActive =>
@@ -1175,18 +1206,16 @@ class _PlayerViewState extends State<_PlayerView> with WidgetsBindingObserver {
                             if (widget.active)
                               VideoSurface(engine: session.engine),
                             if (widget.active && settings.danmakuEnabled)
-                              Opacity(
-                                opacity: settings.danmakuOpacity,
-                                child: switch (widget.danmakuOverlayBuilder) {
-                                  final builder? => Builder(builder: builder),
-                                  null when session.isLive =>
-                                    const SizedBox.shrink(),
-                                  null => DanmakuOverlay(
-                                    controller: session.danmaku,
-                                    bottomInset: controls ? 100 : 48,
-                                  ),
-                                },
-                              ),
+                              switch (widget.danmakuOverlayBuilder) {
+                                final builder? => Builder(builder: builder),
+                                null when session.isLive =>
+                                  const SizedBox.shrink(),
+                                null => DanmakuOverlay(
+                                  controller: session.danmaku,
+                                  bottomInset: controls ? 100 : 48,
+                                  opacity: settings.danmakuOpacity,
+                                ),
+                              },
                             Positioned.fill(
                               child: RepaintBoundary(
                                 child: PlayerSeekControls(
@@ -1494,11 +1523,22 @@ class _PlayerViewState extends State<_PlayerView> with WidgetsBindingObserver {
                                 snapshot.duration.inMilliseconds > 0)
                               PlaybackSnapshotBuilder(
                                 snapshots: session.snapshots,
-                                select: (snapshot) => (
-                                  snapshot.position,
-                                  snapshot.duration,
-                                  snapshot.buffered,
-                                ),
+                                select: (snapshot) {
+                                  final durationMs =
+                                      snapshot.duration.inMilliseconds;
+                                  if (durationMs <= 0) return (0, 0, 0);
+                                  final posBucket =
+                                      ((snapshot.position.inMilliseconds *
+                                                  500) ~/
+                                              durationMs)
+                                          .clamp(0, 500);
+                                  final bufBucket =
+                                      ((snapshot.buffered.inMilliseconds *
+                                                  200) ~/
+                                              durationMs)
+                                          .clamp(0, 200);
+                                  return (posBucket, bufBucket, durationMs);
+                                },
                                 builder: (context, snapshot) => Positioned(
                                   left: 0,
                                   right: 0,
@@ -1665,24 +1705,7 @@ class _PlayerViewState extends State<_PlayerView> with WidgetsBindingObserver {
                                         hoverRegion: 'bar',
                                         retainDynamicPress: true,
                                         child: Theme(
-                                          data:
-                                              ThemeData(
-                                                brightness: Brightness.dark,
-                                                useMaterial3: true,
-                                                fontFamily:
-                                                    appTextStyle?.fontFamily,
-                                                fontFamilyFallback: appTextStyle
-                                                    ?.fontFamilyFallback,
-                                              ).copyWith(
-                                                colorScheme:
-                                                    ColorScheme.fromSeed(
-                                                      seedColor: const Color(
-                                                        0xffdf6589,
-                                                      ),
-                                                      brightness:
-                                                          Brightness.dark,
-                                                    ),
-                                              ),
+                                          data: _controlsTheme(appTextStyle),
                                           child: Container(
                                             key: const ValueKey(
                                               'player-controls',
@@ -1726,11 +1749,36 @@ class _PlayerViewState extends State<_PlayerView> with WidgetsBindingObserver {
                                                   PlaybackSnapshotBuilder(
                                                     snapshots:
                                                         session.snapshots,
-                                                    select: (snapshot) => (
-                                                      snapshot.position,
-                                                      snapshot.duration,
-                                                      snapshot.buffered,
-                                                    ),
+                                                    select: (snapshot) {
+                                                      final durationMs =
+                                                          snapshot
+                                                              .duration
+                                                              .inMilliseconds;
+                                                      if (durationMs <= 0) {
+                                                        return (
+                                                          0,
+                                                          0,
+                                                          0,
+                                                          snapshot.isSeeking,
+                                                        );
+                                                      }
+                                                      final posBucket =
+                                                          ((snapshot.position.inMilliseconds *
+                                                                      1000) ~/
+                                                                  durationMs)
+                                                              .clamp(0, 1000);
+                                                      final bufBucket =
+                                                          ((snapshot.buffered.inMilliseconds *
+                                                                      250) ~/
+                                                                  durationMs)
+                                                              .clamp(0, 250);
+                                                      return (
+                                                        posBucket,
+                                                        bufBucket,
+                                                        durationMs,
+                                                        snapshot.isSeeking,
+                                                      );
+                                                    },
                                                     builder: (context, snapshot) =>
                                                         ValueListenableBuilder<
                                                           Duration?

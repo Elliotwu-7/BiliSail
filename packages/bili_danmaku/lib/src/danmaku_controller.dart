@@ -370,7 +370,9 @@ final class DanmakuController extends ChangeNotifier {
     // Settle the previous phase before changing its anchor or rate. Existing
     // comments retain their visual age across media corrections/rate changes.
     final animation = _animationAt(now);
-    if (animation != _anchorAnimation &&
+    final willAnimate = playing && !buffering && !seeking;
+    if (!willAnimate &&
+        animation != _anchorAnimation &&
         _active.any((item) => item.event.mode == DanmakuMode.scroll)) {
       // Also paint the last settled position when pausing between ticker frames.
       _visualRevision++;
@@ -472,9 +474,9 @@ final class DanmakuController extends ChangeNotifier {
 
   /// Advance admission once and paint in arrival order without allocating a
   /// position snapshot for every visible comment. The caller owns clipping.
-  void paintFrame(Canvas canvas, {double pixelRatio = 1}) {
+  void paintFrame(Canvas canvas, {double pixelRatio = 1, double opacity = 1}) {
     final ratio = pixelRatio.isFinite && pixelRatio > 0 ? pixelRatio : 1.0;
-    _layouts.beginFrame(canvas, ratio);
+    _layouts.beginFrame(canvas, ratio, opacity: opacity);
     try {
       _visitFrame((event, x, y) {
         paintText(event, canvas, Offset(x, y), pixelRatio: ratio);

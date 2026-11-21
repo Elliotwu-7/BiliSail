@@ -11,6 +11,7 @@ class MainActivity : FlutterActivity() {
     private var windowBrightness: WindowBrightnessHandler? = null
     private var mobileWindow: MobileWindowHandler? = null
     private var carMedia: CarMediaBridge? = null
+    private var credentialStorage: CredentialStorageHandler? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -19,6 +20,7 @@ class MainActivity : FlutterActivity() {
         windowBrightness = WindowBrightnessHandler(this, flutterEngine.dartExecutor.binaryMessenger)
         mobileWindow = MobileWindowHandler(this, flutterEngine.dartExecutor.binaryMessenger)
         carMedia = CarMediaBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        credentialStorage = CredentialStorageHandler(this, flutterEngine.dartExecutor.binaryMessenger)
     }
 
     override fun onResume() {
@@ -57,6 +59,8 @@ class MainActivity : FlutterActivity() {
         mobileWindow = null
         carMedia?.close()
         carMedia = null
+        credentialStorage?.close()
+        credentialStorage = null
         windowBrightness?.close()
         windowBrightness = null
         downloadStorage?.close()

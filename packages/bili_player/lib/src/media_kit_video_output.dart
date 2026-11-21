@@ -52,6 +52,12 @@ final class MediaKitVideoOutput implements FlutterVideoOutput {
     return controller.waitUntilFirstFrameRendered;
   }
 
+  Future<void> waitUntilPlatformReady(Duration timeout) async {
+    final controller = _controller.value;
+    if (controller == null) return;
+    await controller.platform.future.timeout(timeout);
+  }
+
   void bindPlayer(
     mk.Player player, {
     required int generation,

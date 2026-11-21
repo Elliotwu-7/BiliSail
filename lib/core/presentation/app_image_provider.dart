@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'dart:ui' as ui;
 
 import 'package:flutter/foundation.dart';
@@ -10,13 +11,17 @@ import '../storage/image_byte_cache.dart';
 final class AppImageCache extends ChangeNotifier {
   AppImageCache(this.bytes)
     : decoded = ImageCache()
-        ..maximumSize = 256
-        ..maximumSizeBytes = 64 * 1024 * 1024;
+        ..maximumSize = Platform.isAndroid ? 128 : 256
+        ..maximumSizeBytes = (Platform.isAndroid ? 32 : 64) * 1024 * 1024;
 
   final ImageByteCache bytes;
   final ImageCache decoded;
   final Map<AppImageProvider, _ImageDemand> _demands = {};
   bool get enabled => bytes.enabled;
+
+  /// Releases off-screen decoded bitmaps on OS memory pressure without
+  /// evicting images currently displayed on screen.
+  void trimMemory() => decoded.clear();
 
   AppImageConsumer _acquireConsumer(
     AppImageProvider provider,

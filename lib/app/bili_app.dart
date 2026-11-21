@@ -84,14 +84,25 @@ VideoDetail _episodeDetail(PgcSeason season, PgcEpisode episode) => VideoDetail(
   ],
 );
 
-class _BiliAppState extends ConsumerState<BiliApp> {
+class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
   late final GoRouter _router;
   final _input = ShortcutCoordinator();
   late final AppLifecycleListener _lifecycle;
+  (AppFontPreference, String, double)? _themeKey;
+  ThemeData? _lightTheme;
+  ThemeData? _darkTheme;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    if (Platform.isAndroid) {
+      // Network images use AppImageCache; keep Flutter's global fallback cache
+      // bounded on Android instead of retaining its 100 MiB desktop default.
+      PaintingBinding.instance.imageCache
+        ..maximumSize = 64
+        ..maximumSizeBytes = 16 * 1024 * 1024;
+    }
     _router = createBiliRouter(
       onExitRequested: widget.dependencies.close,
       onActivateBrowser: () => unawaited(widget.dependencies.window.activate()),
@@ -383,7 +394,14 @@ class _BiliAppState extends ConsumerState<BiliApp> {
   }
 
   @override
+  void didHaveMemoryPressure() {
+    widget.dependencies.images.trimMemory();
+    PaintingBinding.instance.imageCache.clear();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _lifecycle.dispose();
     _router.routeInformationProvider.removeListener(_routeChanged);
     _router.dispose();
@@ -424,6 +442,21 @@ class _BiliAppState extends ConsumerState<BiliApp> {
       enabled: settings.rememberVolumeGlobally,
       defaultVolume: settings.defaultVolume,
     );
+    final uiScale = Platform.isAndroid ? 1.2 : 1.0;
+    final themeKey = (settings.font, settings.systemFontFamily, uiScale);
+    if (_themeKey != themeKey || _lightTheme == null || _darkTheme == null) {
+      _themeKey = themeKey;
+      _lightTheme = BiliTheme.light(
+        font: settings.font,
+        systemFontFamily: settings.systemFontFamily,
+        uiScale: uiScale,
+      );
+      _darkTheme = BiliTheme.dark(
+        font: settings.font,
+        systemFontFamily: settings.systemFontFamily,
+        uiScale: uiScale,
+      );
+    }
     return ImageCacheBinding(
       cache: widget.dependencies.images,
       child: MaterialApp.router(
@@ -458,16 +491,8 @@ class _BiliAppState extends ConsumerState<BiliApp> {
         locale: const Locale('zh', 'CN'),
         supportedLocales: const [Locale('zh', 'CN'), Locale('en')],
         localizationsDelegates: GlobalMaterialLocalizations.delegates,
-        theme: BiliTheme.light(
-          font: settings.font,
-          systemFontFamily: settings.systemFontFamily,
-          uiScale: Platform.isAndroid ? 1.2 : 1.0,
-        ),
-        darkTheme: BiliTheme.dark(
-          font: settings.font,
-          systemFontFamily: settings.systemFontFamily,
-          uiScale: Platform.isAndroid ? 1.2 : 1.0,
-        ),
+        theme: _lightTheme,
+        darkTheme: _darkTheme,
         themeMode: switch (settings.theme) {
           AppThemePreference.system => ThemeMode.system,
           AppThemePreference.light => ThemeMode.light,

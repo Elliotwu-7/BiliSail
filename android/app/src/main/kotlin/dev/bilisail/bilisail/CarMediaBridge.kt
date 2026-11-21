@@ -10,6 +10,11 @@ import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.os.Build
 import android.os.SystemClock
+import android.util.AtomicFile
+import android.util.Log
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import org.json.JSONObject
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
@@ -21,6 +26,11 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
     private val mainHandler = android.os.Handler(context.mainLooper)
     private var mediaSession: MediaSession? = null
     private var closed = false
+    @Volatile
+    private var rootBridgeRetryAfterMs: Long = 0L
+    private val payloadQueue = CarMediaTaskQueue(
+        Executors.newSingleThreadExecutor { task -> Thread(task, "bilisail.car-media") },
+    ) { error -> Log.w("BiliSailCarMedia", "Payload update failed: ${error.javaClass.simpleName}") }
     private val commandReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == CarMediaButtonReceiver.ACTION_CAR_COMMAND_AVAILABLE) {
@@ -59,7 +69,8 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
                 result.success(null)
             }
             "setXsfPayload" -> {
-                writeXsfPayload(call.arguments as? Map<*, *>)
+                val values = (call.arguments as? Map<*, *>)?.toMap()
+                payloadQueue.submit { writeXsfPayload(values) }
                 result.success(null)
             }
             "clear" -> {
@@ -69,7 +80,7 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
                         .setState(PlaybackState.STATE_NONE, 0L, 0f)
                         .build(),
                 )
-                clearXsfPayload()
+                payloadQueue.submit { clearXsfPayload() }
                 result.success(null)
             }
             else -> result.notImplemented()
@@ -99,12 +110,15 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
         }
         val directory = java.io.File(context.cacheDir, "car_media")
         if (!directory.exists()) directory.mkdirs()
-        val target = java.io.File(directory, "xsf_payload.json")
-        val temporary = java.io.File(directory, "xsf_payload.json.tmp")
-        temporary.writeText(payload.toString(), Charsets.UTF_8)
-        if (!temporary.renameTo(target)) {
-            target.writeText(payload.toString(), Charsets.UTF_8)
-            temporary.delete()
+        val target = File(directory, "xsf_payload.json")
+        val atomic = AtomicFile(target)
+        val stream = atomic.startWrite()
+        try {
+            stream.write(payload.toString().toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(stream)
+        } catch (error: Exception) {
+            atomic.failWrite(stream)
+            throw error
         }
         mirrorPayloadForRootBridge(target)
     }
@@ -117,23 +131,56 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
      * touches only /data/local/tmp, never a system partition or APK.
      */
     private fun mirrorPayloadForRootBridge(target: java.io.File) {
-        runCatching {
-            val command = "mkdir -p /data/local/tmp/wyyyy_frida && cp ${target.absolutePath} /data/local/tmp/wyyyy_frida/bilisail_payload.json"
-            Runtime.getRuntime().exec(arrayOf("su", "0", "sh", "-c", command))
+        val now = SystemClock.elapsedRealtime()
+        if (now < rootBridgeRetryAfterMs) return
+        val directory = "/data/local/tmp/wyyyy_frida"
+        val temporary = "$directory/${context.packageName}.payload.tmp"
+        val ok = runRootCommand("mkdir -p $directory && cp ${target.absolutePath} $temporary && mv $temporary $directory/bilisail_payload.json")
+        if (!ok) {
+            rootBridgeRetryAfterMs = now + 30_000L
         }
+    }
+
+    private fun runRootCommand(command: String): Boolean {
+        return runCatching {
+            val process = Runtime.getRuntime().exec(arrayOf("su", "0", "sh", "-c", command))
+            try {
+                process.outputStream.close()
+                if (Build.VERSION.SDK_INT >= 26) {
+                    val finished = process.waitFor(1500, TimeUnit.MILLISECONDS)
+                    finished && process.exitValue() == 0
+                } else {
+                    val deadline = SystemClock.elapsedRealtime() + 1500
+                    while (SystemClock.elapsedRealtime() < deadline) {
+                        try {
+                            return@runCatching process.exitValue() == 0
+                        } catch (_: IllegalThreadStateException) {
+                            Thread.sleep(20)
+                        }
+                    }
+                    false
+                }
+            } finally {
+                if (Build.VERSION.SDK_INT >= 26) {
+                    process.destroyForcibly()
+                } else {
+                    process.destroy()
+                }
+                process.inputStream.close()
+                process.errorStream.close()
+            }
+        }.getOrDefault(false)
     }
 
     private fun clearXsfPayload() {
         val directory = java.io.File(context.cacheDir, "car_media")
         java.io.File(directory, "xsf_payload.json.tmp").delete()
         val target = java.io.File(directory, "xsf_payload.json")
-        target.delete()
-        runCatching {
-            Runtime.getRuntime().exec(arrayOf(
-                "su", "0", "sh", "-c",
-                "rm -f /data/local/tmp/wyyyy_frida/bilisail_payload.json",
-            ))
-        }
+        AtomicFile(target).delete()
+        val directoryPath = "/data/local/tmp/wyyyy_frida"
+        val mirror = "$directoryPath/bilisail_payload.json"
+        val owner = "\"packageName\":\"${context.packageName}\""
+        runRootCommand("if grep -Fq '$owner' $mirror; then rm -f $mirror; fi; rm -f $directoryPath/${context.packageName}.payload.tmp")
     }
 
     private fun ensureSession(): MediaSession {
@@ -232,6 +279,7 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
         mediaSession?.isActive = false
         mediaSession?.release()
         mediaSession = null
+        payloadQueue.close { clearXsfPayload() }
     }
 
     companion object {

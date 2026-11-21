@@ -138,17 +138,24 @@ class PlaybackSession extends ChangeNotifier {
   bool sponsorLoading = false;
   String? sponsorMessage;
   bool _sponsorSeeking = false;
-  SponsorSegment? get currentSponsor =>
-      _settings.sponsorBlockMode == SponsorBlockMode.disabled
-      ? null
-      : sponsorSegments
-            .where(
-              (segment) =>
-                  segment.matches(snapshots.value.duration) &&
-                  snapshots.value.position >= segment.start &&
-                  snapshots.value.position < segment.end,
-            )
-            .firstOrNull;
+  SponsorSegment? get currentSponsor {
+    if (sponsorSegments.isEmpty ||
+        _settings.sponsorBlockMode == SponsorBlockMode.disabled) {
+      return null;
+    }
+    final snapshot = snapshots.value;
+    final duration = snapshot.duration;
+    final position = snapshot.position;
+    for (final segment in sponsorSegments) {
+      if (segment.matches(duration) &&
+          position >= segment.start &&
+          position < segment.end) {
+        return segment;
+      }
+    }
+    return null;
+  }
+
   final PlayerEngine engine;
   int? _videoRecoveryGeneration;
   final PlaybackRepository repository;
@@ -220,8 +227,11 @@ class PlaybackSession extends ChangeNotifier {
   _nextSourceIntent;
   bool _playbackAllowed = true;
   Future<void>? _playbackCommands;
+  static final _validCidPattern = RegExp(r'^[1-9][0-9]*$');
   Duration _lastSaved = const Duration(seconds: -10);
   int? _lastCommentWindow;
+  int? _lastCommentSegment;
+  Duration? _lastCommentDuration;
   String _scope = 'guest';
   VideoDetail? detail;
   VideoPart? part;
@@ -585,13 +595,19 @@ class PlaybackSession extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  void _resetCommentWindowCache() {
+    _lastCommentWindow = null;
+    _lastCommentSegment = null;
+    _lastCommentDuration = null;
+  }
+
   void _suspendCommentPresentation() {
     for (final token in _segmentRequests.values) {
       token.cancel();
     }
     _segmentRequests.clear();
     _commentRefreshRequest = null;
-    _lastCommentWindow = null;
+    _resetCommentWindowCache();
     final snapshot = snapshots.value;
     danmaku.sync(
       confirmedPosition: snapshot.position,
@@ -610,7 +626,7 @@ class PlaybackSession extends ChangeNotifier {
     // window so comments seen before hiding cannot resume with a stale age.
     danmaku.seekConfirmed(snapshot.position);
     _syncDanmaku(snapshot);
-    _lastCommentWindow = null;
+    _resetCommentWindowCache();
     _ensureComments(snapshot.position);
   }
 
@@ -673,7 +689,7 @@ class PlaybackSession extends ChangeNotifier {
     _commentRefreshRequest = null;
     _failedSegments.clear();
     _prefetchFailedSegments.clear();
-    _lastCommentWindow = null;
+    _resetCommentWindowCache();
     final savedProgress = startupDiagnostics.measure(
       generation,
       PlaybackStartupStage.saveProgress,
@@ -1159,7 +1175,7 @@ class PlaybackSession extends ChangeNotifier {
         video == null ||
         selected == null ||
         !video.summary.id.isValid ||
-        !RegExp(r'^[1-9][0-9]*$').hasMatch(selected.cid)) {
+        !_validCidPattern.hasMatch(selected.cid)) {
       return null;
     }
     return PlaybackHistoryTarget(
@@ -1280,7 +1296,7 @@ class PlaybackSession extends ChangeNotifier {
       await engine.seek(remote);
       if (!current()) return;
       danmaku.seekConfirmed(engine.currentSnapshot.position);
-      _lastCommentWindow = null;
+      _resetCommentWindowCache();
       _ensureComments(engine.currentSnapshot.position);
     } on AppFailure catch (failure) {
       if (current() && failure.kind != AppFailureKind.cancelled) {
@@ -1304,6 +1320,8 @@ class PlaybackSession extends ChangeNotifier {
   }
 
   void _reportProgress({bool force = false}) {
+    final reporter = _historyReporter;
+    if (reporter == null) return;
     final target = _historyTarget;
     final snapshot = snapshots.value;
     if (target == null ||
@@ -1315,11 +1333,11 @@ class PlaybackSession extends ChangeNotifier {
         _epoch != sessionEpoch() ||
         _scope != accountScope()) {
       if (_epoch != sessionEpoch() || _scope != accountScope()) {
-        _historyReporter?.clear();
+        reporter.clear();
       }
       return;
     }
-    _historyReporter?.submit(
+    reporter.submit(
       PlaybackHistoryRecord(
         target: target,
         position: snapshot.position,
@@ -1392,7 +1410,7 @@ class PlaybackSession extends ChangeNotifier {
         ),
       );
     }
-    if (windowChanged) _lastCommentWindow = null;
+    if (windowChanged) _resetCommentWindowCache();
     configureComments(
       enabled: _settings.danmakuEnabled,
       fontScale: _settings.danmakuFontScale,
@@ -1511,7 +1529,7 @@ class PlaybackSession extends ChangeNotifier {
       await engine.seek(segment.end);
       if (_disposed || generation != _generation) return;
       danmaku.seekConfirmed(engine.currentSnapshot.position);
-      _lastCommentWindow = null;
+      _resetCommentWindowCache();
       _ensureComments(engine.currentSnapshot.position);
       sponsorMessage = '已跳过${sponsorCategoryLabel(segment.category)}';
       _notify();
@@ -1531,7 +1549,7 @@ class PlaybackSession extends ChangeNotifier {
     commentsEnabled = enabled;
     commentFontScale = fontScale;
     if (changed) {
-      _lastCommentWindow = null;
+      _resetCommentWindowCache();
       if (!enabled) {
         _suspendCommentPresentation();
       } else if (!wasEnabled) {
@@ -1553,6 +1571,7 @@ class PlaybackSession extends ChangeNotifier {
     }
     final displayPosition = position - _settings.danmakuOffset;
     final current = _commentSegmentAt(position);
+    final window = displayPosition.inSeconds ~/ 15;
     final resolvedDuration = media?.duration ?? Duration.zero;
     final partDuration = part?.duration ?? Duration.zero;
     final snapshotDuration = snapshots.value.duration;
@@ -1561,22 +1580,34 @@ class PlaybackSession extends ChangeNotifier {
         : partDuration > Duration.zero
         ? partDuration
         : snapshotDuration;
-    for (final entry in _segmentRequests.entries.toList()) {
-      if ((entry.key - current).abs() > 1) {
-        entry.value.cancel();
-        _segmentRequests.remove(entry.key);
+    if (_lastCommentSegment == current &&
+        _lastCommentWindow == window &&
+        _lastCommentDuration == duration &&
+        _segmentRequests.isEmpty) {
+      return;
+    }
+    if (_segmentRequests.isNotEmpty) {
+      for (final entry in _segmentRequests.entries.toList()) {
+        if ((entry.key - current).abs() > 1) {
+          entry.value.cancel();
+          _segmentRequests.remove(entry.key);
+        }
       }
     }
-    _segments.removeWhere((segment, _) => (segment - current).abs() > 1);
-    _failedSegments.removeWhere((segment) => (segment - current).abs() > 1);
-    _prefetchFailedSegments.removeWhere(
-      (segment) => (segment - current).abs() > 1,
-    );
-    for (final segment in [
-      if (current > 1) current - 1,
-      current,
-      current + 1,
-    ]) {
+    if (_segments.isNotEmpty) {
+      _segments.removeWhere((segment, _) => (segment - current).abs() > 1);
+    }
+    if (_failedSegments.isNotEmpty) {
+      _failedSegments.removeWhere((segment) => (segment - current).abs() > 1);
+    }
+    if (_prefetchFailedSegments.isNotEmpty) {
+      _prefetchFailedSegments.removeWhere(
+        (segment) => (segment - current).abs() > 1,
+      );
+    }
+    for (var offset = -1; offset <= 1; offset++) {
+      final segment = current + offset;
+      if (segment < 1) continue;
       if (duration > Duration.zero &&
           Duration(seconds: (segment - 1) * 360) >= duration) {
         continue;
@@ -1589,7 +1620,8 @@ class PlaybackSession extends ChangeNotifier {
         unawaited(_loadComments(_generation, cid, segment));
       }
     }
-    final window = displayPosition.inSeconds ~/ 15;
+    _lastCommentSegment = current;
+    _lastCommentDuration = duration;
     if (window != _lastCommentWindow) {
       _lastCommentWindow = window;
       _refreshCommentWindow(position);
@@ -1902,7 +1934,7 @@ class PlaybackSession extends ChangeNotifier {
         await engine.seek(Duration.zero);
         if (_disposed || generation != _generation) return;
         danmaku.seekConfirmed(engine.currentSnapshot.position);
-        _lastCommentWindow = null;
+        _resetCommentWindowCache();
         _ensureComments(engine.currentSnapshot.position);
         await _syncPlayback();
         if (_disposed || generation != _generation) return;
@@ -2050,7 +2082,7 @@ class PlaybackSession extends ChangeNotifier {
     _cancelCloudResume();
     await _command(() => engine.seek(target));
     danmaku.seekConfirmed(engine.currentSnapshot.position);
-    _lastCommentWindow = null;
+    _resetCommentWindowCache();
     _ensureComments(engine.currentSnapshot.position);
     await _saveProgress();
   }
@@ -2378,6 +2410,7 @@ class PlaybackSession extends ChangeNotifier {
     }
     _segmentRequests.clear();
     _commentRefreshRequest = null;
+    _resetCommentWindowCache();
     // Capture the old progress before invalidating the source. A same-source
     // reopen during the write must advance generation instead of reusing it.
     final savedProgress = _saveProgress();

@@ -3,7 +3,7 @@ param(
   [string]$DeviceId,
   [ValidatePattern('^[a-z0-9-]+$')]
   [string]$Label = 'optimized',
-  [ValidateSet('primary-switch', 'recommendation-updates', 'retained-cards')]
+  [ValidateSet('primary-switch', 'recommendation-updates', 'retained-cards', 'wide-performance')]
   [string]$Scenario = 'primary-switch',
   [ValidateSet('android-arm64', 'android-x86_64')]
   [string]$Target = 'android-arm64',
@@ -38,7 +38,9 @@ try {
   # deterministic fixture. All variants share the installed test app's data.
   & (Join-Path $PSScriptRoot 'build-android-development.ps1') -Mode Release -Target $Target -SkipMuxBuild
   $restorePackage = Join-Path $repoRoot "build/development/$Target/BiliSail-test-$($buildTarget.Architecture)-release.apk"
-  $entryPoint = if ($Scenario -eq 'retained-cards') {
+  $entryPoint = if ($Scenario -eq 'wide-performance') {
+    'integration_test/android_wide_performance_test.dart'
+  } elseif ($Scenario -eq 'retained-cards') {
     'integration_test/android_retained_cards_test.dart'
   } elseif ($Scenario -eq 'recommendation-updates') {
     'integration_test/android_recommendation_updates_test.dart'

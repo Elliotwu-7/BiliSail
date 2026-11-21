@@ -1,11 +1,19 @@
-# Local device validation must use this identity across every build mode.
+﻿# Local device validation must use this identity across every build mode.
 $AndroidDevelopmentPackageId = 'dev.bilisail.bilisail.test'
 $AndroidDevelopmentDisplayName = 'BiliSail 测试版'
 $AndroidDevelopmentBuildArgument = '--android-project-arg=bilisailDevelopmentBuild=true'
 
 function Get-AndroidDevelopmentAapt {
-  $adb = (Get-Command adb -ErrorAction Stop).Source
-  $sdk = Split-Path (Split-Path $adb)
+  $candidates = @(
+    $env:ANDROID_HOME,
+    $env:ANDROID_SDK_ROOT
+  ) | Where-Object { ![string]::IsNullOrWhiteSpace($_) }
+  $adbCommand = Get-Command adb -ErrorAction SilentlyContinue
+  if ($adbCommand) { $candidates += (Split-Path (Split-Path $adbCommand.Source)) }
+  $sdk = $candidates |
+    Where-Object { Test-Path -LiteralPath (Join-Path $_ 'build-tools') -PathType Container } |
+    Select-Object -First 1
+  if (!$sdk) { throw 'Android SDK build-tools directory is required to verify the development identity.' }
   $name = if ($IsWindows) { 'aapt.exe' } else { 'aapt' }
   $tool = Get-ChildItem -LiteralPath (Join-Path $sdk 'build-tools') -Directory |
     Sort-Object { $_.Name -as [version] } -Descending |

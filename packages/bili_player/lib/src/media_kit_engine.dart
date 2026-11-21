@@ -57,6 +57,8 @@ final class MediaKitEngine
   late final NativeErrorMonitor _nativeErrors;
   final _dashContinuity = DashVideoContinuity();
   final _continuityClock = Stopwatch()..start();
+  Duration _lastPositionEmitClock = const Duration(seconds: -1);
+  Duration? _latestRawPosition;
   bool _watchDashContinuity = false;
   bool _dashInterruptionPending = false;
   NativeLoadObserver? _nativeLoad;
@@ -397,6 +399,44 @@ final class MediaKitEngine
     return ready;
   }
 
+  Future<void> _configureAndroidFastRender(
+    mk.NativePlayer platform,
+    int generation,
+    Stopwatch watch,
+    Duration budget,
+  ) async {
+    // On Android x86_64 vehicle builds (e.g., E371), heavy libplacebo gpu-next
+    // passes saturate CPU/GPU. Keep media_kit's 'vulkan,opengl' fallback so
+    // real E371 uses Vulkan while virgl VMs can fall back to OpenGL ES, and
+    // disable expensive scaling/HDR/dithering passes while keeping full
+    // multi-threaded FFmpeg decode and decoder+vo framedrop for A/V sync.
+    const fastProperties = <String, String>{
+      'scale': 'bilinear',
+      'cscale': 'bilinear',
+      'dscale': 'bilinear',
+      'correct-downscaling': 'no',
+      'sigmoid-upscaling': 'no',
+      'dither-depth': 'no',
+      'dither': 'no',
+      'deband': 'no',
+      'interpolation': 'no',
+      'hdr-compute-peak': 'no',
+      'allow-delayed-peak-detect': 'no',
+      'fbo-format': 'rgba8',
+      'vd-lavc-fast': 'yes',
+      'vd-lavc-threads': '4',
+      'framedrop': 'decoder+vo',
+    };
+    for (final entry in fastProperties.entries) {
+      if (generation != _generation || _disposed) {
+        throw const SourceSuperseded();
+      }
+      await platform
+          .setProperty(entry.key, entry.value)
+          .timeout(_remaining(watch, budget));
+    }
+  }
+
   Future<void> _configureBufferAhead(
     mk.Player player,
     Duration window,
@@ -412,7 +452,18 @@ final class MediaKitEngine
         generation,
       );
     }
-    final seconds = window.inMicroseconds / Duration.microsecondsPerSecond;
+    final requestedSeconds =
+        window.inMicroseconds / Duration.microsecondsPerSecond;
+    // Cap Android forward demuxer readahead to 45s and shrink back-buffer to
+    // 4 MiB so long videos do not hoard 64–128 MiB of native heap in RAM.
+    final seconds = Platform.isAndroid && requestedSeconds > 45.0
+        ? 45.0
+        : requestedSeconds;
+    if (Platform.isAndroid) {
+      await platform
+          .setProperty('demuxer-max-back-bytes', '4194304')
+          .timeout(_remaining(watch, budget));
+    }
     final properties = {
       // media_kit enables disk caching by default. Keep a transient bounded
       // window in memory instead of accumulating an append-only cache file.
@@ -523,8 +574,13 @@ final class MediaKitEngine
         final openBudget = options.openTimeout;
         initializePlayerBackend();
         final player = mk.Player(
-          configuration: const mk.PlayerConfiguration(
+          configuration: mk.PlayerConfiguration(
             logLevel: mk.MPVLogLevel.warn,
+            // 12 MiB forward cap per demuxer on Android avoids 64–128 MiB
+            // DASH native heap spikes while keeping ~20–25s of 1080p headroom.
+            bufferSize: Platform.isAndroid
+                ? 12 * 1024 * 1024
+                : 32 * 1024 * 1024,
           ),
         );
         _player = player;
@@ -545,6 +601,22 @@ final class MediaKitEngine
           generation: generation,
           decoding: options.videoDecoding,
         );
+        if (Platform.isAndroid &&
+            platform is mk.NativePlayer &&
+            Abi.current() == Abi.androidX64) {
+          await _videoOutput.waitUntilPlatformReady(
+            _remaining(watch, openBudget),
+          );
+          if (generation != _generation || _disposed) {
+            throw const SourceSuperseded();
+          }
+          await _configureAndroidFastRender(
+            platform,
+            generation,
+            watch,
+            openBudget,
+          );
+        }
         await _configureBufferAhead(
           player,
           options.maxBufferAhead,
@@ -953,9 +1025,29 @@ final class MediaKitEngine
     );
     _subscriptions.add(
       player.stream.position.listen((value) {
-        if (active() &&
-            !_dashInterruptionPending &&
-            _snapshot.phase != PlaybackPhase.failed) {
+        if (!active() ||
+            _dashInterruptionPending ||
+            _snapshot.phase == PlaybackPhase.failed) {
+          return;
+        }
+        _latestRawPosition = value;
+        final now = _continuityClock.elapsed;
+        final steadyPlaying =
+            _snapshot.phase == PlaybackPhase.playing &&
+            !_snapshot.isSeeking &&
+            !_snapshot.isBuffering;
+        final nearBoundary =
+            value == Duration.zero ||
+            (_snapshot.duration > Duration.zero &&
+                value >= _snapshot.duration - const Duration(seconds: 2));
+        final jumped =
+            (value - _snapshot.position).abs() >=
+            const Duration(milliseconds: 250);
+        if (!steadyPlaying ||
+            nearBoundary ||
+            jumped ||
+            now - _lastPositionEmitClock >= const Duration(milliseconds: 100)) {
+          _lastPositionEmitClock = now;
           _publish(_snapshot.copyWith(position: value));
         }
       }),
@@ -967,7 +1059,15 @@ final class MediaKitEngine
     );
     _subscriptions.add(
       player.stream.buffer.listen((value) {
-        if (active()) _publish(_snapshot.copyWith(buffered: value));
+        if (!active()) return;
+        final previous = _snapshot.buffered;
+        if (value == previous) return;
+        final significant =
+            value == Duration.zero ||
+            (_snapshot.duration > Duration.zero &&
+                value >= _snapshot.duration) ||
+            (value - previous).abs() >= const Duration(milliseconds: 500);
+        if (significant) _publish(_snapshot.copyWith(buffered: value));
       }),
     );
     _subscriptions.add(
@@ -975,8 +1075,10 @@ final class MediaKitEngine
         if (!canChangePhase() || _snapshot.phase == PlaybackPhase.opening) {
           return;
         }
+        _lastPositionEmitClock = _continuityClock.elapsed;
         _publish(
           _snapshot.copyWith(
+            position: _latestRawPosition ?? _snapshot.position,
             isBuffering: value,
             phase: value
                 ? PlaybackPhase.buffering
@@ -992,8 +1094,10 @@ final class MediaKitEngine
         if (!canChangePhase() || _snapshot.phase == PlaybackPhase.opening) {
           return;
         }
+        _lastPositionEmitClock = _continuityClock.elapsed;
         _publish(
           _snapshot.copyWith(
+            position: _latestRawPosition ?? _snapshot.position,
             phase: value ? PlaybackPhase.playing : PlaybackPhase.paused,
           ),
         );
@@ -1004,8 +1108,10 @@ final class MediaKitEngine
         if (canChangePhase() && value) {
           // media_kit emits completion before its final buffering=false event.
           // Ended ignores those late events, so clear transient flags here.
+          _lastPositionEmitClock = _continuityClock.elapsed;
           _publish(
             _snapshot.copyWith(
+              position: _latestRawPosition ?? _snapshot.position,
               phase: PlaybackPhase.ended,
               desiredPlaying: false,
               isBuffering: false,
@@ -1052,6 +1158,8 @@ final class MediaKitEngine
     _watchDashContinuity = false;
     _dashInterruptionPending = false;
     _dashContinuity.reset();
+    _lastPositionEmitClock = const Duration(seconds: -1);
+    _latestRawPosition = null;
     _videoFrameQueueActive = false;
     final load = _nativeLoad;
     _nativeLoad = null;
@@ -1162,6 +1270,8 @@ final class MediaKitEngine
         if (!_disposed &&
             generation == _generation &&
             identical(_player, player)) {
+          _latestRawPosition = player.state.position;
+          _lastPositionEmitClock = _continuityClock.elapsed;
           _publish(
             _snapshot.copyWith(
               position: player.state.position,

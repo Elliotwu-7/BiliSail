@@ -141,6 +141,47 @@ void main() {
     expect(saved.single.x, originalX);
     expect(controller.frame().single.x, lessThan(originalX));
   });
+
+  test(
+    'per-item opacity attenuates alpha without full-screen saveLayer',
+    () async {
+      var now = Duration.zero;
+      final full = _Scene(false, false, () => now, count: 4);
+      final half = _Scene(false, false, () => now, count: 4);
+      addTearDown(full.dispose);
+      addTearDown(half.dispose);
+      for (final scene in [full, half]) {
+        scene.configure(DanmakuTextEffect.stroke);
+        scene.viewport(360);
+        scene.add();
+        scene.sync(now);
+        scene.vod.frame();
+      }
+      Future<int> maxAlpha(DanmakuController controller, double opacity) async {
+        final recorder = ui.PictureRecorder();
+        final canvas = Canvas(recorder);
+        canvas.clipRect(const Rect.fromLTWH(0, 0, 360, 220));
+        controller.paintFrame(canvas, pixelRatio: 1, opacity: opacity);
+        final picture = recorder.endRecording();
+        final image = await picture.toImage(360, 220);
+        final data = (await image.toByteData())!.buffer.asUint8List();
+        var peak = 0;
+        for (var i = 3; i < data.length; i += 4) {
+          if (data[i] > peak) peak = data[i];
+        }
+        image.dispose();
+        picture.dispose();
+        return peak;
+      }
+
+      final peakFull = await maxAlpha(full.vod, 1.0);
+      final peakHalf = await maxAlpha(half.vod, 0.5);
+      final peakZero = await maxAlpha(half.vod, 0.0);
+      expect(peakFull, greaterThan(200));
+      expect(peakHalf, inInclusiveRange(90, 150));
+      expect(peakZero, 0);
+    },
+  );
 }
 
 final class _Scene {

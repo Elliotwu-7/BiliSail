@@ -57,9 +57,14 @@ final class DanmakuTextStyle {
 
 /// Both clocks share bounded text layout and painting, never scheduling state.
 final class DanmakuTextLayouts {
-  DanmakuTextLayouts(this.capacity, {this.maxRasterBytes = 32 * 1024 * 1024})
-    : assert(capacity > 0),
-      assert(maxRasterBytes >= 0);
+  DanmakuTextLayouts(this.capacity, {int? maxRasterBytes})
+    : maxRasterBytes =
+          maxRasterBytes ??
+          (defaultTargetPlatform == TargetPlatform.android
+              ? 12 * 1024 * 1024
+              : 32 * 1024 * 1024),
+      assert(capacity > 0),
+      assert((maxRasterBytes ?? 0) >= 0);
   // Scaled text can be smaller than the protocol's unscaled font sizes.
   static const minFontSize = 1.0;
   final int capacity;
@@ -78,11 +83,18 @@ final class DanmakuTextLayouts {
   final _rasters = <_TextLayout, int>{};
   final _protectedKeys = <(double, int, String)>{};
   final _renderer = CanvasDanmakuRenderer();
+  double _frameOpacity = 1;
 
-  void beginFrame(Canvas canvas, double pixelRatio) =>
-      _renderer.beginFrame(canvas, pixelRatio);
+  void beginFrame(Canvas canvas, double pixelRatio, {double opacity = 1}) {
+    _frameOpacity = opacity.isFinite ? opacity.clamp(0.0, 1.0) : 1.0;
+    _renderer.beginFrame(canvas, pixelRatio, opacity: _frameOpacity);
+  }
 
-  void endFrame() => _renderer.endFrame();
+  void endFrame() {
+    _frameOpacity = 1;
+    _renderer.endFrame();
+  }
+
   // Blur and glyph overhang in logical pixels.
   static const _rasterPadding = 6.0;
   int _rasterBytes = 0;
@@ -247,7 +259,24 @@ final class DanmakuTextLayouts {
       _uncachedPaints++;
     }
     _renderer.flush();
-    entry.paint(canvas, offset);
+    if (_frameOpacity < 1.0) {
+      final alpha = (_frameOpacity * 255).round().clamp(0, 255);
+      if (alpha <= 0) return;
+      final bounds = Rect.fromLTWH(
+        offset.dx - _rasterPadding,
+        offset.dy - _rasterPadding,
+        entry.fill.width + _rasterPadding * 2,
+        entry.fill.height + _rasterPadding * 2,
+      );
+      canvas.saveLayer(
+        bounds,
+        Paint()..color = Color.fromARGB(alpha, 255, 255, 255),
+      );
+      entry.paint(canvas, offset);
+      canvas.restore();
+    } else {
+      entry.paint(canvas, offset);
+    }
   }
 
   void _paintRaster(

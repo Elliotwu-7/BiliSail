@@ -342,7 +342,8 @@ final class _BiliAppShellState extends State<BiliAppShell>
       _notifyPlaybackTabsClosed(
         playbackTabIds,
         explicitlyClosedIds:
-            WorkspaceTab(id: '', location: location).isRoot &&
+            _singlePage &&
+                WorkspaceTab(id: '', location: location).isRoot &&
                 activePlaybackId != null
             ? {activePlaybackId}
             : const {},

@@ -6,7 +6,9 @@ import 'package:integration_test/integration_test_driver.dart';
 Future<void> main() => integrationDriver(
   responseDataCallback: (data) async {
     if (data == null) return;
-    final (key, scenario) = data.containsKey('retainedCards')
+    final (key, scenario) = data.containsKey('widePerformance')
+        ? ('widePerformance', 'wide-performance')
+        : data.containsKey('retainedCards')
         ? ('retainedCards', 'retained-cards')
         : data.containsKey('recommendationUpdates')
         ? ('recommendationUpdates', 'recommendation-updates')

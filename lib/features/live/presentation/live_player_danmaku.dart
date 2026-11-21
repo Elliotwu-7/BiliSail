@@ -182,6 +182,12 @@ final class _LivePlayerDanmakuState extends ConsumerState<LivePlayerDanmaku>
           WorkspaceActivity.isActive(context) &&
           widget.settings.danmakuEnabled,
     );
-    return widget.builder(context, LiveDanmakuOverlay(controller: _danmaku));
+    return widget.builder(
+      context,
+      LiveDanmakuOverlay(
+        controller: _danmaku,
+        opacity: widget.settings.danmakuOpacity,
+      ),
+    );
   }
 }

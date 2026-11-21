@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.bilisail.validation.keystore">
+    <uses-sdk android:minSdkVersion="33" android:targetSdkVersion="36" />
+    <application android:label="BiliSail Keystore Probe" android:allowBackup="false" />
+    <instrumentation
+        android:name="dev.bilisail.validation.keystore.KeystoreProbe"
+        android:targetPackage="dev.bilisail.bilisail.test" />
+</manifest>

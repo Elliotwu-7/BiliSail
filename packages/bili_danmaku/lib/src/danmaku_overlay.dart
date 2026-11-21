@@ -11,9 +11,11 @@ final class DanmakuOverlay extends StatefulWidget {
     super.key,
     required this.controller,
     this.bottomInset = 0,
+    this.opacity = 1,
   });
   final DanmakuController controller;
   final double bottomInset;
+  final double opacity;
 
   @override
   State<DanmakuOverlay> createState() => _DanmakuOverlayState();
@@ -44,26 +46,31 @@ final class _DanmakuOverlayState extends State<DanmakuOverlay>
 
   void _onControllerChanged() {
     _arrivalWake?.cancel();
+    _arrivalWake = null;
     if (!_tickerEnabled) {
       _ticker.stop();
       return;
     }
+    final wasActive = _ticker.isActive;
     final needsFrame = widget.controller.needsFrame;
     if (needsFrame) {
-      if (!_ticker.isActive) _ticker.start();
+      if (!wasActive) _ticker.start();
     } else {
       _ticker.stop();
     }
     // Clock confirmations retime the wake without repainting stationary text.
-    // Content revisions also preserve the clearing frame after removal.
-    if (needsFrame || widget.controller.visualRevision != _paintedRevision) {
+    // When the ticker is already running, its vsync tick drives every frame;
+    // avoid extra mid-frame repaints unless content/layout changed.
+    if ((needsFrame && !wasActive) ||
+        widget.controller.visualRevision != _paintedRevision) {
       _repaint.value++;
     }
-    _scheduleArrival();
+    if (!_ticker.isActive) _scheduleArrival();
   }
 
   void _scheduleArrival() {
     _arrivalWake?.cancel();
+    _arrivalWake = null;
     if (!_tickerEnabled || _ticker.isActive) return;
     final delay = widget.controller.nextFrameDelay;
     if (delay != null) {
@@ -127,6 +134,7 @@ final class _DanmakuOverlayState extends State<DanmakuOverlay>
               _repaint,
               MediaQuery.maybeDevicePixelRatioOf(context) ??
                   View.of(context).devicePixelRatio,
+              widget.opacity,
               () => _paintedRevision = widget.controller.visualRevision,
             ),
             size: Size.infinite,
@@ -142,21 +150,24 @@ final class _DanmakuPainter extends CustomPainter {
     this.controller,
     Listenable repaint,
     this.pixelRatio,
+    this.opacity,
     this.onPainted,
   ) : super(repaint: repaint);
   final DanmakuController controller;
   final double pixelRatio;
+  final double opacity;
   final VoidCallback onPainted;
 
   @override
   void paint(Canvas canvas, Size size) {
     canvas.clipRect(Offset.zero & size);
-    controller.paintFrame(canvas, pixelRatio: pixelRatio);
+    controller.paintFrame(canvas, pixelRatio: pixelRatio, opacity: opacity);
     onPainted();
   }
 
   @override
   bool shouldRepaint(_DanmakuPainter oldDelegate) =>
       !identical(controller, oldDelegate.controller) ||
-      pixelRatio != oldDelegate.pixelRatio;
+      pixelRatio != oldDelegate.pixelRatio ||
+      opacity != oldDelegate.opacity;
 }

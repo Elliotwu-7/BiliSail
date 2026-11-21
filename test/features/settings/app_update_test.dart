@@ -57,10 +57,12 @@ ProviderContainer _container(
   _CheckStore store, {
   DateTime? now,
   _SettingsRepository? settings,
+  bool publishedChannel = true,
 }) {
   final container = ProviderContainer(
     overrides: [
       appUpdateRepositoryProvider.overrideWithValue(repository),
+      publishedUpdateChannelProvider.overrideWith((ref) => publishedChannel),
       settingsRepositoryProvider.overrideWithValue(
         settings ?? _SettingsRepository(),
       ),
@@ -113,6 +115,50 @@ Widget _app(
 }
 
 void main() {
+  test(
+    'development installs never query or prompt for public releases',
+    () async {
+      final repository = _UpdateRepository();
+      final store = _CheckStore();
+      final container = _container(repository, store, publishedChannel: false);
+      final controller = container.read(appUpdateControllerProvider.notifier);
+      await controller.checkOnStartup();
+      expect(repository.calls, 0);
+      expect(store.day, isNull);
+      expect(
+        container.read(appUpdateControllerProvider).pendingRelease,
+        isNull,
+      );
+      expect(container.read(appUpdateControllerProvider).message, isNull);
+      await controller.checkManually();
+      expect(repository.calls, 0);
+      expect(
+        container.read(appUpdateControllerProvider).pendingRelease,
+        isNull,
+      );
+      expect(
+        container.read(appUpdateControllerProvider).message,
+        '当前为独立测试版，不接收正式版更新；请通过开发测试安装包覆盖升级。',
+      );
+    },
+  );
+
+  test('update channel follows actual installed package identity', () async {
+    for (final package in [
+      'dev.bilisail.bilisail.test',
+      'dev.bilisail.bilisail',
+    ]) {
+      PackageInfo.setMockInitialValues(
+        appName: 'BiliSail',
+        packageName: package,
+        version: '1.2.4',
+        buildNumber: '12402',
+        buildSignature: '',
+      );
+      expect(await usesPublishedUpdateChannel(), !package.endsWith('.test'));
+    }
+  });
+
   for (final failSave in [false, true]) {
     testWidgets(
       'prerelease switch controls the next check and rolls back failed saves: $failSave',

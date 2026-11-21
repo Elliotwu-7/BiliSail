@@ -10,9 +10,11 @@ final class LiveDanmakuOverlay extends StatefulWidget {
     super.key,
     required this.controller,
     this.bottomInset = 64,
+    this.opacity = 1,
   });
   final LiveDanmakuController controller;
   final double bottomInset;
+  final double opacity;
   @override
   State<LiveDanmakuOverlay> createState() => _LiveDanmakuOverlayState();
 }
@@ -41,24 +43,28 @@ final class _LiveDanmakuOverlayState extends State<LiveDanmakuOverlay>
 
   void _changed() {
     _arrivalWake?.cancel();
+    _arrivalWake = null;
     if (!_tickerEnabled) {
       _ticker.stop();
       return;
     }
+    final wasActive = _ticker.isActive;
     final needsFrame = widget.controller.needsFrame;
     if (needsFrame) {
-      if (!_ticker.isActive) _ticker.start();
+      if (!wasActive) _ticker.start();
     } else {
       _ticker.stop();
     }
-    if (needsFrame || widget.controller.visualRevision != _paintedRevision) {
+    if ((needsFrame && !wasActive) ||
+        widget.controller.visualRevision != _paintedRevision) {
       _repaint.value++;
     }
-    _scheduleArrival();
+    if (!_ticker.isActive) _scheduleArrival();
   }
 
   void _scheduleArrival() {
     _arrivalWake?.cancel();
+    _arrivalWake = null;
     if (!_tickerEnabled || _ticker.isActive) return;
     final delay = widget.controller.nextFrameDelay;
     if (delay != null) {
@@ -121,6 +127,7 @@ final class _LiveDanmakuOverlayState extends State<LiveDanmakuOverlay>
               _repaint,
               MediaQuery.maybeDevicePixelRatioOf(context) ??
                   View.of(context).devicePixelRatio,
+              widget.opacity,
               () => _paintedRevision = widget.controller.visualRevision,
             ),
             size: Size.infinite,
@@ -136,20 +143,23 @@ final class _LivePainter extends CustomPainter {
     this.controller,
     Listenable repaint,
     this.pixelRatio,
+    this.opacity,
     this.onPainted,
   ) : super(repaint: repaint);
   final LiveDanmakuController controller;
   final double pixelRatio;
+  final double opacity;
   final VoidCallback onPainted;
   @override
   void paint(Canvas canvas, Size size) {
     canvas.clipRect(Offset.zero & size);
-    controller.paintFrame(canvas, pixelRatio: pixelRatio);
+    controller.paintFrame(canvas, pixelRatio: pixelRatio, opacity: opacity);
     onPainted();
   }
 
   @override
   bool shouldRepaint(_LivePainter oldDelegate) =>
       !identical(controller, oldDelegate.controller) ||
-      pixelRatio != oldDelegate.pixelRatio;
+      pixelRatio != oldDelegate.pixelRatio ||
+      opacity != oldDelegate.opacity;
 }

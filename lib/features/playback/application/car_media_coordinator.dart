@@ -25,9 +25,48 @@ final class CarMediaCoordinator {
   bool _closed = false;
   Future<void>? _initializing;
   List<String> _pending = const [];
+  final Stopwatch _clock = Stopwatch()..start();
   PlaybackSnapshot? _lastSnapshot;
-  String? _lastMetadataKey;
-  String? _lastPayloadKey;
+  int _lastMediaStateElapsedMs = -10000;
+  String? _lastMetaTitle;
+  String? _lastMetaAuthor;
+  String? _lastMetaAlbum;
+  String? _lastMetaCover;
+  int? _lastMetaDurationMs;
+  String? _lastPayloadVideoId;
+  String? _lastPayloadCid;
+  String? _lastPayloadTitle;
+  String? _lastPayloadAuthor;
+  String? _lastPayloadAlbum;
+  String? _lastPayloadCover;
+  int? _lastPayloadDurationMs;
+  PlaybackPhase? _lastPayloadPhase;
+  int _lastPayloadElapsedMs = -10000;
+  int _lastPayloadPositionMs = 0;
+  double _lastPayloadRate = 1.0;
+  bool _lastPayloadPlaying = false;
+
+  void _resetPublishCache() {
+    _lastSnapshot = null;
+    _lastMediaStateElapsedMs = -10000;
+    _lastMetaTitle = null;
+    _lastMetaAuthor = null;
+    _lastMetaAlbum = null;
+    _lastMetaCover = null;
+    _lastMetaDurationMs = null;
+    _lastPayloadVideoId = null;
+    _lastPayloadCid = null;
+    _lastPayloadTitle = null;
+    _lastPayloadAuthor = null;
+    _lastPayloadAlbum = null;
+    _lastPayloadCover = null;
+    _lastPayloadDurationMs = null;
+    _lastPayloadPhase = null;
+    _lastPayloadElapsedMs = -10000;
+    _lastPayloadPositionMs = 0;
+    _lastPayloadRate = 1.0;
+    _lastPayloadPlaying = false;
+  }
 
   Future<void> initialize() => _initializing ??= _initialize();
 
@@ -58,9 +97,7 @@ final class CarMediaCoordinator {
       _session?.snapshots.removeListener(_onSnapshot);
       _session = session;
       _session!.snapshots.addListener(_onSnapshot);
-      _lastSnapshot = null;
-      _lastMetadataKey = null;
-      _lastPayloadKey = null;
+      _resetPublishCache();
     }
     _next = next;
     _canNext = canNext;
@@ -77,9 +114,7 @@ final class CarMediaCoordinator {
     _next = null;
     _canNext = false;
     _canPrevious = null;
-    _lastSnapshot = null;
-    _lastMetadataKey = null;
-    _lastPayloadKey = null;
+    _resetPublishCache();
     unawaited(_channel.invokeMethod<void>('clear').catchError((_) {}));
   }
 
@@ -138,16 +173,23 @@ final class CarMediaCoordinator {
     final session = _session;
     if (session == null) return;
     final title = session.title;
+    final author = session.detail?.summary.author ?? '';
+    final album = session.part?.title ?? '';
+    final cover = session.detail?.summary.coverUrl ?? '';
     final snapshot = session.snapshots.value;
-    final metadataKey = [
-      title,
-      session.detail?.summary.author ?? '',
-      session.part?.title ?? '',
-      session.detail?.summary.coverUrl ?? '',
-      snapshot.duration.inMilliseconds,
-    ].join('\u0000');
-    if (metadataKey == _lastMetadataKey) return;
-    _lastMetadataKey = metadataKey;
+    final durationMs = snapshot.duration.inMilliseconds;
+    if (_lastMetaTitle == title &&
+        _lastMetaAuthor == author &&
+        _lastMetaAlbum == album &&
+        _lastMetaCover == cover &&
+        _lastMetaDurationMs == durationMs) {
+      return;
+    }
+    _lastMetaTitle = title;
+    _lastMetaAuthor = author;
+    _lastMetaAlbum = album;
+    _lastMetaCover = cover;
+    _lastMetaDurationMs = durationMs;
     unawaited(
       _channel
           .invokeMethod<void>('setMetadata', {
@@ -155,49 +197,70 @@ final class CarMediaCoordinator {
             'displayTitle': title,
             'artist': session.detail?.summary.author,
             'album': session.part?.title,
-            'durationMs': snapshot.duration.inMilliseconds,
+            'durationMs': durationMs,
             'artUri': session.detail?.summary.coverUrl,
           })
           .catchError((_) {}),
     );
-    _publishXsfPayload(snapshot);
+    _publishXsfPayload(snapshot, force: true);
   }
 
-  void _publishXsfPayload(PlaybackSnapshot snapshot) {
+  void _publishXsfPayload(PlaybackSnapshot snapshot, {bool force = false}) {
     final session = _session;
     if (session == null) return;
     final playing =
         snapshot.phase == PlaybackPhase.playing ||
         snapshot.phase == PlaybackPhase.buffering;
-    final mediaId = [
-      session.detail?.summary.id.value ?? session.title,
-      session.part?.cid ?? '',
-    ].join(':');
+    final videoId = session.detail?.summary.id.value ?? session.title;
+    final cid = session.part?.cid ?? '';
+    final title = session.title;
     final artist = session.detail?.summary.author ?? '';
     final album = session.part?.title ?? 'BiliSail';
     final cover = session.detail?.summary.coverUrl ?? '';
     final positionMs = snapshot.position.inMilliseconds.clamp(0, 2147483647);
     final durationMs = snapshot.duration.inMilliseconds.clamp(0, 2147483647);
-    final payloadKey = [
-      mediaId,
-      session.title,
-      artist,
-      album,
-      cover,
-      positionMs,
-      durationMs,
-      playing,
-      snapshot.phase.name,
-    ].join('\u0000');
-    if (_lastPayloadKey == payloadKey) return;
-    _lastPayloadKey = payloadKey;
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final sameStatic =
+        _lastPayloadVideoId == videoId &&
+        _lastPayloadCid == cid &&
+        _lastPayloadTitle == title &&
+        _lastPayloadAuthor == artist &&
+        _lastPayloadAlbum == album &&
+        _lastPayloadCover == cover &&
+        _lastPayloadDurationMs == durationMs &&
+        _lastPayloadPlaying == playing &&
+        _lastPayloadPhase == snapshot.phase &&
+        _lastPayloadRate == snapshot.rate;
+    final elapsedNow = _clock.elapsedMilliseconds;
+    final elapsedMs = elapsedNow - _lastPayloadElapsedMs;
+    final expectedPositionMs = _lastPayloadPlaying
+        ? _lastPayloadPositionMs + (elapsedMs * _lastPayloadRate).round()
+        : _lastPayloadPositionMs;
+    final seeked = (positionMs - expectedPositionMs).abs() >= 1500;
+    // XSF/MediaControl extrapolate progress from progressWallMs and treat a
+    // playing payload as fresh for 30s. Keep steady-state heartbeats at 5s to
+    // avoid spawning root mirror processes twice every second during playback.
+    if (!force && sameStatic && !seeked && elapsedMs < 5000) {
+      return;
+    }
+    _lastPayloadVideoId = videoId;
+    _lastPayloadCid = cid;
+    _lastPayloadTitle = title;
+    _lastPayloadAuthor = artist;
+    _lastPayloadAlbum = album;
+    _lastPayloadCover = cover;
+    _lastPayloadDurationMs = durationMs;
+    _lastPayloadPhase = snapshot.phase;
+    _lastPayloadElapsedMs = elapsedNow;
+    _lastPayloadPositionMs = positionMs;
+    _lastPayloadRate = snapshot.rate;
+    _lastPayloadPlaying = playing;
+    final wallNow = DateTime.now().millisecondsSinceEpoch;
     unawaited(
       _channel
           .invokeMethod<void>('setXsfPayload', {
             'appName': 'BiliSail',
-            'mediaId': mediaId,
-            'title': session.title,
+            'mediaId': '$videoId:$cid',
+            'title': title,
             'subtitle': artist,
             'artist': artist,
             'album': album,
@@ -207,8 +270,8 @@ final class CarMediaCoordinator {
             'durationMs': durationMs,
             'sourceType': 6,
             'playing': playing,
-            'progressWallMs': now,
-            'updatedAtMs': now,
+            'progressWallMs': wallNow,
+            'updatedAtMs': wallNow,
           })
           .catchError((_) {}),
     );
@@ -216,19 +279,30 @@ final class CarMediaCoordinator {
 
   void _publishState(PlaybackSnapshot snapshot, {bool force = false}) {
     final previous = _lastSnapshot;
-    // Position updates are useful to the car, but do not rewrite the native
-    // session for every media clock tick when the visible state is unchanged.
-    if (!force &&
+    final elapsedNow = _clock.elapsedMilliseconds;
+    final stateChanged =
+        force ||
+        previous == null ||
+        previous.phase != snapshot.phase ||
+        previous.desiredPlaying != snapshot.desiredPlaying ||
+        previous.duration != snapshot.duration ||
+        previous.rate != snapshot.rate;
+    final elapsedMs = elapsedNow - _lastMediaStateElapsedMs;
+    final expectedPositionMs =
+        previous != null && previous.phase == PlaybackPhase.playing
+        ? previous.position.inMilliseconds + (elapsedMs * previous.rate).round()
+        : (previous?.position.inMilliseconds ?? 0);
+    final seeked =
         previous != null &&
-        previous.phase == snapshot.phase &&
-        previous.desiredPlaying == snapshot.desiredPlaying &&
-        (snapshot.position - previous.position).abs() <
-            const Duration(milliseconds: 500) &&
-        previous.duration == snapshot.duration) {
+        (snapshot.position.inMilliseconds - expectedPositionMs).abs() >= 1500;
+    // Android MediaSession extrapolates playback position using speed and
+    // updateTime; steady playback only needs periodic drift correction.
+    if (!stateChanged && !seeked && elapsedMs < 2000) {
       return;
     }
     _lastSnapshot = snapshot;
-    _publishXsfPayload(snapshot);
+    _lastMediaStateElapsedMs = elapsedNow;
+    _publishXsfPayload(snapshot, force: stateChanged || seeked);
     final state = switch (snapshot.phase) {
       PlaybackPhase.playing => 'playing',
       PlaybackPhase.buffering => 'buffering',

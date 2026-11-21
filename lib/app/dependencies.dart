@@ -290,7 +290,11 @@ class AppDependencies {
       loadAppDevice: () => dependencies.appRecommendationIdentity.deviceId(),
       api: api,
       requests: requests,
-      credentials: credentials ?? SystemCredentialStore(),
+      credentials:
+          credentials ??
+          (Platform.isAndroid
+              ? AndroidCompatibleCredentialStore()
+              : SystemCredentialStore()),
       onSessionChanged: (scope) async {
         try {
           await downloads.sessionChanged();
@@ -335,7 +339,13 @@ class AppDependencies {
       downloadSources,
       downloadAccountSubscription,
       appRecommendationCredentials ??
-          SystemCredentialStore(keyPrefix: 'bilisail.app_recommendation.v1'),
+          (Platform.isAndroid
+              ? AndroidCompatibleCredentialStore(
+                  keyPrefix: 'bilisail.app_recommendation.v1',
+                )
+              : SystemCredentialStore(
+                  keyPrefix: 'bilisail.app_recommendation.v1',
+                )),
     );
     return dependencies;
   }
@@ -361,6 +371,9 @@ class AppDependencies {
           ApiPlaybackRepository(api, requests),
         ),
         appUpdateRepositoryProvider.overrideWithValue(updates),
+        publishedUpdateChannelProvider.overrideWith(
+          (ref) => usesPublishedUpdateChannel(),
+        ),
         updateCheckStoreProvider.overrideWithValue(
           SqliteUpdateCheckStore(database),
         ),

@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:bili_danmaku/bili_danmaku.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -330,6 +332,44 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     },
   );
+
+  testWidgets(
+    'VOD steady playing sync confirmations do not trigger extra visual revisions or repaints',
+    (tester) async {
+      final scene = _Scene(live: false);
+      addTearDown(scene.dispose);
+      scene.add(DanmakuMode.scroll);
+      await scene.mount(tester);
+      final initialRevision = scene.vod.visualRevision;
+      final initialPaints = scene.paints;
+      scene.now += const Duration(milliseconds: 30);
+      scene.sync();
+      scene.now += const Duration(milliseconds: 30);
+      scene.sync();
+      expect(scene.vod.visualRevision, initialRevision);
+      // Even without ticking a vsync frame, redundant syncs did not mutate
+      // visualRevision; pumping one vsync frame advances smoothly once.
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(scene.paints, initialPaints + 1);
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
+
+  test('live danmaku releases raster cache when disabled', () {
+    final controller = LiveDanmakuController(monotonicNow: () => Duration.zero);
+    addTearDown(controller.dispose);
+    controller.configure(area: 1, speed: 1, maxPerSecond: 0);
+    controller.setViewport(width: 800, height: 400);
+    controller.add(const [LiveDanmakuEvent(id: '1', text: 'hello live')]);
+    final placement = controller.frame().single;
+    final recorder = ui.PictureRecorder();
+    controller.paintText(placement.event, Canvas(recorder), Offset.zero);
+    recorder.endRecording().dispose();
+    expect(controller.textRasterBytes, greaterThan(0));
+    controller.setEnabled(false);
+    expect(controller.visibleCount, 0);
+    expect(controller.textRasterBytes, 0);
+  });
 }
 
 final class _Scene {

@@ -14,12 +14,14 @@ final class CanvasDanmakuRenderer {
   late final _painter = _PositionedDanmakuPainter(_items);
   Canvas? _canvas;
   double _pixelRatio = 1;
+  double _opacity = 1;
   int _used = 0;
 
-  void beginFrame(Canvas canvas, double pixelRatio) {
+  void beginFrame(Canvas canvas, double pixelRatio, {double opacity = 1}) {
     assert(_canvas == null);
     _canvas = canvas;
     _pixelRatio = pixelRatio;
+    _opacity = opacity.isFinite ? opacity.clamp(0.0, 1.0) : 1.0;
     _used = 0;
   }
 
@@ -60,6 +62,7 @@ final class CanvasDanmakuRenderer {
     final canvas = _canvas;
     if (canvas == null || _items.isEmpty) return;
     _painter.pixelRatio = _pixelRatio;
+    _painter.opacity = _opacity;
     _painter.paint(canvas, Size.zero);
     for (final item in _items) {
       // Images are borrowed; only DanmakuTextLayouts disposes them.
@@ -73,6 +76,7 @@ final class CanvasDanmakuRenderer {
       flush();
     } finally {
       _canvas = null;
+      _opacity = 1;
       for (final item in _items) {
         item.image = null;
       }
@@ -94,9 +98,16 @@ final class _PositionedDanmakuPainter extends BaseDanmakuPainter {
         devicePixelRatio: 1,
         running: false,
         tick: 0,
+        // DanmakuOverlay/LiveDanmakuOverlay already draw inside a
+        // RepaintBoundary CustomPaint canvas. Recording a nested PictureRecorder
+        // per frame adds native SkPicture allocation/replay overhead without
+        // cross-frame reuse.
+        batchThreshold: 0x3fffffff,
       );
 
   double pixelRatio = 1;
+  double opacity = 1;
+  final Paint _alphaPaint = Paint()..filterQuality = FilterQuality.low;
 
   @override
   void paintDanmaku(
@@ -104,12 +115,40 @@ final class _PositionedDanmakuPainter extends BaseDanmakuPainter {
     Size size,
     upstream.DanmakuItem<Object?> item,
   ) {
-    BaseDanmakuPainter.paintImg(
-      canvas,
-      item,
-      item.xPosition,
-      item.yPosition,
-      pixelRatio,
-    );
+    if (opacity >= 1.0) {
+      BaseDanmakuPainter.paintImg(
+        canvas,
+        item,
+        item.xPosition,
+        item.yPosition,
+        pixelRatio,
+      );
+      return;
+    }
+    final alpha = (opacity * 255).round().clamp(0, 255);
+    if (alpha <= 0) return;
+    _alphaPaint.color = Color.fromARGB(alpha, 255, 255, 255);
+    final img = item.image!;
+    if (pixelRatio == 1.0) {
+      canvas.drawImage(
+        img,
+        Offset(item.xPosition, item.yPosition),
+        _alphaPaint,
+      );
+    } else {
+      final src = Rect.fromLTWH(
+        0,
+        0,
+        img.width.toDouble(),
+        img.height.toDouble(),
+      );
+      final dst = Rect.fromLTWH(
+        item.xPosition,
+        item.yPosition,
+        item.width,
+        item.height,
+      );
+      canvas.drawImageRect(img, src, dst, _alphaPaint);
+    }
   }
 }

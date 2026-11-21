@@ -182,6 +182,13 @@ final class LiveDanmakuController extends ChangeNotifier {
     if (_enabled == enabled) return;
     _enabled = enabled;
     clear();
+    if (!enabled) releaseRasterCache();
+  }
+
+  /// Releases rebuildable raster bitmaps while retaining bounded text layouts.
+  void releaseRasterCache() {
+    _layouts.releaseRasters();
+    _rasterProtectionDirty = true;
   }
 
   void clear() {
@@ -299,9 +306,9 @@ final class LiveDanmakuController extends ChangeNotifier {
 
   /// Paint the current receipt-clock frame in arrival order without building
   /// an intermediate position list. The caller owns clipping.
-  void paintFrame(Canvas canvas, {double pixelRatio = 1}) {
+  void paintFrame(Canvas canvas, {double pixelRatio = 1, double opacity = 1}) {
     final ratio = pixelRatio.isFinite && pixelRatio > 0 ? pixelRatio : 1.0;
-    _layouts.beginFrame(canvas, ratio);
+    _layouts.beginFrame(canvas, ratio, opacity: opacity);
     try {
       _visitFrame((event, x, y) {
         paintText(event, canvas, Offset(x, y), pixelRatio: ratio);

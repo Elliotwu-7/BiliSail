@@ -21,6 +21,7 @@ final appUpdateLinkOpenerProvider = Provider<Future<bool> Function(Uri)>(
 final updateClockProvider = Provider<DateTime Function()>(
   (ref) => DateTime.now,
 );
+final publishedUpdateChannelProvider = FutureProvider<bool>((ref) => true);
 final installedAppVersionProvider = FutureProvider<AppVersion>(
   (ref) => ref.watch(appUpdateRepositoryProvider).installedVersion(),
 );
@@ -86,6 +87,18 @@ final class AppUpdateController extends Notifier<AppUpdateState> {
   Future<void> _run(bool automatic, RequestCancellation cancellation) async {
     try {
       await (() async {
+        final publishedChannel = await ref.read(
+          publishedUpdateChannelProvider.future,
+        );
+        if (!ref.mounted || cancellation.isCancelled) return;
+        if (!publishedChannel) {
+          state = AppUpdateState(
+            message: _manualRequested
+                ? '当前为独立测试版，不接收正式版更新；请通过开发测试安装包覆盖升级。'
+                : null,
+          );
+          return;
+        }
         if (automatic) {
           final now = ref.read(updateClockProvider)().toLocal();
           final day =

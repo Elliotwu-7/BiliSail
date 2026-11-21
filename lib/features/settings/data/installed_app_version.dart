@@ -3,6 +3,13 @@ import 'package:package_info_plus/package_info_plus.dart';
 import '../../../domain/app_failure.dart';
 import '../domain/app_update.dart';
 
+Future<bool> usesPublishedUpdateChannel() async {
+  final info = await PackageInfo.fromPlatform().timeout(
+    const Duration(seconds: 5),
+  );
+  return info.packageName != 'dev.bilisail.bilisail.test';
+}
+
 Future<AppVersion> loadInstalledAppVersion() async {
   // Release scripts supply the source revision: split Android APK versionCode
   // includes an ABI offset and is not the Flutter +N used in Release tags.
