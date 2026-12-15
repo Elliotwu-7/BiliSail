@@ -16,19 +16,54 @@ Java.perform(function () {
   // The same bridge is shipped in the local .test APK and the production APK.
   // Resolve the active package from the app-owned payload when available so
   // receiver/binder registration never points at the other build identity.
+  var BILI_PACKAGES = ['dev.bilisail.bilisail.test', 'dev.bilisail.bilisail'];
+  function isValidBiliPackage(pkg) {
+    return pkg === 'dev.bilisail.bilisail' || pkg === 'dev.bilisail.bilisail.test';
+  }
   function detectBiliPackage() {
     var fallback = 'dev.bilisail.bilisail';
+    try {
+      var File0 = Java.use('java.io.File');
+      var Files0 = Java.use('java.nio.file.Files');
+      var JString0 = Java.use('java.lang.String');
+      var probePaths = [
+        '/data/local/tmp/wyyyy_frida/bilisail_payload.json',
+        '/storage/emulated/10/Android/data/dev.bilisail.bilisail.test/cache/car_media/xsf_payload.json',
+        '/storage/emulated/10/Android/data/dev.bilisail.bilisail/cache/car_media/xsf_payload.json',
+        '/storage/emulated/0/Android/data/dev.bilisail.bilisail.test/cache/car_media/xsf_payload.json',
+        '/storage/emulated/0/Android/data/dev.bilisail.bilisail/cache/car_media/xsf_payload.json'
+      ];
+      var bestPkg = '';
+      var bestTs = -1;
+      for (var i = 0; i < probePaths.length; i++) {
+        try {
+          var f0 = File0.$new(probePaths[i]);
+          if (!f0.exists() || !f0.canRead() || f0.length() <= 0) continue;
+          var raw0 = JString0.$new(Files0.readAllBytes(f0.toPath()), 'UTF-8').toString();
+          var m0 = raw0.match(/"packageName"\s*:\s*"(dev\.bilisail\.bilisail(?:\.test)?)"/);
+          if (!m0 || !m0[1]) continue;
+          var ts0 = raw0.match(/"updatedAtMs"\s*:\s*(-?\d+)/);
+          var t0 = ts0 && ts0[1] ? Number(ts0[1]) : 0;
+          if (!bestPkg || t0 > bestTs) {
+            bestPkg = m0[1];
+            bestTs = t0;
+          }
+        } catch (_) { }
+      }
+      if (bestPkg) return bestPkg;
+    } catch (_) { }
     try {
       var Runtime0 = Java.use('java.lang.Runtime');
       var BufferedReader0 = Java.use('java.io.BufferedReader');
       var InputStreamReader0 = Java.use('java.io.InputStreamReader');
       var process0 = Runtime0.getRuntime().exec('cat /data/local/tmp/wyyyy_frida/bilisail_payload.json');
       var reader0 = BufferedReader0.$new(InputStreamReader0.$new(process0.getInputStream(), 'UTF-8'));
-      var raw0 = '';
+      var raw1 = '';
       var line0;
-      while ((line0 = reader0.readLine()) !== null) raw0 += '' + line0;
+      while ((line0 = reader0.readLine()) !== null) raw1 += '' + line0;
       reader0.close();
-      var match0 = raw0.match(/"packageName"\s*:\s*"(dev\.bilisail\.bilisail(?:\.test)?)"/);
+      process0.destroy();
+      var match0 = raw1.match(/"packageName"\s*:\s*"(dev\.bilisail\.bilisail(?:\.test)?)"/);
       if (match0 && match0[1]) return match0[1];
     } catch (_) { }
     return fallback;
@@ -37,6 +72,15 @@ Java.perform(function () {
   var APP_NAME = 'BiliSail';
   var CONTROL_PACKAGE = 'com.flyme.auto.mediacontrol';
   var QUEUE_ID = PKG + ':queue';
+  function syncBiliPackage(nextPkg) {
+    if (!isValidBiliPackage(nextPkg) || nextPkg === PKG) return;
+    PKG = nextPkg;
+    QUEUE_ID = PKG + ':queue';
+    if (SOURCE_DEFS && SOURCE_DEFS.length > 0) {
+      SOURCE_DEFS[0].pkg = PKG;
+      SOURCE_DEFS[0].icon = 'android.resource://' + PKG + '/mipmap/ic_launcher';
+    }
+  }
   var PAYLOAD_FILE = '/data/local/tmp/wyyyy_frida/bilisail_payload.json';
   // v974: also probe app cache fallback written by NextNewFridaBootstrap when /data/local/tmp rename fails.
   var PAYLOAD_FILE_FALLBACKS = null;
@@ -184,34 +228,38 @@ Java.perform(function () {
     currentUserId = processUserId;
   }
   if (currentUserId < 0) currentUserId = 0;
-  PAYLOAD_FILE_FALLBACKS = [
-    PAYLOAD_FILE,
-    '/data/local/tmp/wyyyy_frida/bilisail_payload.json',
-    '/data/user/' + currentUserId + '/' + PKG + '/cache/car_media/xsf_payload.json',
-    '/data/data/' + PKG + '/cache/car_media/xsf_payload.json'
-  ];
+  PAYLOAD_FILE_FALLBACKS = [PAYLOAD_FILE];
+  for (var pIdx = 0; pIdx < BILI_PACKAGES.length; pIdx++) {
+    var pName = BILI_PACKAGES[pIdx];
+    PAYLOAD_FILE_FALLBACKS.push('/storage/emulated/' + currentUserId + '/Android/data/' + pName + '/cache/car_media/xsf_payload.json');
+    PAYLOAD_FILE_FALLBACKS.push('/data/user/' + currentUserId + '/' + pName + '/cache/car_media/xsf_payload.json');
+    PAYLOAD_FILE_FALLBACKS.push('/data/data/' + pName + '/cache/car_media/xsf_payload.json');
+  }
   var File = Java.use('java.io.File');
   var Files = Java.use('java.nio.file.Files');
   var FileOutputStream = Java.use('java.io.FileOutputStream');
   var Process = Java.use('android.os.Process');
   var INSTANCE_MARKER = '/data/local/tmp/wyyyy_frida/bilisail_xsf_instance.txt';
+  // Guard only within the active Frida JS runtime: LKStore FridaHub hot-rebinds
+  // the same target PID with a fresh frida-inject process after releasing or
+  // rebuilding a composite bundle, so an on-disk PID marker must never skip hooks.
   function claimScriptInstance() {
+    var runtimeScope = (typeof globalThis !== 'undefined') ? globalThis : null;
+    if (runtimeScope && runtimeScope.__bilisailXsfSlotInstalled) {
+      console.log(READY);
+      return false;
+    }
+    if (runtimeScope) runtimeScope.__bilisailXsfSlotInstalled = true;
     try {
       var pid = '' + Process.myPid();
       var marker = File.$new(INSTANCE_MARKER);
-      if (marker.exists()) {
-        var old = JString.$new(Files.readAllBytes(marker.toPath()), 'UTF-8').toString();
-        if (old.indexOf('pid=' + pid + '\n') === 0 && old.indexOf('dynamic-owner-yield') >= 0) {
-          console.log(TAG + ' duplicate instance skipped pid=' + pid);
-          return false;
-        }
-      }
+      var parent = marker.getParentFile();
+      if (parent && !parent.exists()) parent.mkdirs();
       var out = FileOutputStream.$new(INSTANCE_MARKER, false);
       out.write(JString.$new('pid=' + pid + '\n' + READY + '\n').getBytes('UTF-8'));
       out.close();
     } catch (e) {
-      // A marker is only an idempotency aid; never block the adapter if DAC
-      // prevents writing /data/local/tmp.
+      // Diagnostic marker only; never block the adapter if DAC prevents writing /data/local/tmp.
     }
     return true;
   }
@@ -928,6 +976,9 @@ Java.perform(function () {
 
   function normalizePayload(parsed) {
     var next = Object.assign({}, payload, parsed || {});
+    if (isValidBiliPackage(next.packageName)) {
+      syncBiliPackage(next.packageName);
+    }
     next.packageName = PKG;
     next.appName = APP_NAME;
     // Apple payload may write progress/position/duration aliases and updatedAtMs clock.
@@ -1638,17 +1689,20 @@ Java.perform(function () {
     return sendControl('watchdog', 'xsf.auto_end');
   }
 
-  function readPayloadText(path) {
-    var text = '';
+  function readDirectPayloadText(path) {
     try {
       var candidate = File.$new(path);
       if (candidate.exists() && candidate.canRead() && candidate.length() > 0) {
-        text = JString.$new(Files.readAllBytes(candidate.toPath()), 'UTF-8').toString();
+        return asString(JString.$new(Files.readAllBytes(candidate.toPath()), 'UTF-8').toString(), '');
       }
     } catch (_) { }
+    return '';
+  }
+
+  function readPayloadText(path) {
+    var text = readDirectPayloadText(path);
     // The app cache is private to the BiliSail UID. The injected system
-    // process reads it through the already-authorized root worker when DAC
-    // blocks direct FileInputStream access.
+    // process reads it through shell/su only when direct File access fails.
     if (!hasText(text)) {
       text = shellOutput('cat "' + asString(path, '') + '" 2>/dev/null');
     }
@@ -1659,20 +1713,33 @@ Java.perform(function () {
     return safe(false, function () {
       var bestText = '';
       var bestUpdatedAt = -1;
+      // Fast direct-read pass first so missing sibling paths never spawn sh/su every pump tick.
       for (var i = 0; i < PAYLOAD_FILE_FALLBACKS.length; i++) {
-        var path = PAYLOAD_FILE_FALLBACKS[i];
-        var candidateText = readPayloadText(path);
-        if (!hasText(candidateText)) continue;
-        var updatedAt = -1;
+        var directText = readDirectPayloadText(PAYLOAD_FILE_FALLBACKS[i]);
+        if (!hasText(directText)) continue;
+        var directTs = -1;
         try {
-          var candidate = JSON.parse(candidateText);
-          updatedAt = asNumber(candidate.updatedAtMs, -1);
+          var directParsed = JSON.parse(directText);
+          directTs = asNumber(directParsed.updatedAtMs, -1);
         } catch (_) { }
-        // Prefer the newest producer timestamp. If absent, keep the first
-        // readable path, which is the app-owned payload path.
-        if (!hasText(bestText) || updatedAt > bestUpdatedAt) {
-          bestText = candidateText;
-          bestUpdatedAt = updatedAt;
+        if (!hasText(bestText) || directTs > bestUpdatedAt) {
+          bestText = directText;
+          bestUpdatedAt = directTs;
+        }
+      }
+      if (!hasText(bestText)) {
+        for (var j = 0; j < PAYLOAD_FILE_FALLBACKS.length; j++) {
+          var candidateText = readPayloadText(PAYLOAD_FILE_FALLBACKS[j]);
+          if (!hasText(candidateText)) continue;
+          var updatedAt = -1;
+          try {
+            var candidate = JSON.parse(candidateText);
+            updatedAt = asNumber(candidate.updatedAtMs, -1);
+          } catch (_) { }
+          if (!hasText(bestText) || updatedAt > bestUpdatedAt) {
+            bestText = candidateText;
+            bestUpdatedAt = updatedAt;
+          }
         }
       }
       if (!hasText(bestText)) return false;
@@ -2079,7 +2146,7 @@ Java.perform(function () {
     var clientClass = IMusicClient.class;
     var infoClass = IClientPlaybackInfo.class;
     musicClientHandler = Java.registerClass({
-      name: 'com.apple.android.music.frida.NextNewXsfMusicClientHandler',
+      name: 'dev.bilisail.frida.BiliSailXsfMusicClientHandler' + String(Date.now()),
       implements: [InvocationHandler],
       methods: {
         invoke: [{

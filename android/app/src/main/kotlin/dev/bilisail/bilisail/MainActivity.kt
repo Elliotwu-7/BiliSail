@@ -1,5 +1,6 @@
 package dev.bilisail.bilisail
 
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.res.Configuration
 import io.flutter.embedding.android.FlutterActivity
@@ -12,6 +13,10 @@ class MainActivity : FlutterActivity() {
     private var mobileWindow: MobileWindowHandler? = null
     private var carMedia: CarMediaBridge? = null
     private var credentialStorage: CredentialStorageHandler? = null
+    private var lkStoreUpdateChecker: LkStoreUpdateChecker? = null
+    private var pendingLkStoreUpdate: LkStoreUpdateChecker.UpdatePrompt? = null
+    private var lkStoreUpdateDialog: AlertDialog? = null
+    private var activityResumed = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -21,14 +26,18 @@ class MainActivity : FlutterActivity() {
         mobileWindow = MobileWindowHandler(this, flutterEngine.dartExecutor.binaryMessenger)
         carMedia = CarMediaBridge(this, flutterEngine.dartExecutor.binaryMessenger)
         credentialStorage = CredentialStorageHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        scheduleLkStoreUpdateCheck()
     }
 
     override fun onResume() {
         super.onResume()
+        activityResumed = true
         mobileWindow?.setResumed(true)
+        maybeShowPendingLkStoreUpdate()
     }
 
     override fun onPause() {
+        activityResumed = false
         mobileWindow?.setResumed(false)
         super.onPause()
     }
@@ -54,7 +63,15 @@ class MainActivity : FlutterActivity() {
         downloadStorage?.onPermissionResult(requestCode)
     }
 
+    override fun onDestroy() {
+        dismissLkStoreUpdateDialog()
+        super.onDestroy()
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        dismissLkStoreUpdateDialog()
+        pendingLkStoreUpdate = null
+        lkStoreUpdateChecker = null
         mobileWindow?.close()
         mobileWindow = null
         carMedia?.close()
@@ -68,5 +85,41 @@ class MainActivity : FlutterActivity() {
         imageExport?.close()
         imageExport = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    private fun scheduleLkStoreUpdateCheck() {
+        val checker = lkStoreUpdateChecker ?: LkStoreUpdateChecker(applicationContext).also {
+            lkStoreUpdateChecker = it
+        }
+        Thread(
+            {
+                val prompt = checker.checkForUpdate() ?: return@Thread
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    pendingLkStoreUpdate = prompt
+                    maybeShowPendingLkStoreUpdate()
+                }
+            },
+            "bilisail.lkstore-update",
+        ).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun maybeShowPendingLkStoreUpdate() {
+        if (!activityResumed || isFinishing || isDestroyed) return
+        if (lkStoreUpdateDialog?.isShowing == true) return
+        val prompt = pendingLkStoreUpdate ?: return
+        val checker = lkStoreUpdateChecker ?: return
+        pendingLkStoreUpdate = null
+        lkStoreUpdateDialog = LkStoreUpdateChecker.showUpdateDialog(this, prompt) { dismissedVc ->
+            checker.markDismissed(dismissedVc)
+        }
+    }
+
+    private fun dismissLkStoreUpdateDialog() {
+        runCatching { lkStoreUpdateDialog?.dismiss() }
+        lkStoreUpdateDialog = null
     }
 }

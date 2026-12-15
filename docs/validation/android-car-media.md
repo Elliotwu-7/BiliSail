@@ -1,6 +1,6 @@
 # Android 车机媒体会话适配记录
 
-更新日期：2026-11-02。
+更新日期：2026-11-26。
 
 BiliSail 已接入 Android 标准 `MediaSession`，用于把当前 Bilibili 播放会话提供给车机媒体消费者，并接收媒体按键和显式车机控制命令。适配桥位于 `android/app/src/main/kotlin/dev/bilisail/bilisail/CarMediaBridge.kt`、`CarMediaButtonReceiver.kt` 和 `lib/features/playback/application/car_media_coordinator.dart`。
 
@@ -72,4 +72,57 @@ APK 内的 `assets/car_media/inject_xsf_session_bilisail.js` 运行在 `ecarx.xs
 
 2026-11-02 在 31081 复现并修复了一条“占死 XSF”的路径：MediaControl watchdog 在 `latestMediaInfoBean` 为空时无条件重绑缓存的 `lastPlaybackInfo`，启动时的 `boot-last` 也会复活旧对象；而 BiliSail payload 已经是过期的 `playing=true`。修复后，`watchdog`、`boot` 和 `field g` 恢复路径统一要求 payload 的 `updatedAtMs` 在 30 秒内且仍为 playing；当前 owner 已过期时会丢弃缓存恢复对象。重新注入 31081 后，XSF 日志出现 `force payload paused reason=app-not-running`、`neutralize framework media session`、`neutralize cold-paused token`，MediaControl 没有 selected owner，`dumpsys media_session` 中也没有 BiliSail 会话。
 
-当前脚本基于车上已验证的 Flyme-NET E371 类名和 `EasMediaSession` 接口，仍需在每次车机系统升级后重新核对混淆类。它不代表普通 APK 获得了 `signature|privileged` 的 EAS 权限；权限绕过和进程注入仍由车机已有的 root worker 完成。
+当前脚本基于车上已验证的 Flyme-NET E371 类名和 `EasMediaSession` 接口，仍需在每次车机系统升级后重新核对混淆类。它不代表普通 APK 获得了 `signature|privileged` 的 EAS 权限；权限绕过和进程注入由车机侧的 LKStore FridaHub（或旧版手动 root worker）完成。
+
+## LKStore 统一总线（FridaHub）与 HTTP API `:39092` 双通道接入
+
+为摆脱手动 `deploy-frida-bridge.sh` 与独立 `wyyyy_frida` 注入循环，避免与网易云/汽水/EvilToad 等多车机应用重复注入同一个目标进程，BiliSail 已接入 LKStore 统一车机总线与本地 HTTP API，实现受控多槽位托管与退出释放：
+
+- **双通道客户端**：`android/app/src/main/kotlin/dev/bilisail/bilisail/LkStoreFridaClient.kt`
+  1. **首选 Unix 域总线**：连接抽象命名空间套接字 `@site.lynkco.shop.vehicle.v1`，先校验对端内核 `SO_PEERCRED` 为 `uid == 0`（防止非特权进程冒充），发送 NDJSON `hello`（检查 `canFrida && fridaReady`）后依次调用 `frida_ensure` 托管三个受控槽位。
+  2. **可选 HTTP API 回退**：当 Unix 总线不可用或未就绪，且应用 `SharedPreferences("lkstore_api_prefs")` 中已配置配对后的 `bearer_token` 时，回退至 `POST http://127.0.0.1:39092/v1/vehicle/frida/ensure`（`Authorization: Bearer <token>`）；退出时调用 `POST /v1/vehicle/frida/release`。
+  3. **无 LKStore 优雅降级**：在手机、平板或未部署 LKStore FridaHub 的旧车机上，不抛异常、不阻塞主流程，按 30 秒退避（`UNAVAILABLE_BACKOFF_MS = 30_000L`）静默重试；`releaseAll()` 保持无副作用。
+- **三个受控槽位与刷新策略**：
+
+| 槽位（`slot`） | 目标进程（`target`） | 类型与作用域 | `startCommandKey` | `readyMarker` |
+| --- | --- | --- | --- | --- |
+| `eas_auth_bypass` | `com.ecarx.sdk.openapi` | `builtin=true` / `persistent` / `all_users` | `eas_service` | 服务端内置 |
+| `bilisail_mc` | `com.flyme.auto.mediacontrol` | `assets/car_media/inject_mediacontrol_bilisail.js`（Base64 + `scriptSha256`）/ `persistent` / `foreground_user` | `mediacontrol` | `[frida][mc-source-bind] hooks ready` |
+| `bilisail_xsf` | `ecarx.xsf.mediacenter` | `assets/car_media/inject_xsf_session_bilisail.js`（Base64 + `scriptSha256`）/ `persistent` / `foreground_user` | 无 | `[frida][xsf-safe] hooks installed` |
+
+  - 三槽位全部就绪（`allReady == true`）后按 5 分钟周期（`REFRESH_READY_MS`）保活刷新；任一槽位未就绪（部分就绪）按 45 秒周期（`RETRY_PARTIAL_MS`）重试；`frida_ensure` 单次读取超时为 20 秒（匹配 `waitMs=8000` 与启动/重绑余量）。
+- **生命周期与并发隔离**：
+  - `CarMediaBridge` 将轻量 `xsf_payload.json` 读写队列（`bilisail.car-media`）与 FridaHub IPC 队列（`bilisail.lkstore-frida`）解耦，避免首次注入或目标拉起耗时阻塞播放状态落盘；
+  - `initialize` 与 `setXsfPayload` 在后台触发 `ensureIfDue()`，`close()` 在清理 payload 后串行触发 `releaseAll()`（按 `bilisail_mc` → `bilisail_xsf` → `eas_auth_bypass` 顺序释放，共享槽位由 FridaHub 引用计数保护）。
+- **Manifest 与网络安全配置**：
+  - `AndroidManifest.xml` 在 `<queries>` 中增加 `<package android:name="site.lynkco.shop" />`；
+  - 新增 `android/app/src/main/res/xml/network_security_config.xml`，保持全局 `cleartextTrafficPermitted="false"`，仅放行本机回环 `127.0.0.1` 与 `localhost` 的明文 HTTP，确保 Android 9+（API 28+）可正常访问 `:39092` 回退端点而不弱化任何外部 HTTPS 校验。
+- **无 `su` 健壮性与复合热重绑修复**：
+  - `CarMediaBridge` 除写入应用私有 `cache/car_media/xsf_payload.json` 外，同时原子镜像至免 root 的 `externalCacheDir/car_media/xsf_payload.json`；`/data/local/tmp/wyyyy_frida/bilisail_payload.json` 先尝试直接原子写入，再回退带权限设置（目录 `755`、文件 `644`）与 30 秒退避的 `su` 镜像，`clearXsfPayload()` 同样遵守退避避免在无 `su` 设备反复卡顿。
+  - `inject_mediacontrol_bilisail.js` 与 `inject_xsf_session_bilisail.js` 均已补齐直接读回退路径（同时覆盖 `dev.bilisail.bilisail.test` 与 `dev.bilisail.bilisail` 的外置/私有缓存，按 `updatedAtMs` 选最新并动态同步有效包名），且移除了按磁盘 `bilisail_*_instance.txt` PID 跳过 Hook 的逻辑，改为仅限当前 Frida JS runtime 作用域的 `globalThis` 守卫，确保 FridaHub 复合包重建或 `frida_release` 后同 PID 热重绑时必定重装全部 Hook 并输出 `readyMarker`。
+
+### 2026-11-26 离线单测与 x86_64 正式版／测试版构建验证（`1.2.4+4` / `vc12404`）
+
+- **MediaControl 稳态日志去刷屏优化**：修复 `inject_mediacontrol_bilisail.js` 中 `WATCHDOG_INTERVAL_MS = 2500` 大于 `thrLog` 1500ms 阈值导致空闲/外部音源态每 2.5 秒刷屏写盘的问题；对 `watchdog idle`、`watchdog yield foreign` 与 `watchdog release stale BiliSail` 引入 `logWatchdogSteady` 状态去重（摘要变化立即输出，稳态每 `300000ms` 最多输出一次；切回 BiliSail 活跃刷新/抢占时重置去重状态）。
+- **脚本语法检查**：`node --check` 校验 `inject_mediacontrol_bilisail.js` 与 `inject_xsf_session_bilisail.js` 均通过。
+- **Android Kotlin 单元测试**：`./gradlew :app:testDebugUnitTest --no-daemon` 通过，`LkStoreFridaClientTest` 7/7 用例全部 PASS（0 失败 / 0 跳过），覆盖 Unix Bus 全就绪与 5 分钟刷新、部分就绪 45 秒退避重试、HTTP API `:39092` Bearer 回退、无 LKStore 30 秒优雅降级、Unix/HTTP `releaseAll()` 释放与退避重置，以及打包内两份 Frida 脚本的 `readyMarker`、体积、热重绑与稳态日志去重校验。
+- **x86_64 正式发布包构建与校验（`dev.bilisail.bilisail`）**：`pubspec.yaml` 升级至 `1.2.4+4`，以 `--no-daemon` 模式及本机官方 PKCS12 签名构建 `build/release/android-x86_64/BiliSail-1.2.4+4-android-x86_64.apk`（`versionName=1.2.4` / `versionCode=12404`，名称 `BiliSail`，非 debuggable，仅含 `x86_64` ABI 与 AOT `libapp.so` / `libflutter.so` / `libmpv.so` / `libbili_mux.so`）；`apksigner verify` 通过，证书 SHA-256 为 `19093a34f83ebe38768bfbebc5556e61daaa40e01b0f75a41b1ce55e4b0ab11b`；APK SHA-256 为 `d0b6164ec21b7ce8aef363ef43f63f7c4987b8970b555a7a63bff4faeb59474f`。
+- **x86_64 开发测试包构建与校验（`dev.bilisail.bilisail.test`）**：清除发布签名环境变量后以 `bilisailDevelopmentBuild=true`、`--no-daemon` 模式构建 `build/development/android-x86_64/BiliSail-test-x86_64-release.apk`（`versionName=1.2.4` / `versionCode=12404`，名称 `BiliSail 测试版`，非 debuggable，仅含 `x86_64` ABI）；`apksigner verify` 通过，开发证书 SHA-256 维持 `4eb2e667cff06f3caacb4ba30e3c9467a55eb341605ea2281a1d76a068616868`；APK SHA-256 为 `2ad776b45de10ebe77576798c14444cfebe2ea366a1158e6d0ff7591a508778d`。
+- **实车未测项**：本次按统筹安排未操作车机 ADB，待统筹端统一推送至目标车机后执行实车验收。
+
+## LKStore 线上同步更新提醒（Wave 9 · `1.2.4+5` / `vc12405`）
+
+为在车机端提示用户及时更新 LKStore（`site.lynkco.shop`）且绝不打扰普通手机/平板用户，新增了 Android 原生线上同步更新检测模块 `android/app/src/main/kotlin/dev/bilisail/bilisail/LkStoreUpdateChecker.kt`，并在 `MainActivity` 启动后通过后台守护线程异步触发：
+
+- **跨端静默门控**：先检查本机是否安装 `site.lynkco.shop`；普通手机/平板未安装时在读取 `ContentProvider`、网络或 `SharedPreferences` 之前即刻静默返回 `null`，零请求、零弹窗。`AndroidManifest.xml` `<queries>` 已声明 `<package android:name="site.lynkco.shop" />` 与 `<provider android:authorities="site.lynkco.shop.identity" />`。
+- **线上同步与单次 IO 回退**：后台 GET `https://shop.lynkco.store/api/update/check?packageName=site.lynkco.shop&versionCode=<installedVc>&channel=production`（8 秒超时；若从 `content://site.lynkco.shop.identity/device` 读到真实非占位 `deviceKey` 则可选透传，绝不伪造）。仅在传输层 `IOException`（DNS/连接/超时/TLS）时回退 `https://lynkco.store/api/update/check?...` 重试一次；HTTP 4xx/5xx 或业务 `code != 0` 不回退。
+- **防误报、节流与去重**：
+  - 仅在 `code == 0 && data.found && data.published && data.hasUpdate && latestVersionCode > 0 && latestVersionCode > installedVc` 时提醒（如本地 `2.2.27/vc2227` 高于线上 `1.0.110/vc210` 绝不误报）；
+  - 每次进程冷启动最多自动检查一次，且距上次成功检查满 12 小时才重检（本机 `site.lynkco.shop` 已装 `versionCode` 变化时立即重检）；
+  - 点击「稍后再说」写入 `SharedPreferences("lkstore_store_update_prompt")`（`dismissed_version_code` / `dismissed_at_ms`），同线上版本 24 小时内不再打扰，线上发布更高 `latestVersionCode` 立即重新提醒。
+- **前端弹窗与安全底线**：`MainActivity` 仅在前台可见时弹出轻量原生 `AlertDialog` 展示当前版本 → 线上最新版本与 `releaseNotes`；主按钮「前往 LKStore 更新」通过 `getLaunchIntentForPackage("site.lynkco.shop")`（附加 `lkstore_open_update=true`、`lkstore_source_package=<packageName>`、`FLAG_ACTIVITY_NEW_TASK`）跳转，失败回退浏览器打开 `https://shop.lynkco.store`。不自动下载或静默安装 APK。
+- **2026-11-26 离线单测与 `1.2.4+5` 双包构建校验**：
+  - `./gradlew :app:testDebugUnitTest --no-daemon` 全量通过：**14/14 PASS**（`LkStoreFridaClientTest` 7/7 + `LkStoreUpdateCheckerTest` 7/7，0 失败 / 0 跳过）；
+  - **正式版 `dev.bilisail.bilisail`（`vc12405`）**：`build/release/android-x86_64/BiliSail-1.2.4+5-android-x86_64.apk`，APK SHA-256 `85af20e021b9e56fa8248c5d8b272c1d8e44d0458570cf39bd46365efb40145d`，官方证书 SHA-256 `19093a34f83ebe38768bfbebc5556e61daaa40e01b0f75a41b1ce55e4b0ab11b`；
+  - **测试版 `dev.bilisail.bilisail.test`（`vc12405`）**：`build/development/android-x86_64/BiliSail-test-x86_64-release.apk`，APK SHA-256 `159494251310e016dfccafa458537b50667ebb90f6bccba6648e7e318b55200d`，本地开发证书 SHA-256 `4eb2e667cff06f3caacb4ba30e3c9467a55eb341605ea2281a1d76a068616868`；
+  - 按统筹安排未操作车机 ADB，实车端到端弹窗与跳转验收待统一推送后完成。

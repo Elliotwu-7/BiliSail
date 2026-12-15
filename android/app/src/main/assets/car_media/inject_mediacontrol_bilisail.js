@@ -20,20 +20,86 @@ Java.perform(function () {
   // The same bridge is used by the local .test APK and production APK. Read
   // the package identity written by CarMediaBridge so controls target the
   // installed build instead of a hard-coded sibling package.
-  function detectBiliPackage() {
-    var fallback = 'dev.bilisail.bilisail';
+  var BILI_PACKAGES = ['dev.bilisail.bilisail.test', 'dev.bilisail.bilisail'];
+  var LIVE_PAYLOAD_FILE = '/data/local/tmp/wyyyy_frida/bilisail_payload.json';
+  function isValidBiliPackage(pkg) {
+    return pkg === 'dev.bilisail.bilisail' || pkg === 'dev.bilisail.bilisail.test';
+  }
+  function resolveCurrentUserId() {
+    var uid = -1;
     try {
-      var Runtime0 = Java.use('java.lang.Runtime');
+      var UserHandle0 = Java.use('android.os.UserHandle');
+      uid = Number(UserHandle0.myUserId());
+    } catch (_) { }
+    if (uid >= 0) return uid;
+    try {
+      var ActivityManager0 = Java.use('android.app.ActivityManager');
+      uid = Number(ActivityManager0.getCurrentUser());
+    } catch (_) { }
+    return uid >= 0 ? uid : 10;
+  }
+  var CURRENT_USER_ID = resolveCurrentUserId();
+  function buildPayloadCandidates() {
+    var list = [LIVE_PAYLOAD_FILE];
+    for (var i = 0; i < BILI_PACKAGES.length; i++) {
+      var p = BILI_PACKAGES[i];
+      list.push('/storage/emulated/' + CURRENT_USER_ID + '/Android/data/' + p + '/cache/car_media/xsf_payload.json');
+      list.push('/data/user/' + CURRENT_USER_ID + '/' + p + '/cache/car_media/xsf_payload.json');
+      list.push('/data/data/' + p + '/cache/car_media/xsf_payload.json');
+    }
+    return list;
+  }
+  var LIVE_PAYLOAD_FALLBACKS = buildPayloadCandidates();
+  function readDirectTextQuick(path) {
+    try {
+      var File0 = Java.use('java.io.File');
+      var f0 = File0.$new(path);
+      if (!f0.exists() || !f0.canRead() || f0.length() <= 0) return '';
+      var FileInputStream0 = Java.use('java.io.FileInputStream');
       var BufferedReader0 = Java.use('java.io.BufferedReader');
       var InputStreamReader0 = Java.use('java.io.InputStreamReader');
-      var process0 = Runtime0.getRuntime().exec('cat /data/local/tmp/wyyyy_frida/bilisail_payload.json');
-      var reader0 = BufferedReader0.$new(InputStreamReader0.$new(process0.getInputStream(), 'UTF-8'));
+      var fis0 = FileInputStream0.$new(f0);
+      var reader0 = BufferedReader0.$new(InputStreamReader0.$new(fis0, 'UTF-8'));
       var raw0 = '';
       var line0;
       while ((line0 = reader0.readLine()) !== null) raw0 += '' + line0;
       reader0.close();
+      fis0.close();
+      return raw0;
+    } catch (_) {
+      return '';
+    }
+  }
+  function detectBiliPackage() {
+    var fallback = 'dev.bilisail.bilisail';
+    var bestPkg = '';
+    var bestUpdatedAt = -1;
+    for (var i = 0; i < LIVE_PAYLOAD_FALLBACKS.length; i++) {
+      var raw0 = readDirectTextQuick(LIVE_PAYLOAD_FALLBACKS[i]);
+      if (!raw0) continue;
       var match0 = raw0.match(/"packageName"\s*:\s*"(dev\.bilisail\.bilisail(?:\.test)?)"/);
-      if (match0 && match0[1]) return match0[1];
+      if (!match0 || !match0[1]) continue;
+      var tsMatch0 = raw0.match(/"updatedAtMs"\s*:\s*(-?\d+)/);
+      var ts0 = tsMatch0 && tsMatch0[1] ? Number(tsMatch0[1]) : 0;
+      if (!bestPkg || ts0 > bestUpdatedAt) {
+        bestPkg = match0[1];
+        bestUpdatedAt = ts0;
+      }
+    }
+    if (bestPkg) return bestPkg;
+    try {
+      var Runtime0 = Java.use('java.lang.Runtime');
+      var BufferedReader1 = Java.use('java.io.BufferedReader');
+      var InputStreamReader1 = Java.use('java.io.InputStreamReader');
+      var process0 = Runtime0.getRuntime().exec('cat /data/local/tmp/wyyyy_frida/bilisail_payload.json');
+      var reader1 = BufferedReader1.$new(InputStreamReader1.$new(process0.getInputStream(), 'UTF-8'));
+      var raw1 = '';
+      var line1;
+      while ((line1 = reader1.readLine()) !== null) raw1 += '' + line1;
+      reader1.close();
+      process0.destroy();
+      var match1 = raw1.match(/"packageName"\s*:\s*"(dev\.bilisail\.bilisail(?:\.test)?)"/);
+      if (match1 && match1[1]) return match1[1];
     } catch (_) { }
     return fallback;
   }
@@ -41,9 +107,14 @@ Java.perform(function () {
   var NETEASE_NAME = 'BiliSail';
   var NETEASE_ICON = 'android.resource://' + NETEASE_PKG + '/mipmap/ic_launcher';
   var QUEUE_ID = NETEASE_PKG + ':queue';
+  function syncBiliPackage(pkg) {
+    if (!isValidBiliPackage(pkg) || pkg === NETEASE_PKG) return;
+    NETEASE_PKG = pkg;
+    NETEASE_ICON = 'android.resource://' + NETEASE_PKG + '/mipmap/ic_launcher';
+    QUEUE_ID = NETEASE_PKG + ':queue';
+  }
   var READY = TAG + ' hooks ready [v1087-no-stale-reclaim] [dynamic-owner-yield]';
   var SELECTED_OWNER_FILE = '/data/local/tmp/wyyyy_frida/mediacontrol_selected_owner.txt';
-  var LIVE_PAYLOAD_FILE = '/data/local/tmp/wyyyy_frida/bilisail_payload.json';
   var ARTWORK_DIR = '/data/local/tmp/am_frida/artwork';
   var XSF_IMAGE_DIR = '/data/user/10/ecarx.xsf.mediacenter/cache/mediacenter/image';
 
@@ -84,28 +155,26 @@ Java.perform(function () {
   var Runtime = Java.use('java.lang.Runtime');
   var Process = Java.use('android.os.Process');
   var INSTANCE_MARKER = '/data/local/tmp/wyyyy_frida/bilisail_mediacontrol_instance.txt';
+  // Guard only within the active Frida JS runtime: LKStore FridaHub hot-rebinds
+  // the same target PID with a fresh frida-inject process after releasing or
+  // rebuilding a composite bundle, so an on-disk PID marker must never skip hooks.
   function claimScriptInstance() {
+    var runtimeScope = (typeof globalThis !== 'undefined') ? globalThis : null;
+    if (runtimeScope && runtimeScope.__bilisailMcSlotInstalled) {
+      console.log(READY);
+      return false;
+    }
+    if (runtimeScope) runtimeScope.__bilisailMcSlotInstalled = true;
     try {
       var pid = '' + Process.myPid();
       var marker = FileCls.$new(INSTANCE_MARKER);
-      if (marker.exists()) {
-        var input = FileInputStream.$new(marker);
-        var reader = BufferedReader.$new(InputStreamReader.$new(input, 'UTF-8'));
-        var old = '';
-        var line;
-        while ((line = reader.readLine()) !== null) old += asString(line, '') + '\n';
-        reader.close();
-        input.close();
-        if (old.indexOf('pid=' + pid + '\n') === 0 && old.indexOf('dynamic-owner-yield') >= 0) {
-          console.log(TAG + ' duplicate instance skipped pid=' + pid);
-          return false;
-        }
-      }
+      var parent = marker.getParentFile();
+      if (parent && !parent.exists()) parent.mkdirs();
       var out = FileOutputStream.$new(INSTANCE_MARKER, false);
       out.write(JString.$new('pid=' + pid + '\n' + READY + '\n').getBytes('UTF-8'));
       out.close();
     } catch (e) {
-      // A marker is only an idempotency aid; fail open if DAC blocks it.
+      // Diagnostic marker only; fail open when DAC/SELinux blocks /data/local/tmp.
     }
     return true;
   }
@@ -131,10 +200,13 @@ Java.perform(function () {
   var PROGRESS_MIN_INTERVAL_MS = 1200;
   var PROGRESS_MIN_DELTA_MS = 900;
   var WATCHDOG_INTERVAL_MS = 2500;
+  var WATCHDOG_STEADY_LOG_INTERVAL_MS = 300000;
   var SELECTED_MARKER_INTERVAL_MS = 15000;
   var LIVE_PAYLOAD_CACHE_MS = 1200;
   var ART_FORCE_INTERVAL_MS = 1200;
   var PLAYING_PAYLOAD_MAX_AGE_MS = 30000;
+  var lastWatchdogSteadyMsg = '';
+  var lastWatchdogSteadyAt = 0;
   var emitInFlight = false;
   var dsFields = {};
   // v1030: cache lyric + defer binder work (SIGSEGV stack overflow on binder threads)
@@ -167,6 +239,22 @@ Java.perform(function () {
     if (now - lastBindLogAt < 2000) return;
     lastBindLogAt = now;
     log(msg);
+  }
+
+  function resetWatchdogSteadyLog() {
+    lastWatchdogSteadyMsg = '';
+    lastWatchdogSteadyAt = 0;
+  }
+
+  function logWatchdogSteady(msg) {
+    var now = Date.now();
+    var text = asString(msg, '');
+    if (text === lastWatchdogSteadyMsg && (now - lastWatchdogSteadyAt) < WATCHDOG_STEADY_LOG_INTERVAL_MS) {
+      return;
+    }
+    lastWatchdogSteadyMsg = text;
+    lastWatchdogSteadyAt = now;
+    log(text);
   }
 
   function asString(v, d) {
@@ -854,7 +942,7 @@ Java.perform(function () {
     }
   }
 
-  function readTextFile(path) {
+  function readDirectTextFile(path) {
     try {
       if (pathReadable(path)) {
         var fis = FileInputStream.$new(path);
@@ -869,7 +957,40 @@ Java.perform(function () {
         if (hasText(out)) return out;
       }
     } catch (_) { }
+    return '';
+  }
+
+  function readTextFile(path) {
+    var direct = readDirectTextFile(path);
+    if (hasText(direct)) return direct;
     return readRootTextFile(path);
+  }
+
+  function readNewestLivePayloadRaw() {
+    var bestRaw = '';
+    var bestUpdatedAt = -1;
+    // Fast direct-read pass across shared tmp mirror and app cache paths (no su).
+    for (var i = 0; i < LIVE_PAYLOAD_FALLBACKS.length; i++) {
+      var candidate = readDirectTextFile(LIVE_PAYLOAD_FALLBACKS[i]);
+      if (!hasText(candidate)) continue;
+      var ts = jsonNumberField(candidate, 'updatedAtMs');
+      if (!hasText(bestRaw) || ts > bestUpdatedAt) {
+        bestRaw = candidate;
+        bestUpdatedAt = ts;
+      }
+    }
+    if (hasText(bestRaw)) return bestRaw;
+    // Only fall back to root helper when direct reads across all paths failed.
+    for (var j = 0; j < LIVE_PAYLOAD_FALLBACKS.length; j++) {
+      var rootCandidate = readRootTextFile(LIVE_PAYLOAD_FALLBACKS[j]);
+      if (!hasText(rootCandidate)) continue;
+      var rts = jsonNumberField(rootCandidate, 'updatedAtMs');
+      if (!hasText(bestRaw) || rts > bestUpdatedAt) {
+        bestRaw = rootCandidate;
+        bestUpdatedAt = rts;
+      }
+    }
+    return bestRaw;
   }
 
   function jsonStringField(raw, key) {
@@ -923,15 +1044,19 @@ Java.perform(function () {
     if (!force && lastLivePayload && now - lastLivePayloadAt < LIVE_PAYLOAD_CACHE_MS) {
       return lastLivePayload;
     }
-    var raw = readTextFile(LIVE_PAYLOAD_FILE);
+    var raw = readNewestLivePayloadRaw();
     if (!hasText(raw)) {
       lastLivePayload = null;
       lastLivePayloadAt = now;
       return null;
     }
+    var payloadPkg = jsonStringField(raw, 'packageName');
+    if (isValidBiliPackage(payloadPkg)) {
+      syncBiliPackage(payloadPkg);
+    }
     var updatedAtMs = jsonNumberField(raw, 'updatedAtMs');
     var payload = {
-      packageName: jsonStringField(raw, 'packageName'),
+      packageName: payloadPkg,
       mediaId: jsonStringField(raw, 'mediaId'),
       title: jsonStringField(raw, 'title'),
       coverUri: jsonStringField(raw, 'coverUri'),
@@ -1760,9 +1885,10 @@ Java.perform(function () {
         // recovery object so the next watchdog cannot reclaim it.
         if (!appleLive) {
           lastPlaybackInfo = null;
-          thrLog('watchdog release stale BiliSail latestPkg=' + latestPkg);
+          logWatchdogSteady('watchdog release stale BiliSail latestPkg=' + latestPkg);
           return;
         }
+        resetWatchdogSteadyLog();
         // Keep title/lyric/art fresh from live_payload while BiliSail owns the bean.
         try {
           forceBindFromLivePayload('watchdog-apple-refresh');
@@ -1803,9 +1929,10 @@ Java.perform(function () {
       // mini-window/XSF follow Apple after QQ→Apple source switch.
       if (hasText(latestPkg) && !isApplePkg(latestPkg)) {
         if (!appleLive) {
-          thrLog('watchdog yield foreign latestPkg=' + latestPkg);
+          logWatchdogSteady('watchdog yield foreign latestPkg=' + latestPkg);
           return;
         }
+        resetWatchdogSteadyLog();
         thrLog('watchdog reclaim foreign→apple latestPkg=' + latestPkg);
         if (lastPlaybackInfo && appleLive) {
           forceBindPlaybackInfo(lastPlaybackInfo, 'watchdog-reclaim-live');
@@ -1821,6 +1948,7 @@ Java.perform(function () {
       // empty after a source switch or MediaControl restart.
       if (!hasText(latestPkg) && lastPlaybackInfo) {
         if (appleLive) {
+          resetWatchdogSteadyLog();
           forceBindPlaybackInfo(lastPlaybackInfo, 'watchdog-live');
         } else {
           lastPlaybackInfo = null;
@@ -1828,12 +1956,16 @@ Java.perform(function () {
         }
         return;
       }
-      if (!hasText(latestPkg) && reclaimFromFieldG('watchdog-g')) return;
+      if (!hasText(latestPkg) && reclaimFromFieldG('watchdog-g')) {
+        resetWatchdogSteadyLog();
+        return;
+      }
       // v1083: even with empty lastPlaybackInfo, if payload says playing, mark selected
       if (!hasText(latestPkg) && appleLivePlayingFromPayload()) {
+        resetWatchdogSteadyLog();
         touchSelectedOwnerMarker('watchdog-empty-live');
       }
-      thrLog('watchdog idle latestPkg=' + latestPkg + ' hasLast=' + !!lastPlaybackInfo +
+      logWatchdogSteady('watchdog idle latestPkg=' + latestPkg + ' hasLast=' + !!lastPlaybackInfo +
         ' live=' + appleLivePlayingFromPayload());
     } catch (e) {
       thrLog('watchdog failed: ' + e);
