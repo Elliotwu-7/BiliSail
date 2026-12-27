@@ -1,5 +1,58 @@
 # 首页刷新、自动分页与图片缓存
 
+## 2026-12-13 查看器首帧、相邻页和原图复用
+
+原来的查看器关闭后释放整本相册，下一次打开只剩列表缩略图。拖动开始时相邻页只读一次缓存，落位后才串行请求 HEAD 和 GET。对照 [PiliPlus](../../../PiliPlus/lib/common/widgets/image_viewer/gallery_viewer.dart) 的 `217fb54f` 和 [Kazumi](../../../Kazumi/lib/bean/widget/image_preview.dart) 的 `635cd58d`，前者以目标画质为主、首帧未到时复用列表缩略图，后者按页用同一个地址解析缓存图片。两者都按需创建相册页。BiliSail 保留已有窗口归属、缩放、拖动与导出，自行实现以下策略，无新增依赖。
+
+- [查看器](../../lib/shared/ui/image_viewer.dart)在首帧布局前先找原图和已加载的大预览。未命中才用列表图片按窗口比例过渡。清晰图就绪时保持放大倍数和中心焦点，加载提示放在顶部，避免工具栏换行改变可用高度。
+- [原图仓储](../../lib/features/image_viewer/data/network_original_image_repository.dart)用一次 GET 检查实际响应头，仅自动读取已知正长度且不超过 8 MiB 的原图，逐块复核累计大小。同一会话可复用同源连接。长度未知或超限时中止读取，若只有小缩略图则补齐最大边 1280 的 CDN 预览。手动查看仍限 32 MiB，保存和复制使用当前画质的编码字节。
+- [控制器](../../lib/features/image_viewer/application/image_viewer_controller.dart)在当前图就绪后等待 150 毫秒，沿翻页方向最多预取相邻一张。到达边界时看另一侧。横拖达到方向阈值则立即开始读取目标，拖动中可升级画质，落位复用同一请求。反向、取消、关闭与账号变化撤销无用请求，旧结果不能更新新页。关闭图片缓存和电视省内存模式下跳过空闲预取。
+- 每个查看器保留最多 64 项、128 MiB 编码图片。[会话缓存](../../lib/domain/viewer_image_cache.dart)仅复用可安全变换的公开 CDN 图片，最多 64 项、48 MiB，按最近使用淘汰。额度计入编码字节和可预解码主图的像素估算，单帧超过 16 MiB 时只复用编码字节。实际帧还可能被 Flutter 提前回收。私信、带签名和已有变换的地址不跨查看器共享。原图不写磁盘。关闭缓存、内存清理、退出或换账号后旧缓存句柄失效，原有列表缩略图与磁盘配额不变。
+
+[传输测试](../../test/features/image_viewer/original_image_repository_test.dart)使用本地 TLS 服务。[控制器](../../test/features/image_viewer/image_viewer_controller_test.dart)、[缓存](../../test/domain/viewer_image_cache_test.dart)与[组件回归](../../test/features/image_viewer/image_viewer_test.dart)覆盖相邻请求接管、快速反向、迟到结果、缓存清理、首帧实际解码和缩放位置。[私信入口](../../test/features/messages/messages_image_viewer_test.dart)即使与公开图片使用相同的 CDN 地址，也跳过共享缓存。269 项定向测试通过。未构建应用或做实机、真实 CDN 和网络耗时验收。
+
+## 2026-11-21 查看器内复用已加载的原图
+
+同一次打开查看器期间，自动加载、手动查看和直接打开的原图都按来源地址复用。滑回已看过的图片时，拖动中的相邻页和松手后的当前页都使用缓存原图，跳过大小探测与下载。首次查看仍可用列表缩略图垫底。关闭查看器或切换账号会话时释放缓存。[查看器控制器](../../lib/features/image_viewer/application/image_viewer_controller.dart) · [查看器组件](../../lib/shared/ui/image_viewer.dart)
+
+每个查看器最多保留 128 MiB 编码图片字节，超出时淘汰最久未使用的原图，再次查看被淘汰的图片会重新加载。已解码的显示纹理仍随页面切换释放。控制器和滑动组件回归覆盖原图复用、取消后的迟到响应、容量淘汰和会话清理。[控制器测试](../../test/features/image_viewer/image_viewer_controller_test.dart) · [组件测试](../../test/features/image_viewer/image_viewer_test.dart)
+
+## 2026-11-20：自动加载有界原图
+
+进入查看器或切到下一张时，先显示可复用的缓存缩略图，再检查当前原图的编码文件大小。参考 PiliPlus 的缩略图垫底交互，BiliSail 在发送原图 GET 前用同一无凭据公开传输检查 HEAD。HEAD 在 3 秒内给出大于零且不超过 8 MiB 的 Content-Length 时才自动下载，GET 的响应头和累计流量仍受 8 MiB 上限约束，成功时可复用同一来源的连接。尺寸由图片编码头校验，沿用既有 64 Mi 像素上限。[图片仓储](../../lib/features/image_viewer/data/network_original_image_repository.dart) · [公开图片传输](../../lib/core/storage/image_byte_cache.dart)
+
+超限、长度未知、探测超时或不支持 HEAD 时保留缓存缩略图。缓存未命中且自动加载无法完成时，使用可生成的 1280 像素 CDN 预览。没有独立预览时提供“查看原图”操作，手动请求沿用原有 32 MiB 上限。切图、关闭和账号变化撤销旧页探测及下载，原图首帧就绪前保留已绘制的缩略图。历史“显式请求原图”记录描述当时行为。[查看器控制器](../../lib/features/image_viewer/application/image_viewer_controller.dart) · [查看器组件](../../lib/shared/ui/image_viewer.dart)
+
+本地 TLS 回归检查普通原图、超限／未知长度／不支持 HEAD 时的请求序列、HEAD 后大小变化、取消和手动请求。组件回归覆盖拖动中的缓存相邻图、当前图自动升级、无缓存回退及无独立预览时的手动入口。[仓储测试](../../test/features/image_viewer/original_image_repository_test.dart) · [组件测试](../../test/features/image_viewer/image_viewer_test.dart)
+
+两个 `i0.hdslb.com` 的公开 PNG 样本经 HTTP/1.1 HEAD 返回 200，并分别提供 3461 和 12398 字节的 Content-Length。未从样本下载正文。
+
+148 项定向回归通过。`tool/check.ps1 -SkipPub` 的格式、静态分析与打包边界检查通过，根应用 5854 项通过、14 项跳过，四个独立包合计 1454 项通过、20 项跳过。其中 mux 的 10 项原生用例因未配置 `BILI_MUX_LIBRARY` 跳过。未构建应用或进行实机测试。
+
+## 2026-11-20：查看器复用列表缩略图与连续滑动
+
+旧查看器只在抬手时读取横向位移并切换索引，拖动期间没有移动页面。评论区的 264 像素宽缩略图走共享图片缓存，查看器打开后通过独立仓储请求 1280 像素预览，因此已加载的缩略图也无法避免第二次网络请求。
+
+只读核对 PiliPlus `217fb54f51f6764176319bbdedab2a7522d75401`。评论把原地址与尺寸交给网格，网格使用 `CachedNetworkImage` 请求默认 `@10q.webp`，按显示尺寸限制解码。查看器默认画质为 100，主图请求原地址，首帧未就绪时用同一缩略图 URL 从共享缓存加载垫图。连续横滑由 `PageView.builder` 承接。其锁文件固定 `cached_network_image_ce` 4.11.1，提交 `b1597d6d58ad3bc5bcf2d93022bc893add7ce66b`。本项目独立实现缩略图交接与连续翻页，沿用已有图片依赖。[评论配图](../../../PiliPlus/lib/pages/video/reply/widgets/reply_item_grpc.dart) · [列表图片](../../../PiliPlus/lib/common/widgets/image/network_img_layer.dart) · [缩略图 URL](../../../PiliPlus/lib/utils/image_utils.dart) · [查看器](../../../PiliPlus/lib/common/widgets/image_viewer/gallery_viewer.dart) · [画质默认值](../../../PiliPlus/lib/utils/storage_pref.dart) · [锁文件](../../../PiliPlus/pubspec.lock)
+
+BiliSail 的评论、动态配图、投票配图及空间图片把已加载的字节和尺寸按原地址交给共享查看器。共享图片缓存的这部分仅在内存保留最近使用的 64 项，总量最多 8 MiB，关闭图片缓存、账号变化或退出时清除。命中时直接显示列表已加载的版本，未命中时沿用 1280 像素 CDN 预览。原图由“查看原图”显式请求，首帧就绪前继续显示预览。[共享图片提供器](../../lib/core/presentation/app_image_provider.dart) · [查看器控制器](../../lib/features/image_viewer/application/image_viewer_controller.dart)
+
+适应窗口缩放时，当前页与相邻页一起随手指横移。松手达到原有阈值时滑入相邻页，短拖或取消时滑回；已缓存的相邻图参与滑动，未缓存时显示加载状态，落位后再开始读取。放大平移、双指缩放、首尾边界、减少动画设置和当前窗口归属沿用已有交互。离线回归检查拖动与落位的中间帧、相邻图解码与复用、评论 GIF、动态缩略图、账号缓存隔离以及切图时取消迟到读取。[共享查看器](../../lib/shared/ui/image_viewer.dart) · [查看器回归](../../test/features/image_viewer/image_viewer_test.dart) · [评论回归](../../test/features/video/comment_rich_content_test.dart)
+
+164 项定向回归与改动文件的格式、静态分析通过。仓库检查脚本分阶段执行，根应用 5853 项通过、14 项跳过，四个独立包共 1454 项通过、20 项跳过，其中 mux 的 10 项原生用例未配置 `BILI_MUX_LIBRARY`。仓库级格式检查受同期播放面板改动阻塞。未构建应用或进行实机测试。
+
+## 2026-11-08：先预览再查看原图
+
+为避免点开大图时立即等待完整原图，[共享图片预览](../../lib/shared/ui/image_viewer.dart)现在先请求最大边 1280 像素、等比且不裁剪的公开 CDN 预览。无 query/fragment、无已有变换的 `hdslb.com` JPG/JPEG/PNG/WebP/GIF 使用 `@1280w_1280h_0e.webp`；GIF 保留动画，不选取单帧。签名地址、已有变换、其他主机和协议仍沿用原有地址，不猜测或剥离参数；这些无法安全生成另一预览地址的图片保持直接加载，不显示无效的原图升级按钮。此调整覆盖评论、动态、私信及空间中使用共享预览的入口。
+
+有独立预览地址的图片提供“查看原图”按钮，只有点击后才下载原图。下载期间继续显示、缩放当前预览；失败时保留预览及错误提示，按钮允许显式重试。成功后移除该按钮。切换图片重新从预览开始；关闭、切图和账号变化继续取消请求、隔离迟到响应，并释放图片。沿用原有加载仓储的 32 MiB／64 Mi 像素上限、30 秒 deadline、公开请求头和无凭据、无磁盘持久化边界；不会因预览失败而自动下载原图。
+
+保存与复制使用当前显示的图片字节：未查看原图时按钮明确显示“保存预览图／复制预览图”，原图加载成功后恢复“保存图片／复制图片”。“实际大小”只控制当前图片的显示比例，不触发下载；新流程保持缩放、左右翻图、键盘关闭、播放窗口归属和系统安全区域行为。
+
+[控制器测试](../../test/features/image_viewer/image_viewer_controller_test.dart)覆盖预览优先、原图单飞、失败保留和重试目标、切图重置、取消与迟到响应及无法变换的地址；[组件测试](../../test/features/image_viewer/image_viewer_test.dart)在 360px／1100px 下通过真实点击验证完整流程，原评论、动态、私信、空间和桌面窗口回归同步更新。与[评论 GIF 修复](video-comments.md#评论-gif-与按需查看原图2026-11-08)合计 80 项定向回归通过。完整仓库检查结果见评论专项记录。
+
+本次按用户要求不构建应用、不进行设备或性能测试；无运行中的调试进程可热重载。组件通过不代替真实设备的加载速度和手势验收。
+
 ## 2026-10-22：合并可见性检查
 
 [AppNetworkImage](../../lib/shared/ui/app_network_image.dart)改为每个滚动位置一个共享监听、每帧合并检查，复用当前批次的视口边界和公共变换；只缓存视口祖先，坐标不跨帧复用。布局、依赖变化及组件移入/移出树都会更新祖先/监听，隐藏图片不参与滚动通知。批次内的单图检查异常单独报告，其他图片照常处理。
@@ -14,7 +67,15 @@
 
 首页可分页列表共用滚动检查：首屏内容布局完成、内容改变、窗口尺寸改变、恢复可见和向下接近底部时，都检查剩余滚动距离。距离底部不超过 600 逻辑像素时补页，因此刚进入推荐或窗口变大时无需先滚动。控制器仍负责单飞、代次隔离、分页去重及请求取消；错误页不自动重试。隐藏的首页频道/子标签与非活动工作区标签不触发自动分页，各列表保持独立滚动位置。
 
-图文动态在服务端返回的全部动态中筛选，空页并不代表没有后续内容。Feed 连续两页、Home 连续三页无新增内容时暂停自动请求并提示手动继续；预算计入空首屏，手动重试重置预算，仍保留服务端 `hasMore`。成功读取的页码/游标保留；动态游标缺失、不前进或循环时不推进请求进度，等待重试原请求。列表按稳定 ID 去重，动态单个子标签仍最多保留 200 条。
+图文动态在服务端返回的全部动态中筛选，空页仍可能有后续内容。Feed 连续两页、Home 连续三页无新增内容时暂停自动请求并提示手动继续。预算计入空首屏，手动重试重置预算，仍保留服务端 `hasMore`。成功读取的页码/游标保留，动态游标缺失、不前进或循环时等待重试原请求。列表按稳定 ID 去重。
+
+### 动态列表分页（2026-11-22）
+
+动态的全部、视频、图文及独立的视频动态移除客户端 200 条总量上限，按服务端 `has_more` 和 `offset` 继续加载。UP 主筛选也使用这套分页。已加载条目在列表中保留，卡片按视口按需创建。
+
+只读核对 PiliPlus `217fb54f51f6764176319bbdedab2a7522d75401` 的全部与投稿动态，两者使用响应的 `offset` 请求后续页，由共用列表追加结果，未设置固定总条数。本项目独立调整原控制器的容量规则。[PiliPlus 动态控制器](https://github.com/bggRGjQaUbCoE/PiliPlus/blob/217fb54f51f6764176319bbdedab2a7522d75401/lib/pages/dynamics_tab/controller.dart) · [PiliPlus 列表控制器](https://github.com/bggRGjQaUbCoE/PiliPlus/blob/217fb54f51f6764176319bbdedab2a7522d75401/lib/pages/common/common_list_controller.dart)
+
+[控制器回归](../../test/features/feed/home_controller_test.dart)覆盖四个列表分别跨过 200 条并加载到第 240 条、按服务端尾页结束，以及刷新清除游标。`tool/check.ps1 -SkipPub` 通过，根应用与四个包共 7441 项测试通过、34 项按条件跳过。其中 10 项原生 mux 用例因未配置 `BILI_MUX_LIBRARY` 跳过。真实账号、应用构建与实机交互待用户验证。
 
 ## 图片缓存
 
@@ -30,6 +91,8 @@
 | 目录与元数据 | 系统缓存目录 `public_images_v1/<sha256(scope)>/<sha256(fullURL)>.img`；文件头仅保存创建时间与内容摘要 |
 
 ### 视频封面 CDN 缩略图
+
+2026-11-15：共享 `AppCoverImage` 对有效 URL 的加载失败增加最多 3 次额外自动重试，首次失败后分别等待 0.5、1、2 秒，总共最多 4 次尝试。HTTP／网络／超时与解码失败沿用同一预算；达到上限后保留调用方的失败占位。预算属于当前挂载组件的 URL、解码尺寸与账号缓存作用域，普通重建、滚动离屏及返回不重置；URL／尺寸／作用域改变时重新开始。离屏或页面隐藏暂停待执行的重试，返回后继续，组件销毁取消定时器。队列满仍等待容量通知，不消耗这 3 次失败重试；磁盘坏图原有的一次重新下载机制保留。头像等直接使用 `AppNetworkImage` 的入口保持默认不重试，推荐接口与 UP 主名称解析不变。回归入口为 [封面重试测试](../../test/shared/ui/app_cover_image_retry_test.dart)。
 
 2026-10-06 检查确认，共享视频卡、首页影视/直播封面、搜索封面此前直接请求 API 提供的 URL，`cacheWidth` 只约束解码尺寸；用户投稿和相关推荐另有直接使用 `Image.network` 的入口。动态图文卡片已使用下述固定尺寸缩略图，因此不能把所有封面概括为原图下载。
 

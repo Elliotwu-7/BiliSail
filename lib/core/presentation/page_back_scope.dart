@@ -9,6 +9,8 @@ final class PageBackController extends ChangeNotifier {
   bool _disposed = false;
 
   bool get canGoBack => _handlers.any((handler) => handler.enabled);
+  bool get hidesBottomNavigation =>
+      _handlers.any((handler) => handler.hidesBottomNavigation);
 
   bool goBack() {
     for (final handler in _handlers.reversed.toList()) {
@@ -39,17 +41,27 @@ final class PageBackScope extends InheritedWidget {
   const PageBackScope({
     super.key,
     required this.controller,
+    this.route,
     required super.child,
   });
 
   final PageBackController controller;
 
-  static PageBackController? maybeOf(BuildContext context) =>
-      context.dependOnInheritedWidgetOfExactType<PageBackScope>()?.controller;
+  /// A scope inside a popup owns only the handlers on that route.
+  final ModalRoute<Object?>? route;
+
+  static PageBackController? maybeOf(
+    BuildContext context,
+    ModalRoute<Object?>? currentRoute,
+  ) {
+    final scope = context.dependOnInheritedWidgetOfExactType<PageBackScope>();
+    if (currentRoute is PopupRoute && scope?.route != currentRoute) return null;
+    return scope?.controller;
+  }
 
   @override
   bool updateShouldNotify(PageBackScope oldWidget) =>
-      controller != oldWidget.controller;
+      controller != oldWidget.controller || route != oldWidget.route;
 }
 
 final class PageBackHandler extends StatefulWidget {
@@ -57,11 +69,15 @@ final class PageBackHandler extends StatefulWidget {
     super.key,
     required this.enabled,
     required this.onBack,
+    this.hideBottomNavigation = false,
     required this.child,
   });
 
   final bool enabled;
   final bool Function() onBack;
+
+  /// Lets an enabled detail view take the space normally used by the bottom bar.
+  final bool hideBottomNavigation;
   final Widget child;
 
   @override
@@ -71,19 +87,20 @@ final class PageBackHandler extends StatefulWidget {
 final class _PageBackHandlerState extends State<PageBackHandler> {
   PageBackController? _controller;
   bool _active = true;
+  bool _visible = true;
   ModalRoute<Object?>? _route;
 
   bool get enabled => mounted && _active && widget.enabled;
+  bool get hidesBottomNavigation =>
+      mounted && _visible && widget.enabled && widget.hideBottomNavigation;
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     _active = WorkspaceActivity.isActive(context);
+    _visible = WorkspaceActivity.isVisible(context);
     _route = ModalRoute.of(context);
-    // A dialog has its own back stack, even when opened from a workspace page.
-    final controller = _route is PopupRoute
-        ? null
-        : PageBackScope.maybeOf(context);
+    final controller = PageBackScope.maybeOf(context, _route);
     if (_controller != controller) {
       _controller?._handlers.remove(this);
       _controller?._changed();
@@ -96,7 +113,10 @@ final class _PageBackHandlerState extends State<PageBackHandler> {
   @override
   void didUpdateWidget(PageBackHandler oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.enabled != widget.enabled) _controller?._changed();
+    if (oldWidget.enabled != widget.enabled ||
+        oldWidget.hideBottomNavigation != widget.hideBottomNavigation) {
+      _controller?._changed();
+    }
   }
 
   @override

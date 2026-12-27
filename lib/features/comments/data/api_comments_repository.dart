@@ -1,14 +1,21 @@
 import '../../../domain/user.dart';
 import '../../../domain/comment_target.dart';
+import '../../../domain/content_link.dart';
+import '../../../domain/app_failure.dart';
 
 import 'package:bili_api/bili_api.dart';
 
 import '../../../core/network/api_requests.dart';
 import '../../../domain/request_cancellation.dart';
 import '../domain/comments_repository.dart';
+import '../domain/comment_composer.dart';
 
 final class ApiCommentsRepository
-    implements CommentsRepository, CommentEmotesRepository {
+    implements
+        CommentModerationRepository,
+        CommentLocationRepository,
+        CommentEmotesRepository,
+        CommentComposerRepository {
   ApiCommentsRepository(
     this.api,
     this.requests, {
@@ -37,13 +44,16 @@ final class ApiCommentsRepository
     level: v.level,
     verifyType: v.verifyType,
     vipLabel: v.vipLabel,
+    nicknameColor: v.nicknameColor,
     medalName: v.medalName,
     medalLevel: v.medalLevel,
+    pendantUrl: v.pendantUrl,
     decorationImageUrl: v.decorationImageUrl,
     decorationName: v.decorationName,
     decorationFanNumber: v.decorationFanNumber,
     decorationFanColor: v.decorationFanColor,
     emotes: v.emotes,
+    linkTitles: v.linkTitles,
     mentionedUsers: Map.unmodifiable({
       for (final entry in v.mentionedUsers.entries)
         entry.key: ?UserId.tryParse(entry.value),
@@ -54,12 +64,18 @@ final class ApiCommentsRepository
     ipLocation: v.ipLocation,
     likeCount: v.likeCount,
     liked: v.liked,
+    isPinned: v.isPinned,
+    isUpPinned: v.isUpPinned,
+    isUpAuthor: v.isUpAuthor,
+    upLiked: v.upLiked,
+    upReplied: v.upReplied,
     replyCount: v.replyCount,
     rootId: v.rootId,
     parentId: v.parentId,
     replies: List.unmodifiable(v.replies.map(_entry)),
   );
-  static CommentPage _page(ApiPage<ApiVideoComment> p) => CommentPage(
+  static CommentPage _page(ApiCommentPage p) => CommentPage(
+    upperId: UserId.tryParse(p.upperMid),
     items: List.unmodifiable(p.items.map(_entry)),
     hasMore: p.hasMore,
     totalCount: p.totalCount,
@@ -80,6 +96,16 @@ final class ApiCommentsRepository
         ),
         cancellation: cancellation,
       );
+  static ApiCommentSort _sort(CommentSort sort) => switch (sort) {
+    CommentSort.hot => ApiCommentSort.hot,
+    CommentSort.latest => ApiCommentSort.latest,
+    CommentSort.earliest => throw ArgumentError.value(
+      sort,
+      'sort',
+      'Oldest-first order is only available for replies',
+    ),
+  };
+
   @override
   Future<CommentPage> load(
     String oid,
@@ -93,18 +119,14 @@ final class ApiCommentsRepository
           ? await api.getVideoCommentsByCursor(
               oid,
               cursor: cursor,
-              sort: sort == CommentSort.hot
-                  ? ApiCommentSort.hot
-                  : ApiCommentSort.latest,
+              sort: _sort(sort),
               context: ctx,
             )
           : await api.getVideoComments(
               oid,
               commentType: type.value,
               page: page,
-              sort: sort == CommentSort.hot
-                  ? ApiCommentSort.hot
-                  : ApiCommentSort.latest,
+              sort: _sort(sort),
               context: ctx,
             ),
     ),
@@ -113,21 +135,76 @@ final class ApiCommentsRepository
   @override
   Future<CommentPage> replies(
     String oid,
-    String rootId,
+    CommentEntry thread,
     int page,
-    RequestCancellation cancellation,
-  ) => requests.run(
+    RequestCancellation cancellation, {
+    required CommentSort? sort,
+    String? cursor,
+  }) => requests.run(
     (ctx) async => _page(
-      await api.getVideoReplies(
-        oid,
-        rootId,
-        page: page,
-        commentType: type.value,
-        context: ctx,
-      ),
+      sort == null || sort == CommentSort.earliest
+          ? await api.getVideoReplies(
+              oid,
+              thread.id,
+              page: page,
+              commentType: type.value,
+              context: ctx,
+            )
+          : await api.getVideoRepliesByCursor(
+              oid,
+              thread.id,
+              replyCount: thread.replyCount,
+              sort: _sort(sort),
+              cursor: cursor,
+              commentType: type.value,
+              context: ctx,
+            ),
     ),
     cancellation: cancellation,
   );
+
+  @override
+  Future<LocatedCommentThread> locate(
+    String oid,
+    CommentLocation location,
+    RequestCancellation cancellation,
+  ) async {
+    // Both direct reads share cancellation, account identity and one deadline.
+    final untrack = requests.trackLifetime(cancellation);
+    try {
+      return await _locate(oid, location, cancellation).timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {
+          cancellation.cancel();
+          throw const AppFailure(AppFailureKind.timeout, '评论定位超时，请稍后重试');
+        },
+      );
+    } finally {
+      untrack();
+    }
+  }
+
+  Future<LocatedCommentThread> _locate(
+    String oid,
+    CommentLocation location,
+    RequestCancellation cancellation,
+  ) async {
+    return requests.run((ctx) async {
+      final result = await api.getVideoCommentLocation(
+        oid,
+        location.rootId,
+        replyId: location.replyId,
+        commentType: type.value,
+        context: ctx,
+      );
+      return LocatedCommentThread(
+        root: _entry(result.root),
+        page: _page(result.page),
+        pageNumber: result.pageNumber,
+      );
+    }, cancellation: cancellation);
+  }
+
   Future<T> _write<T>(
     Future<T> Function(ApiRequestContext) operation,
     RequestCancellation c,
@@ -164,11 +241,58 @@ final class ApiCommentsRepository
     cancellation,
   );
   @override
+  Future<void> delete(
+    String oid,
+    String id,
+    RequestCancellation cancellation,
+  ) => _write(
+    (ctx) => api.deleteComment(oid, id, commentType: type.value, context: ctx),
+    cancellation,
+  );
+  @override
+  Future<void> setPinned(
+    String oid,
+    String id,
+    bool pinned,
+    RequestCancellation cancellation,
+  ) => _write(
+    (ctx) => api.setCommentPinned(
+      oid,
+      id,
+      pinned,
+      commentType: type.value,
+      context: ctx,
+    ),
+    cancellation,
+  );
+  @override
+  Future<void> report(
+    String oid,
+    String id,
+    int reason,
+    String description,
+    RequestCancellation cancellation,
+  ) => _write(
+    (ctx) => api.reportComment(
+      oid,
+      id,
+      commentType: type.value,
+      reason: reason,
+      content: description,
+      context: ctx,
+    ),
+    cancellation,
+  );
+
+  @override
   Future<CommentEntry> send(
     String oid,
     String message, {
     String? rootId,
     String? parentId,
+    List<CommentPicture> pictures = const [],
+    Map<String, UserId> mentions = const {},
+    bool syncToDynamic = false,
     required RequestCancellation cancellation,
   }) => _write(
     (ctx) async => _entry(
@@ -178,9 +302,40 @@ final class ApiCommentsRepository
         commentType: type.value,
         rootId: rootId,
         parentId: parentId,
+        pictures: [
+          for (final p in pictures)
+            ApiCommentPicture(p.url, p.width, p.height, p.sizeKiB),
+        ],
+        mentions: {for (final e in mentions.entries) e.key: e.value.value},
+        syncToDynamic: syncToDynamic,
         context: ctx,
       ),
     ),
     cancellation,
   );
+
+  @override
+  Future<List<CommentMention>> searchMentions(
+    String keyword,
+    RequestCancellation cancellation,
+  ) => requests.run(
+    (ctx) async => List.unmodifiable([
+      for (final user in await api.searchCommentMentions(keyword, context: ctx))
+        CommentMention(UserId(user.mid), user.name, avatarUrl: user.avatarUrl),
+    ]),
+    cancellation: cancellation,
+  );
+
+  @override
+  Future<CommentPicture> uploadPicture(
+    CommentLocalImage image,
+    RequestCancellation cancellation,
+  ) => requests.run((ctx) async {
+    final p = await api.uploadCommentPicture(
+      image.bytes,
+      image.mimeType,
+      context: ctx,
+    );
+    return CommentPicture(p.url, p.width, p.height, p.sizeKiB);
+  }, cancellation: cancellation);
 }

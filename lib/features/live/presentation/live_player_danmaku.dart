@@ -2,10 +2,11 @@ import 'dart:async';
 
 import 'package:bili_danmaku/bili_danmaku.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/presentation/workspace_activity.dart';
+import '../../../core/presentation/television_scope.dart';
 import '../../settings/domain/app_settings.dart';
 import '../application/live_controller.dart';
 import '../domain/live_chat_repository.dart';
@@ -33,10 +34,12 @@ final class LivePlayerDanmaku extends ConsumerStatefulWidget {
     super.key,
     required this.roomId,
     required this.settings,
+    this.streamGeneration = 0,
     required this.builder,
   });
   final RoomId roomId;
   final AppSettings settings;
+  final int streamGeneration;
 
   /// Builds the player around a shared overlay. Keep this owner above the
   /// player's inline/fullscreen views so their replacement preserves arrivals.
@@ -52,12 +55,19 @@ final class _LivePlayerDanmakuState extends ConsumerState<LivePlayerDanmaku>
   StreamSubscription<List<LiveChatMessage>>? _messages;
   LiveController? _liveController;
   bool _foreground = true;
+  bool _economy = false;
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _foreground = _isForeground(WidgetsBinding.instance.lifecycleState);
     _danmaku = LiveDanmakuController(monotonicNow: () => _clock.elapsed);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _economy = TelevisionScope.maybeOf(context)?.economy == true;
     _configure();
   }
 
@@ -69,7 +79,11 @@ final class _LivePlayerDanmakuState extends ConsumerState<LivePlayerDanmaku>
     lineSpacing: widget.settings.danmakuLineSpacing,
     offset: widget.settings.danmakuOffset,
     mergeDuplicates: widget.settings.danmakuMergeDuplicates,
-    maxOnScreen: widget.settings.danmakuMaxOnScreen,
+    maxOnScreen: _economy
+        ? TelevisionScope.economyDanmakuLimit(
+            widget.settings.danmakuMaxOnScreen,
+          )
+        : widget.settings.danmakuMaxOnScreen,
     textStyle: DanmakuTextStyle(
       fontFamily: widget.settings.danmakuFontFamily,
       bold: widget.settings.danmakuBold,
@@ -95,7 +109,8 @@ final class _LivePlayerDanmakuState extends ConsumerState<LivePlayerDanmaku>
   void didUpdateWidget(covariant LivePlayerDanmaku oldWidget) {
     super.didUpdateWidget(oldWidget);
     _configure();
-    if (oldWidget.settings.danmakuBlockColored !=
+    if (oldWidget.streamGeneration != widget.streamGeneration ||
+        oldWidget.settings.danmakuBlockColored !=
             widget.settings.danmakuBlockColored ||
         oldWidget.settings.danmakuScrollEnabled !=
             widget.settings.danmakuScrollEnabled ||

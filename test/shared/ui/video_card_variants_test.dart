@@ -1,15 +1,147 @@
+import '../../support/douyin_sans_test_font.dart';
+import '../../support/material_tooltip_finder.dart';
+
 import 'package:bilisail/app/theme.dart';
+import 'package:bilisail/domain/responsive_layout_settings.dart';
 import 'package:bilisail/domain/video.dart';
+import 'package:bilisail/shared/ui/app_cover_image.dart';
 import 'package:bilisail/shared/ui/bili_badges.dart';
+import 'package:bilisail/shared/ui/highlighted_text.dart';
+import 'package:bilisail/shared/ui/responsive_layout_scope.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
 import 'package:bilisail/shared/ui/video_card_cover.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('uses the separate 4:3 image when the video supplies one', (
+    tester,
+  ) async {
+    const wideUrl = 'https://i0.hdslb.com/pic.jpg';
+    const standardUrl = 'https://i0.hdslb.com/cover43.jpg';
+    for (final (ratio, alternate, expected, feedback) in [
+      (CardCoverRatio.widescreen, standardUrl, wideUrl, null),
+      (CardCoverRatio.standard, standardUrl, standardUrl, null),
+      (CardCoverRatio.standard, null, wideUrl, null),
+      (
+        CardCoverRatio.standard,
+        standardUrl,
+        standardUrl,
+        const VideoCardFeedback(),
+      ),
+    ]) {
+      await tester.pumpWidget(
+        _app(
+          ratio: ratio,
+          feedback: feedback,
+          video: VideoSummary(
+            id: const VideoId('BV1234567890'),
+            title: '测试视频',
+            author: '测试UP',
+            duration: const Duration(minutes: 3),
+            coverUrl: wideUrl,
+            cover43Url: alternate == null ? null : Uri.parse(alternate),
+          ),
+        ),
+      );
+      final finder = find.byType(AppCoverImage);
+      final image = tester.widget<AppCoverImage>(finder);
+      expect(image.url, expected);
+      expect(image.fit, BoxFit.cover);
+      expect(
+        image.errorBuilder?.call(
+          tester.element(finder),
+          StateError('image load failed'),
+          null,
+        ),
+        isA<ColoredBox>(),
+      );
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('4:3 keeps card width, frees the full title and moves the menu', (
+    tester,
+  ) async {
+    var opens = 0;
+    VideoCardMenuAction? selected;
+    Future<void> show(CardCoverRatio ratio) => tester.pumpWidget(
+      _app(
+        width: 140,
+        scale: 2,
+        ratio: ratio,
+        showReason: true,
+        menu: VideoCardMenu(
+          actions: const [VideoCardMenuAction.removeHistory],
+          onSelected: (action) => selected = action,
+        ),
+        onTap: () => opens++,
+      ),
+    );
+    final card = find.byType(VideoCard);
+    final cover = find.byType(AspectRatio);
+    final title = find.byType(HighlightedText);
+    final more = find.byKey(const ValueKey('video-card-title-menu'));
+    final date = find.text('今天投稿');
+    await show(CardCoverRatio.widescreen);
+    final wideCover = tester.getSize(cover);
+    final wideTitle = tester.getRect(title);
+    expect(wideCover.aspectRatio, closeTo(16 / 9, .001));
+    expect(date, findsOneWidget);
+    expect(tester.getTopLeft(more), wideTitle.topRight);
+
+    await show(CardCoverRatio.standard);
+    final standardCover = tester.getRect(cover);
+    final standardTitle = tester.getRect(title);
+    final menu = tester.getRect(more);
+    expect(tester.getSize(card).width, 140);
+    expect(standardCover.width, wideCover.width);
+    expect(standardCover.size.aspectRatio, closeTo(4 / 3, .001));
+    expect(standardTitle.right, standardCover.right);
+    expect(standardTitle.width, greaterThan(wideTitle.width));
+    expect(menu.right, standardCover.right);
+    expect(menu.top, greaterThan(standardTitle.bottom));
+    expect(menu.center.dy, tester.getCenter(find.text('测试UP')).dy);
+    expect(date, findsNothing);
+    expect(find.text('测试UP'), findsOneWidget);
+    expect(find.text('3万点赞'), findsOneWidget);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除记录'));
+    await tester.pumpAndSettle();
+    expect(selected, VideoCardMenuAction.removeHistory);
+    expect(opens, 0);
+
+    await show(CardCoverRatio.widescreen);
+    expect(tester.getSize(cover), wideCover);
+    expect(tester.getSize(title).width, wideTitle.width);
+    expect(date, findsOneWidget);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('4:3 feedback preserves the card size while hiding the menu', (
+    tester,
+  ) async {
+    const ratio = CardCoverRatio.standard;
+    const menu = VideoCardMenu(actions: [VideoCardMenuAction.notInterested]);
+    await tester.pumpWidget(_app(width: 140, ratio: ratio, menu: menu));
+    final card = find.byType(VideoCard);
+    final size = tester.getSize(card);
+    await tester.pumpWidget(
+      _app(
+        width: 140,
+        ratio: ratio,
+        menu: menu,
+        feedback: const VideoCardFeedback(busy: false),
+      ),
+    );
+    expect(tester.getSize(card), size);
+    expect(find.byKey(const ValueKey('video-card-title-menu')), findsNothing);
+  });
+
   testWidgets('a video cover clips its content only once', (tester) async {
     await tester.pumpWidget(_app());
     expect(
@@ -22,11 +154,18 @@ void main() {
     expect(tester.takeException(), isNull);
   });
   setUpAll(() async {
-    await (FontLoader('HarmonyOS Sans')..addFont(
-          rootBundle.load(
-            'assets/fonts/harmonyos_sans/HarmonyOS_Sans_SC_Regular.ttf',
-          ),
-        ))
+    await loadDouyinSansTestFont();
+    await (FontLoader('HarmonyOS Sans')
+          ..addFont(
+            rootBundle.load(
+              'assets/fonts/harmonyos_sans/HarmonyOS_Sans_SC_Regular.ttf',
+            ),
+          )
+          ..addFont(
+            rootBundle.load(
+              'assets/fonts/harmonyos_sans/HarmonyOS_Sans_SC_Medium.ttf',
+            ),
+          ))
         .load();
   });
 
@@ -196,8 +335,8 @@ void main() {
       );
       const labels = ['96.3万', '1.0万', '1:50:56'];
       for (final (width, fontSize) in [
-        (300.0, 12.0),
-        (240.0, 12.0),
+        (300.0, 13.0),
+        (240.0, 13.0),
         (239.0, 11.0),
         (220.0, 11.0),
         (180.0, 11.0),
@@ -293,7 +432,7 @@ void main() {
         );
         expect(titleParagraph.maxLines, 2);
         expect(titleParagraph.overflow, TextOverflow.ellipsis);
-        expect(find.byTooltip(video.title), findsOneWidget);
+        expect(findMaterialTooltip(video.title), findsOneWidget);
         expect(authorParagraph.didExceedMaxLines, isTrue);
         expect(authorParagraph.maxLines, 1);
         expect(authorParagraph.overflow, TextOverflow.ellipsis);
@@ -356,7 +495,7 @@ void main() {
         );
         expect(paragraph.didExceedMaxLines, overflowing);
         expect(
-          find.byTooltip(video.title),
+          findMaterialTooltip(video.title),
           overflowing ? findsOneWidget : findsNothing,
         );
         await mouse.moveTo(tester.getCenter(title));
@@ -376,6 +515,62 @@ void main() {
       }
     }
     expect(opened, 8);
+  });
+
+  testWidgets('mixed Chinese and English title wraps beside the compact menu', (
+    tester,
+  ) async {
+    const video = VideoSummary(
+      id: VideoId('BV1234567890'),
+      title: '第一视角装车解说： TREK 5代 Domane SL 首装',
+      coverUrl: '',
+      author: 'HJS单车-黄技师',
+      duration: Duration(minutes: 15, seconds: 57),
+    );
+    const menu = VideoCardMenu(actions: [VideoCardMenuAction.removeHistory]);
+    for (final (width, query, wordFits) in [
+      (282.0, '', false),
+      (292.0, '', true),
+      (292.0, 'Domane', true),
+    ]) {
+      await tester.pumpWidget(
+        _app(width: width, video: video, query: query, menu: menu),
+      );
+
+      final paragraph = tester.renderObject<RenderParagraph>(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is RichText && widget.text.toPlainText() == video.title,
+        ),
+      );
+      Rect wordBox(String word) {
+        final start = video.title.indexOf(word);
+        return paragraph
+            .getBoxesForSelection(
+              TextSelection(
+                baseOffset: start,
+                extentOffset: start + word.length,
+              ),
+            )
+            .single
+            .toRect();
+      }
+
+      final trekTop = wordBox('TREK').top;
+      final domaneTop = wordBox('Domane').top;
+      final slTop = wordBox('SL').top;
+      expect(domaneTop, wordFits ? trekTop : greaterThan(trekTop));
+      expect(slTop, wordFits ? greaterThan(domaneTop) : domaneTop);
+      final menuWidth = tester
+          .getSize(find.byKey(const ValueKey('video-card-title-menu')))
+          .width;
+      expect(
+        paragraph.size.width + menuWidth,
+        tester.getSize(find.byType(AspectRatio)).width,
+      );
+      expect(paragraph.didExceedMaxLines, isFalse);
+      expect(findMaterialTooltip(video.title), findsNothing);
+    }
   });
 
   testWidgets('search highlights titles with UP badge and hides feed reasons', (
@@ -399,6 +594,53 @@ void main() {
     );
     expect(progress.value, .4);
   });
+
+  testWidgets(
+    'recommendation reasons use spare space beside the author before ellipsizing',
+    (tester) async {
+      const reason = '因为你关注了相关内容而推荐';
+      const menu = VideoCardMenu(actions: [VideoCardMenuAction.notInterested]);
+      RenderParagraph paragraph(String label) => tester.renderObject(
+        find.descendant(of: find.text(label), matching: find.byType(RichText)),
+      );
+
+      for (final ratio in [
+        CardCoverRatio.widescreen,
+        CardCoverRatio.standard,
+      ]) {
+        for (final scale in [1.0, 1.3]) {
+          for (final width in [300.0, 180.0, 300.0]) {
+            await tester.pumpWidget(
+              _app(
+                width: width * scale,
+                scale: scale,
+                ratio: ratio,
+                showReason: true,
+                reason: reason,
+                publishText: '9-29',
+                menu: menu,
+              ),
+            );
+            final author = tester.getRect(find.text('测试UP'));
+            final trailing = ratio == CardCoverRatio.standard
+                ? find.byKey(const ValueKey('video-card-title-menu'))
+                : find.text('9-29');
+            expect(paragraph(reason).didExceedMaxLines, width == 180);
+            expect(paragraph('测试UP').didExceedMaxLines, isFalse);
+            expect(
+              author.left,
+              greaterThan(tester.getRect(find.text(reason)).right),
+            );
+            expect(
+              author.right,
+              lessThanOrEqualTo(tester.getRect(trailing).left),
+            );
+            expect(tester.takeException(), isNull);
+          }
+        }
+      }
+    },
+  );
 
   testWidgets(
     'recommendation badges fit narrow windows and large text in both themes',
@@ -444,6 +686,7 @@ void main() {
 
 Widget _app({
   double width = 360,
+  CardCoverRatio ratio = CardCoverRatio.widescreen,
   double scale = 1,
   bool dark = false,
   bool showUpBadge = false,
@@ -455,6 +698,7 @@ Widget _app({
   String danmakuCountText = '',
   String publishText = '今天投稿',
   VideoCardMenu? menu,
+  VideoCardFeedback? feedback,
   VoidCallback? onTap,
 }) => MaterialApp(
   theme: dark ? BiliTheme.dark() : BiliTheme.light(),
@@ -465,26 +709,32 @@ Widget _app({
         alignment: Alignment.topLeft,
         child: SizedBox(
           width: width,
-          child: VideoCard(
-            video:
-                video ??
-                VideoSummary(
-                  id: const VideoId('BV1234567890'),
-                  title: '测试视频',
-                  coverUrl: '',
-                  author: '测试UP',
-                  duration: const Duration(minutes: 3),
-                  recommendationReason: reason,
-                ),
-            showUpBadge: showUpBadge,
-            showRecommendationReason: showReason,
-            highlightQuery: query,
-            publishText: publishText,
-            playCountText: playCountText,
-            danmakuCountText: danmakuCountText,
-            progress: .4,
-            menu: menu,
-            onTap: onTap ?? () {},
+          child: ResponsiveLayoutScope(
+            settings: ResponsiveLayoutSettings(
+              cardCoverRatios: {CardCoverGroup.home: ratio},
+            ),
+            child: VideoCard(
+              video:
+                  video ??
+                  VideoSummary(
+                    id: const VideoId('BV1234567890'),
+                    title: '测试视频',
+                    coverUrl: '',
+                    author: '测试UP',
+                    duration: const Duration(minutes: 3),
+                    recommendationReason: reason,
+                  ),
+              showUpBadge: showUpBadge,
+              showRecommendationReason: showReason,
+              highlightQuery: query,
+              publishText: publishText,
+              playCountText: playCountText,
+              danmakuCountText: danmakuCountText,
+              progress: .4,
+              menu: menu,
+              feedback: feedback,
+              onTap: onTap ?? () {},
+            ),
           ),
         ),
       ),

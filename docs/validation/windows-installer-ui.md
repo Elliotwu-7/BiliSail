@@ -41,3 +41,29 @@ MSI 的 WiX `BrowseDlg` 与 EXE 的旧 `BrowseDirectoryAction` 均替换为共�
 - EXE 的用户范围注册未在本机系统设置列表中显示，不能将注册表可见性检查当成该界面的通过记录。生产安装包仍为 `perMachine`，本轮没有执行需管理员权限的生产范围生命周期；只确认其编译产物包含可卸载的 ARP 注册。独立 MSI 的真实系统列表检查与上述用户范围回归分别记录。
 
 最终原生辅助库通过 MSVC `/W4 /WX` Release 编译，两种完整载荷安装包编译并通过 67 项产物检查。PowerShell 语法、71 条相对文档链接及本任务差异检查通过。完整根检查的打包边界、格式与静态分析通过；根测试 3348 项通过、4 项失败、13 项 symlink 因权限跳过，失败为同期正在修改的 `playback_panel_test.dart` 的四项 `picture seek holds its target until confirmed`，预期 seek 54000 ms／进度 0.3，实际为 31000 ms／0.172222。未为本任务修改这些播放文件；四个包另行通过 709 项测试（492／96／116／5）。10 项 mux 原生用例仍因未配置库而跳过。本节不替代生产管理员安装、Windows 10 或多 DPI 验收。
+
+## 2026-11-07：进度文字刷新残影
+
+EXE 进度页的 `OverallProgressPackageText` 原先复用透明的侧栏字体，状态更新时旧字没有清除，导致多条进度文字叠在一起。[WiX 6.0.2 的颜色处理](https://github.com/wixtoolset/wix/blob/b3f340393117094a75ea8ced77f2357e4aa095e7/src/libs/dutil/WixToolset.DUtil/thmutil.cpp#L1434-L1473)在字体未指定背景时使用透明模式和空画刷。现在只为该标签增加同字号、同颜色且带白色背景的字体，刷新时覆盖旧字；侧栏继续使用透明字体。普通和 passive 模式共用此进度页。
+
+按用户要求仅做安装器定向验证：复用已有 `1.2.3+1` Windows 载荷，通过生产入口重新生成 MSI／EXE，67 项产物检查、版本及发布目录边界检查通过；从实际 EXE 提取主题，确认进度标签引用白色背景字体且侧栏字体仍透明。完整界面的 `/layout` 本地副本模式成功完成，日志确认 MSI 的执行动作为 `None`，完成页显示正常。产物位于 `build/installer-progress-text-fix/`，没有重编译 Flutter 或运行全套应用测试，也没有执行真实安装／升级及其连续状态文字切换验收。
+
+## 2026-12-01 MSI 安装目录回显
+
+独立 MSI 的文件夹选择器更新了 `INSTALLFOLDER`，但当前页面的 `PathEdit` 仍保留旧文本。现在“浏览”确认并通过 `SetTargetPath` 校验后，向导切换到共用同一份定义的另一页，重新初始化路径框。再次浏览可切回第一页，取消浏览则留在当前页。两页均可直接编辑路径并进入同一确认页。参见 [Windows Installer 的 SetTargetPath 事件](https://learn.microsoft.com/en-us/windows/win32/msi/settargetpath-controlevent)和 [NewDialog 事件](https://learn.microsoft.com/en-us/windows/win32/msi/newdialog-controlevent)。
+
+WiX 6.0.2 的 x64／ARM64 源码预处理、目录控件及事件顺序检查通过，新增目录刷新断言能拒绝旧定义。安装器版本、发布目录边界及 PowerShell 语法检查通过。本轮未构建安装包或运行实机测试。
+
+## 2026-12-27 MSI 与 EXE 完成页
+
+两个安装器的成功页默认只勾选「打开 BiliSail 哔帆」，用户可自行勾选「创建桌面快捷方式」。点击「完成」时执行所选操作。独立 MSI 在退出对话框中调用即时操作，Burn 的内嵌 MSI 不重复处理。EXE 按 WiX 6.0.2 的 `BOOTSTRAPPER_ACTION` 区分安装、修复和卸载，要求重启时保留原有重启提示。MSIX 的安装流程保持原样。
+
+[原生操作](../../windows/packaging/native/install_actions.cpp)在当前用户桌面创建 `BiliSail.lnk`，目标和工作目录均取自本次安装。已有同名文件不会被覆盖，创建失败会提示用户，仍可继续打开应用。卸载完成后按目标、描述和参数核对快捷方式，跳过升级中的旧版卸载和其他用户的桌面。
+
+Windows x64 本机使用 WiX 6.0.2 和 MSVC Release 编译，复用已有 `1.3.4+0` Windows 载荷，通过[安装包检查](../../tool/test-windows-installer-packages.ps1)核对编译后的默认值、显示条件、完成事件顺序与卸载条件。另用[生命周期脚本](../../tool/test-windows-installer-lifecycle.ps1)的隔离方式建立临时用户范围测试包，替换产品身份、注册表和开始菜单目录，把快捷方式输出重定向至临时目录，用记录启动次数及工作目录的程序代替客户端。
+
+- 实际操作 MSI／EXE 窗口，分别验证全选、全不选及两种单选，八种组合均符合预期。点击完成前无动作，目标及工作目录支持中文和空格。直接从 MSI 窗口系统菜单关闭时跳过两项。
+- 两种包的静默安装、交互修复及卸载均未触发完成选项。卸载清理匹配的快捷方式，MSI 原目录升级保留已有快捷方式，EXE 遇到同名测试文件时提示并继续启动，卸载也保留该文件。
+- 直接向 MSI 测试窗口投递 `WM_CLOSE` 时，窗口消失后测试进程未退出。清理隔离测试实例后，改用系统菜单的 `WM_SYSCOMMAND / SC_CLOSE` 复测，进程返回 0 且没有执行两项操作。
+- x64 安装包检查 89 项通过。`tool/check.ps1 -SkipPub` 通过，Dart／Flutter 9,182 项通过，48 项按环境条件跳过。ARM64 仅将 WiX 源码编译到 `.wixlib`，未构建该平台的原生辅助库或安装包。本轮未安装正式客户端，未验证管理员范围安装、跨用户卸载、重启、ARM64 设备及正式签名。
+- 后续将桌面快捷方式改为默认不勾选。x64 隔离测试包复测八种组合和 89 项安装包检查均通过。直接点击「完成」仅启动测试程序，手动勾选后才创建快捷方式。

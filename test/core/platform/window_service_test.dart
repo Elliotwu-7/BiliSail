@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:ui' show AppExitResponse, AppExitType;
 
 import 'package:bilisail/core/platform/window_service.dart';
+import 'package:bilisail/domain/app_orientation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -12,6 +13,78 @@ import '../../support/window_service_fake.dart';
 
 void main() {
   final binding = _WindowExitTestBinding();
+
+  testWidgets('window titles target only their own controller or mobile task', (
+    tester,
+  ) async {
+    const channel = MethodChannel('bilisail/mobile_window');
+    final calls = <MethodCall>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final titles = <String>[];
+    var open = true;
+    final view = WindowService.forView(
+      viewId: 17,
+      setTitle: titles.add,
+      isAvailable: () => open,
+      activate: () async {},
+      setFullScreen: (_) async {},
+    );
+    await view.setTitle('视频 - BiliSail');
+    open = false;
+    await view.setTitle('stale');
+    await _MobileWindowService().setTitle('动态 - BiliSail');
+    expect(titles, ['视频 - BiliSail']);
+    expect(calls.single.method, 'setTitle');
+    expect(calls.single.arguments, '动态 - BiliSail');
+  });
+
+  testWidgets('main direction resize preserves native window presentation', (
+    tester,
+  ) async {
+    const channel = MethodChannel('window_manager');
+    final resized = <Map<Object?, Object?>>[];
+    var presentation = '';
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      call,
+    ) async {
+      if (call.method == 'setBounds') {
+        resized.add(call.arguments as Map<Object?, Object?>);
+        return null;
+      }
+      return switch (call.method) {
+        'isMaximized' => presentation == 'maximized',
+        'isMinimized' => presentation == 'minimized',
+        'isFullScreen' => presentation == 'fullscreen',
+        _ => null,
+      };
+    });
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      ),
+    );
+    final window = WindowService();
+    for (final state in ['maximized', 'minimized', 'fullscreen', 'normal']) {
+      presentation = state;
+      final pending = window.updateDisplaySize(
+        const Size(2000, 1400),
+        orientation: AppOrientationPreference.portrait,
+        logicalWindowSize: const Size(1000, 700),
+      );
+      await tester.pumpAndSettle();
+      await pending;
+      expect(resized, hasLength(state == 'normal' ? 1 : 0));
+    }
+    expect(resized.single['width'], 700);
+    expect(resized.single['height'], 1000);
+    await window.clearDisplayOrientationPolicy();
+  });
 
   testWidgets('main close waits for application cleanup with playback open', (
     tester,
@@ -47,6 +120,11 @@ void main() {
     final main = WindowService();
     addTearDown(main.dispose);
     await main.initialize();
+    final minimum = calls.singleWhere(
+      (call) => call.method == 'setMinimumSize',
+    );
+    expect(minimum.arguments, containsPair('width', 420));
+    expect(minimum.arguments, containsPair('height', 560));
     expect(
       calls.where((call) => call.method == 'setCloseHandler').single.arguments,
       true,
@@ -163,6 +241,7 @@ void main() {
         activate: () async => activations++,
       );
       await main.initialize();
+      await main.useCustomTitleBar();
       await main.activate();
       await main.setFullScreen(true);
       await main.setFullScreen(false);
@@ -172,20 +251,59 @@ void main() {
     },
   );
 
+  testWidgets('Linux hides the GTK caption when the workspace is ready', (
+    tester,
+  ) async {
+    const channel = MethodChannel('window_manager');
+    final styles = <Object?>[];
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setTitleBarStyle') {
+        styles.add(call.arguments);
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+    final window = WindowService();
+    expect(window.hasCustomTitleBar, isTrue);
+    await window.initialize();
+    expect(styles, isEmpty);
+    await window.useCustomTitleBar();
+    expect(styles.single, containsPair('titleBarStyle', 'hidden'));
+  }, skip: !Platform.isLinux);
+
   testWidgets(
     'playback caption calls target one view and stop after retirement',
     (tester) async {
       const channel = MethodChannel('bilisail/desktop_window');
+      const pluginChannel = MethodChannel('window_manager');
       final calls = <MethodCall>[];
+      final pluginCalls = <MethodCall>[];
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
         call,
       ) async {
         calls.add(call);
         return null;
       });
+      // Linux drags through window_manager; macOS uses the view channel even
+      // though only Windows installs the custom playback caption.
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        pluginChannel,
+        (call) async {
+          pluginCalls.add(call);
+          return null;
+        },
+      );
       addTearDown(
         () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
           channel,
+          null,
+        ),
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          pluginChannel,
           null,
         ),
       );
@@ -214,8 +332,17 @@ void main() {
                 'toggleMaximized',
                 'minimize',
               ]
+            : Platform.isMacOS
+            ? ['startDragging']
             : isEmpty,
       );
+      expect(
+        pluginCalls.map((call) => call.method),
+        Platform.isLinux ? ['startDragging'] : isEmpty,
+      );
+      for (final call in pluginCalls) {
+        expect(call.arguments, isNull);
+      }
       for (final call in calls) {
         expect(call.arguments, {
           'viewId': 71,
@@ -234,16 +361,46 @@ void main() {
         });
       }
       calls.clear();
+      pluginCalls.clear();
       available = false;
       await window.configurePlaybackTitleBar();
       await window.startDraggingPlaybackWindow();
       await window.togglePlaybackWindowMaximized();
       await window.minimizePlaybackWindow();
       expect(calls, isEmpty);
+      expect(pluginCalls, isEmpty);
       await WindowService().configurePlaybackTitleBar();
       expect(calls, isEmpty);
     },
   );
+
+  testWidgets('geometry returns the physical size for the first scene', (
+    tester,
+  ) async {
+    const channel = MethodChannel('bilisail/desktop_window');
+    Object? reply;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      channel,
+      (call) async => call.method == 'restoreGeometry' ? reply : null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      ),
+    );
+    final window = WindowService.forView(
+      viewId: 62,
+      setFullScreen: (_) async {},
+      activate: () async {},
+    );
+    expect(await window.restorePlaybackGeometry(), isNull);
+    reply = [1920.0, 1032.0];
+    expect(await window.restorePlaybackGeometry(), const Size(1920, 1032));
+    reply = [1920.0, -1.0];
+    await expectLater(window.restorePlaybackGeometry(), throwsFormatException);
+    await window.retirePlaybackGeometry();
+  });
 
   testWidgets('geometry remembers zoom through minimize and fullscreen', (
     tester,
@@ -687,6 +844,70 @@ void main() {
     },
   );
 
+  test('closing a view cancels pending and late fullscreen requests', () async {
+    final capture = Completer<void>();
+    const channel = MethodChannel('bilisail/desktop_window');
+    binding.defaultBinaryMessenger.setMockMethodCallHandler(channel, (
+      call,
+    ) async {
+      if (call.method == 'captureGeometry') await capture.future;
+      return null;
+    });
+    addTearDown(
+      () => binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        channel,
+        null,
+      ),
+    );
+    final changes = <bool>[];
+    final window = WindowService.forView(
+      viewId: 84,
+      setFullScreen: (value) async => changes.add(value),
+      activate: () async {},
+    );
+    await window.restorePlaybackGeometry();
+    final entering = window.setFullScreen(true);
+    await Future<void>.delayed(Duration.zero);
+    final closing = window.prepareToClose();
+    expect(window.prepareToClose(), same(closing));
+    capture.complete();
+    await entering;
+    await closing;
+    await window.setFullScreen(true);
+    await window.setFullScreen(false);
+    expect(changes, isEmpty);
+    expect(window.isFullScreen, isFalse);
+  });
+
+  test(
+    'view close awaits its injected native transition exactly once',
+    () async {
+      final normal = Completer<void>();
+      var requests = 0;
+      var completed = false;
+      final window = WindowService.forView(
+        viewId: 85,
+        setFullScreen: (_) async =>
+            fail('Closing views cannot change presentation'),
+        prepareToClose: () {
+          requests++;
+          return normal.future;
+        },
+        activate: () async {},
+      );
+      final closing = window.prepareToClose();
+      expect(window.prepareToClose(), same(closing));
+      unawaited(closing.then((_) => completed = true));
+      await window.setFullScreen(true);
+      await window.setFullScreen(false);
+      expect(requests, 1);
+      expect(completed, isFalse);
+      normal.complete();
+      await closing;
+      expect(completed, isTrue);
+    },
+  );
+
   test('Windows routes a detached IME policy by view ID', () async {
     const channel = MethodChannel('bilisail/text_input');
     final calls = <MethodCall>[];
@@ -801,6 +1022,95 @@ void main() {
       ]);
     },
   );
+
+  testWidgets('iOS sets status bar visibility before each rotation', (
+    tester,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const channel = MethodChannel('bilisail/mobile_window');
+    final calls = <MethodCall>[];
+    Future<Object?> record(MethodCall call) async {
+      calls.add(call);
+      return null;
+    }
+
+    for (final target in [SystemChannels.platform, channel]) {
+      messenger.setMockMethodCallHandler(target, record);
+      addTearDown(() => messenger.setMockMethodCallHandler(target, null));
+    }
+    final window = _MobileWindowService();
+    await window.initialize();
+    addTearDown(window.dispose);
+    await window.updateDisplaySize(const Size(390, 844));
+    calls.clear();
+    await window.setFullScreen(
+      true,
+      orientation: FullScreenOrientation.landscape,
+    );
+    await window.setFullScreen(false);
+
+    expect(calls.map((call) => call.method), [
+      'SystemChrome.setEnabledSystemUIMode',
+      'setFullScreen',
+      'SystemChrome.setPreferredOrientations',
+      'SystemChrome.setEnabledSystemUIMode',
+      'setFullScreen',
+      'SystemChrome.setPreferredOrientations',
+    ]);
+    expect(calls.map((call) => call.arguments), [
+      'SystemUiMode.immersiveSticky',
+      true,
+      ['DeviceOrientation.landscapeLeft', 'DeviceOrientation.landscapeRight'],
+      'SystemUiMode.edgeToEdge',
+      false,
+      ['DeviceOrientation.portraitUp'],
+    ]);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
+
+  testWidgets('iOS ignores stale and invalid status bar reports', (
+    tester,
+  ) async {
+    const channel = MethodChannel('bilisail/mobile_window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (_) async => null,
+    );
+    messenger.setMockMethodCallHandler(
+      channel,
+      (_) async => throw MissingPluginException(),
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final window = _MobileWindowService();
+    await window.initialize();
+    addTearDown(window.dispose);
+    Future<void> report(Object value) => messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(
+        MethodCall('statusBarHeightChanged', value),
+      ),
+      null,
+    );
+
+    await report(60);
+    expect(window.visibleStatusBarPixels?.value, 0);
+    // A missing native handler must still allow entry and exit via SystemChrome.
+    await window.setFullScreen(true);
+    await report(132.0);
+    await report(-1);
+    await report(double.nan);
+    await report('44');
+    expect(window.visibleStatusBarPixels?.value, 132);
+    await window.setFullScreen(false);
+    await report(132);
+    expect(window.visibleStatusBarPixels?.value, 0);
+    await window.setFullScreen(true);
+    expect(window.visibleStatusBarPixels?.value, 0);
+    await window.setFullScreen(false);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.iOS));
 
   for (final orientation in FullScreenOrientation.values) {
     test(

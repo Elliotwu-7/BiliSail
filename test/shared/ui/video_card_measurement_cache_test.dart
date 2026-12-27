@@ -3,12 +3,15 @@ import 'package:bilisail/domain/video.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../support/douyin_sans_test_font.dart';
+
 void main() {
   setUpAll(() async {
+    await loadDouyinSansTestFont();
     await (FontLoader('HarmonyOS Sans')..addFont(
           rootBundle.load(
             'assets/fonts/harmonyos_sans/HarmonyOS_Sans_SC_Regular.ttf',
@@ -191,10 +194,7 @@ final class _CoverMeasurements {
     if (span is TextSpan &&
         object.maxLines == 1 &&
         span.style?.color == Colors.white &&
-        span.style?.shadows?.contains(
-              const Shadow(blurRadius: 2, color: Colors.black),
-            ) ==
-            true) {
+        span.style?.shadows?.isEmpty == true) {
       labels.add(span.toPlainText());
     }
   }

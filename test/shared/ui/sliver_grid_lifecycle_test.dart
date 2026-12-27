@@ -1,3 +1,5 @@
+import '../../support/material_tooltip_finder.dart';
+
 import 'dart:async';
 
 import 'package:bilisail/domain/video.dart';
@@ -5,7 +7,7 @@ import 'package:bilisail/shared/ui/paged_scroll_viewport.dart';
 import 'package:bilisail/shared/ui/responsive_card_grid.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
 import 'package:bilisail/shared/ui/video_grid.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 enum _GridKind { responsive, video, indexedVideo }
@@ -66,7 +68,9 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        await tester.tap(find.text('删除'));
+        await tester.tap(
+          find.text(kind == _GridKind.responsive ? '删除' : '取消稍后再看'),
+        );
         await tester.pumpAndSettle();
         expect(menus, ['b1']);
         expect(opened, ['b0', 'b1'], reason: 'menu must not open the video');
@@ -116,10 +120,10 @@ void main() {
         final initialBuilds = Map<String, int>.of(builtItems);
         expect(originals.length, inInclusiveRange(2, 30));
         expect(viewportBuilds, 1);
-        expect(find.byTooltip('回到顶部'), findsNothing);
+        expect(findMaterialTooltip('回到顶部'), findsNothing);
         controller.jumpTo(20);
         await tester.pumpAndSettle();
-        expect(find.byTooltip('回到顶部'), findsOneWidget);
+        expect(findMaterialTooltip('回到顶部'), findsOneWidget);
         expect(viewportBuilds, 1);
         final mounted = tester.widgetList(cards).toList();
         final retained = originals.where(mounted.contains).toList();
@@ -137,10 +141,10 @@ void main() {
         for (final card in retained) {
           expect(find.byWidget(card), findsOneWidget);
         }
-        await tester.tap(find.byTooltip('回到顶部'));
+        await tester.tap(findMaterialTooltip('回到顶部'));
         await tester.pumpAndSettle();
         expect(controller.offset, 0);
-        expect(find.byTooltip('回到顶部'), findsNothing);
+        expect(findMaterialTooltip('回到顶部'), findsNothing);
         expect(viewportBuilds, 1);
         for (final card in retained) {
           expect(find.byWidget(card), findsOneWidget);
@@ -154,7 +158,7 @@ void main() {
     testWidgets(
       '$kind invalidates cached row layout on width and text scaling',
       (tester) async {
-        tester.view.physicalSize = const Size(700, 600);
+        tester.view.physicalSize = const Size(1099, 600);
         tester.view.devicePixelRatio = 1;
         addTearDown(tester.view.resetPhysicalSize);
         addTearDown(tester.view.resetDevicePixelRatio);
@@ -196,16 +200,19 @@ void main() {
           expect(next.top, greaterThan(first.bottom));
         }
 
-        expectColumns(3, 700);
+        expectColumns(3, 1099);
+        tester.view.physicalSize = const Size(1100, 600);
+        await tester.pumpAndSettle();
+        expectColumns(4, 1100);
         tester.view.physicalSize = const Size(1400, 600);
         await tester.pumpAndSettle();
-        expectColumns(4, 1400);
+        expectColumns(5, 1400);
         scale.value = 2;
         await tester.pumpAndSettle();
         expectColumns(3, 1400);
         scale.value = 1;
         await tester.pumpAndSettle();
-        expectColumns(4, 1400);
+        expectColumns(5, 1400);
         expect(tester.takeException(), isNull);
       },
     );

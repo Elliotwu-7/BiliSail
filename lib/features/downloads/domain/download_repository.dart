@@ -6,7 +6,7 @@ export 'download_models.dart';
 abstract interface class DownloadSourceRepository {
   String get accountScope;
   int get sessionEpoch;
-  Future<List<int>> qualities(
+  Future<DownloadOptions> options(
     DownloadItem item, {
     required RequestCancellation cancellation,
   });
@@ -27,7 +27,14 @@ abstract interface class DownloadRepository {
   DownloadQueueState get current;
   Stream<DownloadQueueState> get changes;
   Future<void> initialize();
-  Future<void> enqueue(List<DownloadItem> items, DownloadSelection selection);
+
+  /// [optionsItemKey] identifies the item whose tracks populated the dialog.
+  /// Only other items in a multi-item request may fall back to another video.
+  Future<void> enqueue(
+    List<DownloadItem> items,
+    DownloadSelection selection, {
+    String? optionsItemKey,
+  });
   Future<void> pause(String id);
   Future<void> resume(String id);
   Future<void> pauseAll();

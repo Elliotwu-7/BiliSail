@@ -56,12 +56,39 @@ add_subdirectory("runner")
 # Generated plugin build rules, which manage building the plugins and adding
 # them to the application.
 include(flutter/generated_plugins.cmake)
+include(../tool/media-kit-desktop.cmake)
+bilisail_stage_video_plugin(windows)
 
-# Predidit media-kit bundles its matching DXGI libmpv with Native Assets.
-# Do not override it with the former ANGLE-only library.
+# The pinned WebView plugin's C++17 WinRT headers use the coroutine TS ABI.
+# Acknowledge their deprecation on VS 2026 without changing the coroutine ABI.
+if(MSVC AND TARGET webview_all_windows_plugin)
+  target_compile_definitions(webview_all_windows_plugin PRIVATE
+    _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+endif()
 
-include(patches/media_kit_video/apply.cmake)
-bilisail_patch_video_target()
+# MSBuild project parallelism still compiles each project's sources serially.
+# Public Windows CI runners have four cores/16 GB. Keep local builds at two
+# processes, and cap CI at the available processor count and four. Restrict /MP
+# to Visual Studio: Ninja's /showIncludes dependency tracking is incompatible.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND CMAKE_GENERATOR MATCHES "^Visual Studio")
+  set(BILISAIL_MSVC_COMPILE_JOBS 2)
+  if("$ENV{GITHUB_ACTIONS}" STREQUAL "true")
+    include(ProcessorCount)
+    ProcessorCount(BILISAIL_RUNNER_PROCESSORS)
+    if(BILISAIL_RUNNER_PROCESSORS GREATER 0)
+      set(BILISAIL_MSVC_COMPILE_JOBS ${BILISAIL_RUNNER_PROCESSORS})
+      if(BILISAIL_MSVC_COMPILE_JOBS GREATER 4)
+        set(BILISAIL_MSVC_COMPILE_JOBS 4)
+      endif()
+    endif()
+  endif()
+  message(STATUS "BiliSail MSVC compiler processes per target: ${BILISAIL_MSVC_COMPILE_JOBS}")
+  foreach(COMPILE_TARGET IN ITEMS ${BINARY_NAME} webview_all_windows_plugin)
+    if(TARGET ${COMPILE_TARGET})
+      target_compile_options(${COMPILE_TARGET} PRIVATE /MP${BILISAIL_MSVC_COMPILE_JOBS})
+    endif()
+  endforeach()
+endif()
 
 include(patches/window_manager/apply.cmake)
 bilisail_patch_window_manager_target()
@@ -80,22 +107,36 @@ endif()
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}")
 
-# An incremental build can still contain the former library plugin and ANGLE.
-# They must not be shipped alongside the new Native Assets/D3D11 renderer.
+# An incremental build can still contain DLLs installed by the old library plugin.
 install(CODE "file(REMOVE
   \"${INSTALL_BUNDLE_LIB_DIR}/libEGL.dll\"
   \"${INSTALL_BUNDLE_LIB_DIR}/libGLESv2.dll\"
-  \"${INSTALL_BUNDLE_LIB_DIR}/media_kit_libs_windows_video_plugin.dll\"
-  \"${INSTALL_BUNDLE_LIB_DIR}/data/licenses/mpv/SOURCE.md\"
-  \"${INSTALL_BUNDLE_LIB_DIR}/data/licenses/mpv/COPYING.LGPLv2.1\")"
-  COMPONENT Runtime)
+  \"${INSTALL_BUNDLE_LIB_DIR}/media_kit_libs_windows_video_plugin.dll\")" COMPONENT Runtime)
 
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/patches/media_kit_video/LICENSE"
-  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses/media_kit_video"
-  COMPONENT Runtime)
+# Replace the retired SDK's provenance on incremental builds.
+install(CODE "file(REMOVE_RECURSE \"${INSTALL_BUNDLE_DATA_DIR}/licenses/mpv\")" COMPONENT Runtime)
 
+# libmpv and the native event loop are delivered by Dart code assets.
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/native/PREDIDIT_SOURCE.md"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/mpv/COPYING.LGPLv2.1"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/mpv/COPYING.LGPLv3"
+  "${CMAKE_CURRENT_SOURCE_DIR}/native/mpv/COPYING.GPLv3"
+  "${BILISAIL_NATIVE_BUNDLE_CATALOG}"
   DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses/mpv"
+  COMPONENT Runtime)
+
+# The hook verifies the entire SDK archive and hashes its extracted files.
+# Include the configuration and third-party notices from the same build.
+if(FLUTTER_TARGET_PLATFORM STREQUAL "windows-arm64")
+  set(BILISAIL_MPV_TARGET windows_arm64)
+else()
+  set(BILISAIL_MPV_TARGET windows_x64)
+endif()
+file(READ "${BILISAIL_NATIVE_BUNDLE_CATALOG}" BILISAIL_MPV_CATALOG)
+string(JSON BILISAIL_MPV_DIGEST GET "${BILISAIL_MPV_CATALOG}" bundles "${BILISAIL_MPV_TARGET}" sha256)
+set(BILISAIL_MPV_CACHE "${CMAKE_CURRENT_SOURCE_DIR}/../.dart_tool/hooks_runner/shared/media_kit/build/prebuilt")
+install(DIRECTORY "${BILISAIL_MPV_CACHE}/${BILISAIL_MPV_DIGEST}/files/provenance/"
+  DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses/mpv/provenance"
   COMPONENT Runtime)
 
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/../THIRD_PARTY_NOTICES.md"
@@ -119,9 +160,9 @@ endif()
 
 # The pinned WebView plugin imports this loader, but its bundled-libraries list
 # omits it. NuGet copies it beside the plugin DLL before the install step.
-if(TARGET flutter_inappwebview_windows_plugin)
+if(TARGET webview_all_windows_plugin)
   install(FILES
-    "$<TARGET_FILE_DIR:flutter_inappwebview_windows_plugin>/WebView2Loader.dll"
+    "$<TARGET_FILE_DIR:webview_all_windows_plugin>/WebView2Loader.dll"
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
     COMPONENT Runtime)
   set(WEBVIEW_LICENSE_DIR "${INSTALL_BUNDLE_DATA_DIR}/licenses/webview")
@@ -131,10 +172,6 @@ if(TARGET flutter_inappwebview_windows_plugin)
     DESTINATION "${WEBVIEW_LICENSE_DIR}" RENAME WIL-LICENSE.txt COMPONENT Runtime)
   install(FILES "${CMAKE_BINARY_DIR}/packages/Microsoft.Windows.ImplementationLibrary/ThirdPartyNotices.txt"
     DESTINATION "${WEBVIEW_LICENSE_DIR}" RENAME WIL-ThirdPartyNotices.txt COMPONENT Runtime)
-  install(FILES "${CMAKE_BINARY_DIR}/packages/Microsoft.Windows.CppWinRT/LICENSE"
-    DESTINATION "${WEBVIEW_LICENSE_DIR}" RENAME CppWinRT-LICENSE.txt COMPONENT Runtime)
-  install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/licenses/nlohmann-json-LICENSE.txt"
-    DESTINATION "${WEBVIEW_LICENSE_DIR}" COMPONENT Runtime)
 endif()
 
 # Copy the native assets provided by the build.dart from all packages.

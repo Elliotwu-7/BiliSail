@@ -1,16 +1,20 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
 
 import '../../../core/presentation/workspace_activity.dart';
 import '../../../domain/app_failure.dart';
+import '../../../domain/video.dart';
+import '../../../shared/ui/app_refresh_indicator.dart';
 import '../../../shared/ui/paged_scroll_viewport.dart';
+import '../../../core/presentation/television_scope.dart';
 import '../../../shared/ui/content_section_tabs.dart';
 import '../../../shared/ui/responsive_card_grid.dart';
 import '../../../shared/ui/retained_tab_view.dart';
 import '../../../shared/ui/smooth_scroll_behavior.dart';
+import '../../../shared/ui/sliver_bottom_inset.dart';
 import '../../../shared/ui/state_view.dart';
 import '../../../shared/ui/video_grid.dart';
+import '../../../shared/ui/workspace_link.dart';
 import '../application/feed_controller.dart';
 import '../domain/feed_repository.dart';
 import '../domain/popular_feed.dart';
@@ -108,6 +112,7 @@ class _PopularFeedState extends ConsumerState<PopularFeed> {
               progress: _progress,
               swipeEnabled: widget.swipeEnabled,
               viewKey: const ValueKey('popular-section-pages'),
+              pageConfiguration: widget.active,
               pageBuilder: (context, section, active) => _PopularPane(
                 section: section,
                 active: active && widget.active,
@@ -139,7 +144,45 @@ class _PopularPaneState extends ConsumerState<_PopularPane> {
   final _storage = PageStorageBucket();
   final _weekStorage = <int, PageStorageBucket>{};
   bool _regionFallbackPending = false;
+  List<VideoSummary>? _gridItems;
+  SliverVideoGrid? _grid;
   PopularSection get section => widget.section;
+
+  void _openVideo(VideoId id) =>
+      context.openWorkspaceLink('/video/${id.value}');
+
+  Widget _itemsSliver(AsyncValue<List<VideoSummary>> value) {
+    final items = value.asData?.value;
+    if (!identical(items, _gridItems)) {
+      _gridItems = items;
+      _grid = null;
+    }
+    final controller = ref.read(feedControllerProvider.notifier);
+    return value.when(
+      loading: () => const SliverToBoxAdapter(
+        child: SizedBox(height: 280, child: StateView.loading()),
+      ),
+      error: (error, _) => SliverToBoxAdapter(
+        child: StateView.error(
+          message: error is AppFailure ? error.message : '热门内容加载失败',
+          onAction: controller.refresh,
+        ),
+      ),
+      data: (items) => items.isEmpty
+          ? const SliverToBoxAdapter(
+              child: StateView.empty(message: '这里暂时没有内容'),
+            )
+          // Footer/activity changes must not replace the row delegate. The
+          // cache owns only this pane's current immutable list and widget.
+          : _grid ??= SliverVideoGrid(
+              items: items,
+              showRecommendationReason: section == PopularSection.weekly,
+              onOpen: _openVideo,
+              onOpenUser: (id) =>
+                  context.openWorkspaceLink('/user/${id.value}'),
+            ),
+    );
+  }
 
   bool _needsRegionFallback() {
     if (!mounted || !widget.active || !WorkspaceActivity.isActive(context)) {
@@ -211,7 +254,21 @@ class _PopularPaneState extends ConsumerState<_PopularPane> {
                   : null,
             ),
           ),
-        if (section == PopularSection.ranking)
+        if (section == PopularSection.ranking &&
+            TelevisionScope.active(context))
+          ContentSectionTabs<String>(
+            entries: [
+              ('0', '全站'),
+              for (final category
+                  in categories?.asData?.value ?? const <VideoCategory>[])
+                (category.id, category.name),
+            ],
+            value: feed.categoryId ?? '0',
+            scrollKey: const ValueKey('popular-ranking-regions'),
+            itemKey: (id) => ValueKey('home-section-$id'),
+            onSelected: pageActive ? controller.selectCategory : null,
+          )
+        else if (section == PopularSection.ranking)
           Align(
             alignment: Alignment.centerLeft,
             child: ScrollConfiguration(
@@ -263,7 +320,7 @@ class _PopularPaneState extends ConsumerState<_PopularPane> {
             },
             onRefresh: controller.refresh,
             refreshTooltip: '刷新视频',
-            builder: (scrollController) => RefreshIndicator(
+            builder: (scrollController) => AppRefreshIndicator(
               onRefresh: controller.refresh,
               child: CustomScrollView(
                 key: PageStorageKey(
@@ -280,36 +337,7 @@ class _PopularPaneState extends ConsumerState<_PopularPane> {
                             ref.invalidate(rankingCategoriesProvider),
                       ),
                     ),
-                  SliverCardGridPadding(
-                    sliver: feed.items.when(
-                      loading: () => const SliverToBoxAdapter(
-                        child: SizedBox(
-                          height: 280,
-                          child: StateView.loading(),
-                        ),
-                      ),
-                      error: (error, _) => SliverToBoxAdapter(
-                        child: StateView.error(
-                          message: error is AppFailure
-                              ? error.message
-                              : '热门内容加载失败',
-                          onAction: controller.refresh,
-                        ),
-                      ),
-                      data: (items) => items.isEmpty
-                          ? const SliverToBoxAdapter(
-                              child: StateView.empty(message: '这里暂时没有内容'),
-                            )
-                          : SliverVideoGrid(
-                              items: items,
-                              showRecommendationReason:
-                                  section == PopularSection.weekly,
-                              onOpen: (id) => context.go('/video/${id.value}'),
-                              onOpenUser: (id) =>
-                                  context.go('/user/${id.value}'),
-                            ),
-                    ),
-                  ),
+                  SliverCardGridPadding(sliver: _itemsSliver(feed.items)),
                   SliverToBoxAdapter(
                     child: Padding(
                       padding: const EdgeInsets.all(16),
@@ -330,6 +358,7 @@ class _PopularPaneState extends ConsumerState<_PopularPane> {
                           : const SizedBox.shrink(),
                     ),
                   ),
+                  const SliverBottomInset(),
                 ],
               ),
             ),

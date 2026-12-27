@@ -1,7 +1,11 @@
+import '../support/material_tooltip_finder.dart';
+
 import '../support/input_test_app.dart';
+import '../support/system_back_gesture.dart';
 
 import 'package:bilisail/app/shell.dart';
 import 'package:bilisail/app/platform_defaults.dart';
+import 'package:bilisail/core/presentation/page_back_scope.dart';
 import 'package:bilisail/features/feed/domain/home_channel.dart';
 import 'package:bilisail/features/feed/presentation/home_channel_swipe.dart';
 import 'package:bilisail/shared/ui/app_notice.dart';
@@ -14,7 +18,8 @@ import 'package:bilisail/features/search/application/search_controller.dart'
 import 'package:bilisail/features/search/domain/search_repository.dart';
 import 'package:bilisail/features/search/domain/search_result.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:bilisail/features/settings/domain/shortcut_settings.dart';
 import 'package:flutter/services.dart';
@@ -22,6 +27,406 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
 void main() {
+  testWidgets('hidden detail keeps its width throughout sidebar motion', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1440, 900);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final route = ValueNotifier('/user/1');
+    addTearDown(route.dispose);
+    final widths = <String, Set<double>>{};
+    await tester.pumpWidget(
+      ProviderScope(
+        child: MaterialApp(
+          home: ValueListenableBuilder(
+            valueListenable: route,
+            builder: (_, path, _) => BiliAppShell(
+              location: path,
+              navigationMode: WorkspaceNavigationMode.multipleTabs,
+              pageBuilder: (_, tab) => LayoutBuilder(
+                builder: (_, size) {
+                  widths
+                      .putIfAbsent(tab.location.path, () => {})
+                      .add(size.maxWidth);
+                  return const SizedBox.expand();
+                },
+              ),
+              child: const SizedBox.shrink(),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    route.value = '/user/2';
+    await tester.pumpAndSettle();
+    final original = widths['/user/1']!.last;
+    widths.clear();
+    await tester.tap(find.byKey(const ValueKey('workspace-sidebar-toggle')));
+    await tester.pumpAndSettle(const Duration(milliseconds: 16));
+    expect(widths['/user/1'] ?? <double>{}, everyElement(original));
+    expect(widths['/user/2']!.length, greaterThan(1));
+    final latest = widths['/user/2']!.last;
+    expect(latest, greaterThan(original));
+    route.value = '/user/1';
+    await tester.pumpAndSettle();
+    expect(widths['/user/1']!.last, latest);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  for (final path in ['/video/BV123456789', '/user/']) {
+    _workspaceTestWidgets(
+      'mouse selects $path tabs immediately with double-click close enabled',
+      (tester) async {
+        final router = _router(
+          (_, tab) => Text('page ${tab.id}'),
+          closeTabOnDoubleClick: true,
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+        await tester.pumpAndSettle();
+        for (final id in [1, 2]) {
+          router.go('$path$id');
+          await tester.pumpAndSettle();
+        }
+        for (final id in [1, 2, 1]) {
+          final tab = find.byKey(ValueKey('workspace-tab-tab-$id'));
+          await tester.tap(tab, kind: PointerDeviceKind.mouse);
+          await tester.pump();
+          expect(find.text('page tab-$id'), findsOneWidget);
+          expect(router.routeInformationProvider.value.uri.path, '$path$id');
+          await tester.pump(const Duration(milliseconds: 60));
+        }
+        await tester.pump(kDoubleTapTimeout);
+        final first = find.byKey(const ValueKey('workspace-tab-tab-1'));
+        await tester.tap(first, kind: PointerDeviceKind.mouse);
+        await tester.pumpAndSettle();
+        expect(first, findsOneWidget);
+        expect(find.text('page tab-1'), findsOneWidget);
+      },
+    );
+  }
+
+  _workspaceTestWidgets(
+    'double-click keeps an overflowing tab under the mouse and returns to the previous page',
+    (tester) async {
+      final router = _router(
+        (_, tab) => Text('page ${tab.id}'),
+        closeTabOnDoubleClick: true,
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+      await tester.pumpAndSettle();
+      for (var id = 1; id <= 6; id++) {
+        router.go('/user/$id');
+        await tester.pumpAndSettle();
+      }
+      final previous = router.routeInformationProvider.value.uri;
+      final target = find.byKey(const ValueKey('workspace-tab-tab-4'));
+      final position = tester.getCenter(target);
+      await tester.tapAt(position, kind: PointerDeviceKind.mouse);
+      await tester.pump();
+      expect(find.text('page tab-4'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(tester.getCenter(target), position);
+      await tester.tapAt(position, kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(target, findsNothing);
+      expect(find.text('page tab-6'), findsOneWidget);
+      expect(router.routeInformationProvider.value.uri, previous);
+    },
+  );
+
+  for (final method in ['middle', 'right', 'double']) {
+    for (final enabled in [false, true]) {
+      _workspaceTestWidgets('tab mouse close $method enabled=$enabled', (
+        tester,
+      ) async {
+        final disposed = <String>[];
+        final router = _router(
+          (_, tab) => _CounterPage(tab: tab, onDispose: disposed.add),
+          closeTabOnMiddleClick: enabled && method == 'middle',
+          closeTabOnRightClick: enabled && method == 'right',
+          closeTabOnDoubleClick: enabled && method == 'double',
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+        await tester.pumpAndSettle();
+        router.go('/video/BV1234567890');
+        await tester.pumpAndSettle();
+        router.go('/video/BV1234567891');
+        await tester.pumpAndSettle();
+        final active = router.routeInformationProvider.value.uri;
+        final inactive = find.byKey(const ValueKey('workspace-tab-tab-1'));
+        await _clickTab(tester, inactive, method);
+        expect(inactive, enabled ? findsNothing : findsOneWidget);
+        expect(disposed.contains('tab-1'), enabled);
+        expect(disposed.contains('tab-2'), isFalse);
+        if (enabled || method != 'double') {
+          expect(router.routeInformationProvider.value.uri, active);
+        }
+        final current = find.byKey(const ValueKey('workspace-tab-tab-2'));
+        await _clickTab(tester, current, method);
+        expect(current, enabled ? findsNothing : findsOneWidget);
+        expect(disposed.contains('tab-2'), enabled);
+        await _clickTab(
+          tester,
+          find.byKey(const ValueKey('workspace-tab-home')),
+          method,
+        );
+        expect(
+          find.byKey(const ValueKey('workspace-tab-home')),
+          findsOneWidget,
+        );
+        expect(disposed.contains('home'), isFalse);
+        expect(tester.takeException(), isNull);
+      });
+    }
+  }
+
+  for (final mode in [
+    WorkspaceNavigationMode.singlePage,
+    WorkspaceNavigationMode.dualTabs,
+  ]) {
+    _workspaceTestWidgets('tab mouse close options are inactive in $mode', (
+      tester,
+    ) async {
+      final router = _router(
+        (_, tab) => Text('page ${tab.id}'),
+        navigationMode: mode,
+        closeTabOnMiddleClick: true,
+        closeTabOnRightClick: true,
+        closeTabOnDoubleClick: true,
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+      await tester.pumpAndSettle();
+      router.go('/video/BV1234567890');
+      await tester.pumpAndSettle();
+      final location = router.routeInformationProvider.value.uri;
+      final tabs = find.byWidgetPredicate(
+        (widget) =>
+            widget is InkWell &&
+            widget.key.toString().contains('workspace-tab-'),
+      );
+      if (tabs.evaluate().isNotEmpty) {
+        for (final method in ['middle', 'right', 'double']) {
+          await _clickTab(tester, tabs.last, method);
+          expect(router.routeInformationProvider.value.uri, location);
+        }
+      }
+      expect(find.text('page tab-1'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  _workspaceTestWidgets(
+    'mouse close options preserve touch double tap and close button',
+    (tester) async {
+      final router = _router(
+        (_, tab) => Text('page ${tab.id}'),
+        closeTabOnMiddleClick: true,
+        closeTabOnRightClick: true,
+        closeTabOnDoubleClick: true,
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+      await tester.pumpAndSettle();
+      router.go('/video/BV1234567890');
+      await tester.pumpAndSettle();
+      final tab = find.byKey(const ValueKey('workspace-tab-tab-1'));
+      await tester.tap(tab);
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(tab);
+      await tester.pumpAndSettle();
+      expect(tab, findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('close-workspace-tab-tab-1')));
+      await tester.pumpAndSettle();
+      expect(tab, findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  _workspaceTestWidgets('all tab close mouse options work together', (
+    tester,
+  ) async {
+    final router = _router(
+      (_, tab) => Text('page ${tab.id}'),
+      closeTabOnMiddleClick: true,
+      closeTabOnRightClick: true,
+      closeTabOnDoubleClick: true,
+    );
+    addTearDown(router.dispose);
+    await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+    await tester.pumpAndSettle();
+    var index = 0;
+    for (final method in ['middle', 'right', 'double']) {
+      router.go('/video/BV123456789${index++}');
+      await tester.pumpAndSettle();
+      final tab = find.byKey(ValueKey('workspace-tab-tab-$index'));
+      expect(tab, findsOneWidget);
+      await _clickTab(tester, tab, method);
+      expect(tab, findsNothing);
+      expect(router.routeInformationProvider.value.uri.path, '/');
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final mode in WorkspaceNavigationMode.values) {
+    for (final path in ['/video', '/pgc', '/live', '/offline']) {
+      _workspaceTestWidgets(
+        'iOS $path Back keeps detail and media history priority in $mode',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(390, 844);
+          addTearDown(tester.view.resetDevicePixelRatio);
+          addTearDown(tester.view.resetPhysicalSize);
+          final details = ValueNotifier(false);
+          addTearDown(details.dispose);
+          var detailBacks = 0;
+          final disposed = <String>[];
+          final router = _router(
+            (_, tab) => ValueListenableBuilder<bool>(
+              valueListenable: details,
+              builder: (context, open, _) => PageBackHandler(
+                enabled: open && tab.isPlayback,
+                onBack: () {
+                  detailBacks++;
+                  details.value = false;
+                  return true;
+                },
+                child: Column(
+                  children: [
+                    _CounterPage(tab: tab, onDispose: disposed.add),
+                    if (tab.isPlayback &&
+                        mode == WorkspaceNavigationMode.multipleTabs) ...[
+                      TextButton(
+                        key: const ValueKey('test-player-back'),
+                        onPressed: PlaybackNavigation.maybeOf(context)?.onBack,
+                        child: const Text('player Back'),
+                      ),
+                      TextButton(
+                        key: const ValueKey('test-player-home'),
+                        onPressed: PlaybackNavigation.maybeOf(context)?.onHome,
+                        child: const Text('player Home'),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+            navigationMode: mode,
+            initialLocation: '/downloads',
+          );
+          addTearDown(router.dispose);
+          await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+          await tester.pumpAndSettle();
+          router.go('$path/1');
+          await tester.pumpAndSettle();
+          router.go('$path/2');
+          await tester.pumpAndSettle();
+          final back = switch (mode) {
+            WorkspaceNavigationMode.singlePage ||
+            WorkspaceNavigationMode.dualTabs => find.byKey(
+              const ValueKey('workspace-back'),
+            ),
+            WorkspaceNavigationMode.multipleTabs => find.byKey(
+              const ValueKey('test-player-back'),
+            ),
+          };
+          details.value = true;
+          await tester.pumpAndSettle();
+          expect(back.hitTestable(), findsOneWidget);
+          await tester.tap(back);
+          await tester.pumpAndSettle();
+          expect(router.routeInformationProvider.value.uri.path, '$path/2');
+          expect(detailBacks, 1);
+          await tester.tap(back);
+          await tester.pumpAndSettle();
+          expect(router.routeInformationProvider.value.uri.path, '$path/1');
+          final disposalsAfterBack = List.of(disposed);
+          final restored = tester.element(find.byType(_CounterPage));
+          final home = find.byKey(
+            ValueKey(
+              mode == WorkspaceNavigationMode.multipleTabs
+                  ? 'test-player-home'
+                  : 'workspace-playback-home',
+            ),
+          );
+          await tester.tap(home);
+          await tester.pumpAndSettle();
+          expect(
+            router.routeInformationProvider.value.uri.path,
+            mode == WorkspaceNavigationMode.multipleTabs ? '/' : '/downloads',
+          );
+          if (mode != WorkspaceNavigationMode.singlePage) {
+            expect(restored.mounted, isTrue);
+            expect(disposed, disposalsAfterBack);
+          }
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox());
+          await tester.pumpAndSettle();
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+      );
+    }
+  }
+  for (final mode in WorkspaceNavigationMode.values) {
+    _workspaceTestWidgets(
+      'search query remains editable across navigation in $mode',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1200, 800);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final router = _router(
+          (_, tab) => Text('page ${tab.location.path}'),
+          navigationMode: mode,
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+        await tester.pumpAndSettle();
+        router.go('/search?q=existing');
+        await tester.pumpAndSettle();
+        final search = find.byKey(const ValueKey('workspace-search'));
+        expect(tester.widget<TextField>(search).controller!.text, 'existing');
+        await tester.enterText(search, ' 新关键词 ');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+        expect(
+          router.routeInformationProvider.value.uri.queryParameters['q'],
+          '新关键词',
+        );
+        expect(tester.widget<TextField>(search).controller!.text, '新关键词');
+        router.go('/?channel=dynamic');
+        await tester.pumpAndSettle();
+        router.go('/search?q=新关键词');
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(search).controller!.text, '新关键词');
+        await tester.enterText(search, '新关键词 教程');
+        await tester.testTextInput.receiveAction(TextInputAction.search);
+        await tester.pumpAndSettle();
+        expect(
+          router.routeInformationProvider.value.uri.queryParameters['q'],
+          '新关键词 教程',
+        );
+        expect(tester.widget<TextField>(search).controller!.text, '新关键词 教程');
+        router.go('/search?q=新关键词');
+        await tester.pumpAndSettle();
+        // An explicitly cleared draft must not be filled from the route again.
+        await tester.enterText(search, '');
+        router.go('/?channel=dynamic');
+        await tester.pumpAndSettle();
+        router.go('/search?q=新关键词');
+        await tester.pumpAndSettle();
+        expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   final returnToPlayback = find.byKey(
     const ValueKey('workspace-return-to-playback'),
   );
@@ -54,16 +459,33 @@ void main() {
           await tester.tap(find.text('count 0'));
           await tester.pump();
           expect(returnToPlayback, findsNothing);
-          for (final section in ['home', 'dynamic', 'live']) {
+          Future<void> openSection(String section) async {
+            if (mode == WorkspaceNavigationMode.multipleTabs) {
+              await tester.tap(
+                find.byKey(const ValueKey('workspace-tab-home')),
+              );
+              await tester.pumpAndSettle();
+            }
             await tester.tap(find.byKey(ValueKey('workspace-nav-$section')));
             await tester.pumpAndSettle();
+          }
+
+          for (final section in ['home', 'dynamic', 'live']) {
+            await openSection(section);
             expect(returnToPlayback, findsOneWidget);
             expect(
               tester.widget<IconButton>(returnToPlayback).onPressed,
               isNotNull,
             );
-            expect(find.byTooltip('回到播放页'), findsOneWidget);
-            expect(tester.getTopLeft(returnToPlayback).dy, lessThan(44));
+            expect(findMaterialTooltip('回到播放页'), findsOneWidget);
+            expect(
+              tester.getCenter(returnToPlayback).dy,
+              tester
+                  .getCenter(
+                    find.byKey(const ValueKey('workspace-integrated-header')),
+                  )
+                  .dy,
+            );
             expect(find.byType(FloatingActionButton), findsNothing);
             await tester.tap(returnToPlayback);
             await tester.pumpAndSettle();
@@ -74,8 +496,7 @@ void main() {
             expect(tester.element(find.byType(_CounterPage)), same(playback));
             expect(find.text('count 1'), findsOneWidget);
           }
-          await tester.tap(find.byKey(const ValueKey('workspace-nav-home')));
-          await tester.pumpAndSettle();
+          await openSection('home');
           await tester.tap(
             find.byKey(const ValueKey('workspace-sidebar-toggle')),
           );
@@ -125,8 +546,8 @@ void main() {
       router.go('/');
       await tester.pumpAndSettle();
       expect(returnToPlayback, findsNothing);
-      expect(find.byTooltip('返回播放'), findsOneWidget);
-      await tester.tap(find.byTooltip('返回播放'));
+      expect(findMaterialTooltip('返回播放'), findsOneWidget);
+      await tester.tap(findMaterialTooltip('返回播放'));
       await tester.pumpAndSettle();
       expect(router.routeInformationProvider.value.uri.path, '/video/A');
       expect(tester.takeException(), isNull);
@@ -156,12 +577,12 @@ void main() {
         ('tab-3', '/live/12'),
         ('tab-2', '/pgc/42'),
       ]) {
-        await tester.tap(find.byKey(const ValueKey('workspace-nav-home')));
+        await tester.tap(find.byKey(const ValueKey('workspace-tab-home')));
         await tester.pumpAndSettle();
         await tester.tap(returnToPlayback);
         await tester.pumpAndSettle();
         expect(router.routeInformationProvider.value.uri.path, entry.$2);
-        await tester.tap(find.byKey(const ValueKey('workspace-nav-home')));
+        await tester.tap(find.byKey(const ValueKey('workspace-tab-home')));
         await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(ValueKey('close-workspace-tab-${entry.$1}')),
@@ -212,7 +633,7 @@ void main() {
           mode == WorkspaceNavigationMode.multipleTabs ? '/' : '/search',
         );
         if (mode == WorkspaceNavigationMode.singlePage) {
-          expect(disposed, containsAll(['tab-2', 'tab-3']));
+          expect(disposed, ['tab-2']);
           expect(find.text('player Home', skipOffstage: false), findsNothing);
           expect(find.text('count 1'), findsOneWidget);
         } else {
@@ -262,19 +683,89 @@ void main() {
 
   for (final mode in WorkspaceNavigationMode.values) {
     _workspaceTestWidgets(
+      'bottom destinations return to the retained Home channel in $mode',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(390, 844);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        final router = _router(
+          (_, tab) => _CounterPage(tab: tab, onDispose: (_) {}),
+          navigationMode: mode,
+          initialLocation: '/?channel=popular&section=每周必看',
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+        await tester.pumpAndSettle();
+        final root = tester.element(find.byType(_CounterPage));
+        final bar = find.byType(NavigationBar);
+        for (final (section, index) in [
+          ('featured', 1),
+          ('dynamic', 2),
+          ('mine', 3),
+        ]) {
+          await tester.tap(find.byKey(ValueKey('workspace-bottom-$section')));
+          await tester.pumpAndSettle();
+          expect(tester.widget<NavigationBar>(bar).selectedIndex, index);
+
+          if (defaultTargetPlatform == TargetPlatform.iOS) {
+            await tester.dragFrom(const Offset(5, 310), const Offset(220, 0));
+          } else if (section == 'dynamic') {
+            expect(
+              await systemBackGesture(tester, 'startBackGesture'),
+              isFalse,
+            );
+            await systemBackGesture(tester, 'cancelBackGesture');
+            await tester.pumpAndSettle();
+            expect(tester.widget<NavigationBar>(bar).selectedIndex, index);
+            await systemBackGesture(tester, 'startBackGesture');
+            await systemBackGesture(tester, 'commitBackGesture');
+          } else {
+            await tester.binding.handlePopRoute();
+          }
+          await tester.pumpAndSettle();
+
+          final location = router.routeInformationProvider.value.uri;
+          expect(location.path, '/');
+          expect(location.queryParameters['channel'], 'popular');
+          expect(location.queryParameters['section'], '每周必看');
+          expect(tester.widget<NavigationBar>(bar).selectedIndex, 0);
+          expect(tester.element(find.byType(_CounterPage)), same(root));
+          expect(find.byType(AlertDialog), findsNothing);
+        }
+        if (defaultTargetPlatform == TargetPlatform.android) {
+          await tester.binding.handlePopRoute();
+          await tester.pumpAndSettle();
+          expect(find.text('退出哔帆？'), findsOneWidget);
+        }
+      },
+      variant: TargetPlatformVariant({
+        TargetPlatform.android,
+        TargetPlatform.iOS,
+      }),
+    );
+
+    _workspaceTestWidgets(
       'Android root Back requires explicit exit and modal dismissal wins in $mode',
       (tester) async {
-        final platformCalls = <MethodCall>[];
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1280, 844);
+        tester.view.display.size = const Size(1280, 844);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.display.resetSize);
+        const exitChannel = MethodChannel('bilisail/application_exit');
+        var exits = 0;
         tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
+          exitChannel,
           (call) async {
-            platformCalls.add(call);
+            if (call.method == 'finishTask') exits++;
             return null;
           },
         );
         addTearDown(
           () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-            SystemChannels.platform,
+            exitChannel,
             null,
           ),
         );
@@ -285,33 +776,30 @@ void main() {
         addTearDown(router.dispose);
         await tester.pumpWidget(InputTestApp.router(routerConfig: router));
         await tester.pumpAndSettle();
-        int exits() => platformCalls
-            .where((call) => call.method == 'SystemNavigator.pop')
-            .length;
         for (final root in ['/', '/me', '/settings', '/downloads']) {
           router.go(root);
           await tester.pumpAndSettle();
           await tester.binding.handlePopRoute();
           await tester.pumpAndSettle();
           expect(find.text('退出哔帆？'), findsOneWidget);
-          expect(exits(), 0);
+          expect(exits, 0);
           expect(router.routeInformationProvider.value.uri.path, root);
           await tester.binding.handlePopRoute();
           await tester.pumpAndSettle();
           expect(find.byType(AlertDialog), findsNothing);
-          expect(exits(), 0);
+          expect(exits, 0);
           await tester.binding.handlePopRoute();
           await tester.pumpAndSettle();
           await tester.tap(find.text('取消'));
           await tester.pumpAndSettle();
           expect(find.byType(AlertDialog), findsNothing);
-          expect(exits(), 0);
+          expect(exits, 0);
         }
         await tester.binding.handlePopRoute();
         await tester.pumpAndSettle();
         await tester.tap(find.text('退出'));
         await tester.pumpAndSettle();
-        expect(exits(), 1);
+        expect(exits, 1);
         expect(tester.takeException(), isNull);
       },
       variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -385,6 +873,216 @@ void main() {
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
 
+  _workspaceTestWidgets(
+    'wide playback fills the tab and restores the browsing layout on return',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1280, 820);
+      tester.view.display.size = const Size(1280, 820);
+      addTearDown(tester.view.reset);
+      addTearDown(tester.view.display.resetSize);
+      final router = _router(
+        (_, tab) => SizedBox.expand(key: ValueKey('body-${tab.id}')),
+        navigationMode: WorkspaceNavigationMode.multipleTabs,
+        customCaption: true,
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+      await tester.pumpAndSettle();
+      Finder key(String value) => find.byKey(ValueKey(value));
+      final toggle = key('workspace-sidebar-toggle');
+      final header = key('workspace-integrated-header');
+      final tabs = key('workspace-tab-strip');
+      final toolbar = key('workspace-tabs-toolbar');
+      final home = key('body-home');
+      Future<void> expectHomeRestored(Rect expected) async {
+        await tester.tap(key('workspace-tab-home'));
+        await tester.pump();
+        expect(tester.getRect(home), expected);
+        await tester.pump(const Duration(milliseconds: 120));
+        expect(tester.getRect(home), expected);
+        await tester.pumpAndSettle();
+        expect(tester.getRect(home), expected);
+      }
+
+      void expectLeftAlignedTabs() {
+        expect(tester.getRect(tabs).left, tester.getRect(toolbar).left);
+        expect(
+          tester.getRect(key('new-workspace-tab')).left,
+          tester.getRect(tabs).right,
+        );
+      }
+
+      final toggleRect = tester.getRect(toggle);
+      final headerRect = tester.getRect(header);
+      final homeRect = tester.getRect(home);
+      final sidebar = key('workspace-sidebar-region');
+      expectLeftAlignedTabs();
+      expect(tester.getSize(sidebar).width, 76);
+      expect(
+        tester.getRect(key('home-channel-strip')).left,
+        closeTo(tester.getRect(key('workspace-search')).right + 10, .1),
+      );
+      router.go('/video/BV1234567890');
+      await tester.pumpAndSettle();
+      final video = key('body-tab-1');
+      final page = tester.element(video);
+      WorkspacePageNavigation.maybeOf(page)?.updateTitle?.call('视频标题');
+      tester.binding.scheduleFrame();
+      await tester.pumpAndSettle();
+      expectLeftAlignedTabs();
+      expect(
+        find.descendant(of: tabs, matching: find.text('视频标题')),
+        findsOneWidget,
+      );
+      expect(header, findsNothing);
+      expect(toggle, findsNothing);
+      expect(tester.getSize(sidebar).width, 0);
+      expect(key('workspace-media-title'), findsNothing);
+      expect(key('workspace-back'), findsNothing);
+      expect(key('workspace-playback-home'), findsNothing);
+      expect(key('workspace-sidebar-toolbar'), findsNothing);
+      final playbackRect = Rect.fromPoints(
+        tester.getBottomLeft(toolbar),
+        const Offset(1280, 820),
+      );
+      expect(tester.getRect(video), playbackRect);
+      expect(
+        tester.widget<ClipRRect>(key('workspace-content-clip')).borderRadius,
+        BorderRadius.zero,
+      );
+      await expectHomeRestored(homeRect);
+      expect(tester.getRect(header), headerRect);
+      expect(tester.getRect(toggle), toggleRect);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      final collapsedHomeRect = tester.getRect(home);
+      await tester.tap(key('workspace-tab-tab-1'));
+      await tester.pumpAndSettle();
+      expect(tester.element(video), same(page));
+      expect(tester.getRect(video), playbackRect);
+      await expectHomeRestored(collapsedHomeRect);
+      expect(tester.getSize(sidebar).width, 0);
+      expect(tester.getRect(toggle), toggleRect);
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.linux,
+      TargetPlatform.macOS,
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
+
+  _workspaceTestWidgets(
+    'wide single-page roots and video share one rounded frame and draggable title',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(600, 820);
+      addTearDown(tester.view.reset);
+      var drags = 0;
+      final router = _router(
+        (_, tab) =>
+            SizedBox.expand(key: ValueKey('content-${tab.location.path}')),
+        customCaption: true,
+        onWindowDrag: () => drags++,
+        navigationMode: WorkspaceNavigationMode.singlePage,
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+      await tester.pumpAndSettle();
+      final mobile =
+          defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS;
+      final header = find.byKey(const ValueKey('workspace-integrated-header'));
+      final title = find.byKey(const ValueKey('workspace-media-title'));
+      final top = mobile ? 52.0 : 44.0;
+      for (final location in ['/', '/me', '/featured', '/video/BV1234567890']) {
+        router.go(location);
+        await tester.pumpAndSettle();
+        expect(header, findsOneWidget);
+        expect(tester.getBottomLeft(header).dy, top);
+        expect(
+          tester.getTopLeft(find.byKey(ValueKey('content-$location'))).dy,
+          top,
+        );
+        expect(find.byKey(const ValueKey('dual-window-caption')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('workspace-playback-header')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('workspace-sidebar-toolbar')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('caption-controls')),
+          mobile ? findsNothing : findsOneWidget,
+        );
+        expect(
+          tester
+              .widget<ClipRRect>(
+                find.byKey(const ValueKey('workspace-content-clip')),
+              )
+              .borderRadius,
+          BorderRadius.circular(18),
+        );
+        if (location == '/featured') {
+          expect(tester.widget<Text>(title).data, '精选');
+          expect(
+            find.byKey(const ValueKey('workspace-search')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey('home-channel-strip')),
+            findsNothing,
+          );
+        }
+      }
+      final video = tester.element(
+        find.byKey(const ValueKey('content-/video/BV1234567890')),
+      );
+      final longTitle = '很长的视频标题' * 20;
+      WorkspacePageNavigation.maybeOf(video)?.updateTitle?.call(longTitle);
+      // Metadata normally arrives during the route's build.
+      tester.binding.scheduleFrame();
+      await tester.pumpAndSettle();
+      expect(tester.widget<Text>(title).data, longTitle);
+      expect(tester.widget<Text>(title).overflow, TextOverflow.ellipsis);
+      expect(
+        tester
+            .getCenter(find.byKey(const ValueKey('workspace-page-heading')))
+            .dx,
+        closeTo(tester.getCenter(header).dx, .1),
+      );
+      expect(
+        find.byKey(const ValueKey('workspace-return-to-playback')),
+        findsNothing,
+      );
+      if (!mobile) {
+        await tester.dragFrom(tester.getCenter(title), const Offset(80, 10));
+        expect(drags, 1);
+      }
+      if (defaultTargetPlatform == TargetPlatform.android) {
+        expect(find.byKey(const ValueKey('workspace-back')), findsNothing);
+        PlaybackNavigation.maybeOf(video)?.onHome();
+      } else {
+        await tester.tap(find.byKey(const ValueKey('workspace-playback-home')));
+      }
+      await tester.pumpAndSettle();
+      expect(router.routeInformationProvider.value.uri.path, '/featured');
+      expect(tester.widget<Text>(title).data, '精选');
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.windows,
+      TargetPlatform.linux,
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
+
   for (final platform in [
     TargetPlatform.android,
     TargetPlatform.iOS,
@@ -439,7 +1137,8 @@ void main() {
             );
             expect(
               PlaybackNavigation.maybeOf(body)?.showInPlayer,
-              platform == TargetPlatform.android && (single || dual),
+              (platform == TargetPlatform.android && (single || dual)) ||
+                  (platform == TargetPlatform.iOS && !single && !dual),
             );
             playbackCreated |= playback;
             expect(
@@ -448,11 +1147,19 @@ void main() {
                   ? findsOneWidget
                   : findsNothing,
             );
+            final playbackTab =
+                playback && mode == WorkspaceNavigationMode.multipleTabs;
+            final integrated = width >= 600 && !playbackTab;
+            expect(
+              find.byKey(const ValueKey('workspace-integrated-header')),
+              integrated ? findsOneWidget : findsNothing,
+            );
+            final separateCaption = (dual || single) && !mobile && !integrated;
             expect(
               find.byKey(const ValueKey('dual-window-caption')),
-              (dual || single) && !mobile ? findsOneWidget : findsNothing,
+              separateCaption ? findsOneWidget : findsNothing,
             );
-            if ((dual || single) && !mobile) {
+            if (separateCaption) {
               expect(
                 tester
                     .getSize(find.byKey(const ValueKey('dual-window-caption')))
@@ -461,22 +1168,27 @@ void main() {
               );
             }
             final hasBack =
+                (profile && integrated) ||
                 (dual || single) &&
-                !const ['/', '/settings'].contains(location) &&
-                (!mobile ||
-                    !playback ||
-                    (single && platform == TargetPlatform.iOS));
+                    !const ['/', '/settings'].contains(location) &&
+                    (!mobile ||
+                        (!profile &&
+                            (!playback || platform == TargetPlatform.iOS)));
             expect(
               find.byKey(const ValueKey('workspace-back')),
               hasBack ? findsOneWidget : findsNothing,
               reason: '$location width=$width',
             );
+            // The profile never needs a separate row above its image header.
             expect(
-              find.byTooltip('返回上一视频'),
-              playbackHeader ? findsOneWidget : findsNothing,
+              find.byKey(const ValueKey('workspace-profile-back-header')),
+              findsNothing,
             );
+            if (hasBack && platform == TargetPlatform.iOS) {
+              expect(findMaterialTooltip('返回上一页'), findsOneWidget);
+            }
             expect(
-              find.byTooltip('关闭播放'),
+              findMaterialTooltip('关闭播放'),
               playbackHeader ? findsOneWidget : findsNothing,
             );
             expect(
@@ -492,7 +1204,7 @@ void main() {
               );
             }
             expect(
-              find.byTooltip('返回播放'),
+              findMaterialTooltip('返回播放'),
               dual && playbackCreated && !playback && width < 600
                   ? findsOneWidget
                   : findsNothing,
@@ -501,6 +1213,26 @@ void main() {
               returnToPlayback,
               !playback && width >= 600 ? findsOneWidget : findsNothing,
             );
+            if (!playback && width >= 600) {
+              final button = tester.widget<IconButton>(returnToPlayback);
+              expect(tester.getSize(returnToPlayback), const Size(46, 44));
+              expect(button.onPressed, isNotNull);
+              if (integrated) {
+                final toggle = find.byKey(
+                  const ValueKey('workspace-sidebar-toggle'),
+                );
+                expect(tester.getSize(toggle), const Size(46, 44));
+                expect(tester.widget<IconButton>(toggle).style, button.style);
+                expect(
+                  tester.getRect(returnToPlayback).right,
+                  lessThan(
+                    tester
+                        .getRect(find.byKey(const ValueKey('workspace-search')))
+                        .left,
+                  ),
+                );
+              }
+            }
             expect(
               find.byKey(const ValueKey('caption-controls')),
               mobile ? findsNothing : findsOneWidget,
@@ -513,23 +1245,24 @@ void main() {
               final sidebarToolbarHeight = sidebarToolbar.evaluate().isEmpty
                   ? 0
                   : tester.getSize(sidebarToolbar).height;
+              final captionHeight = switch (mode) {
+                WorkspaceNavigationMode.multipleTabs => mobile ? 42 : 44,
+                _
+                    when !mobile ||
+                        (playback && platform == TargetPlatform.iOS) =>
+                  44,
+                _ => 0,
+              };
               expect(
                 tester.getTopLeft(find.byKey(ValueKey('body-$location'))).dy,
-                ((dual || single)
-                        ? mobile
-                              ? (playback
-                                    ? (platform == TargetPlatform.android
-                                          ? 0
-                                          : 44)
-                                    : profile
-                                    ? 42
-                                    : 0)
-                              : 44
-                        : !mobile
-                        ? 44
-                        : 42) +
-                    sidebarToolbarHeight +
-                    (width >= 600 ? 12 : 0),
+                integrated
+                    ? (mobile ? 52 : 44) +
+                          (mode == WorkspaceNavigationMode.multipleTabs
+                              ? captionHeight
+                              : 0)
+                    : captionHeight +
+                          sidebarToolbarHeight +
+                          (width >= 600 && !playbackTab ? 12 : 0),
               );
             }
             expect(tester.takeException(), isNull);
@@ -543,23 +1276,27 @@ void main() {
         await tester.pumpAndSettle();
         expect(
           router.routeInformationProvider.value.uri.path,
-          dual ? '/history' : '/video/BV1234567890',
+          dual && platform != TargetPlatform.iOS
+              ? '/history'
+              : '/video/BV1234567890',
         );
       }, variant: TargetPlatformVariant.only(platform));
     }
   }
 
   for (final mode in WorkspaceNavigationMode.values) {
-    for (final (initial, entryWidth) in [
-      ('/', 390.0),
-      ('/', 1280.0),
-      ('/?channel=dynamic', 390.0),
-      ('/?channel=dynamic', 1280.0),
-      ('/?channel=videoDynamic', 390.0),
-      ('/?channel=videoDynamic', 1280.0),
+    for (final (initial, entryWidth, defaultTab) in [
+      for (final tab in DynamicPageTab.values) ...[
+        ('/', 390.0, tab),
+        ('/', 1280.0, tab),
+        ('/?channel=dynamic', 390.0, tab),
+        ('/?channel=dynamic', 1280.0, tab),
+        ('/?channel=videoDynamic', 390.0, tab),
+        ('/?channel=videoDynamic', 1280.0, tab),
+      ],
     ]) {
       _workspaceTestWidgets(
-        'dynamic entry preserves explicit and chosen channels from $initial at $entryWidth in $mode',
+        'dynamic entry preserves explicit and chosen channels from $initial at $entryWidth in $mode with default $defaultTab',
         (tester) async {
           tester.view.devicePixelRatio = 1;
           tester.view.physicalSize = Size(entryWidth, 844);
@@ -570,7 +1307,7 @@ void main() {
               ? 'workspace-bottom'
               : 'workspace-nav';
           final initialChannel =
-              Uri.parse(initial).queryParameters['channel'] ?? 'dynamic';
+              Uri.parse(initial).queryParameters['channel'] ?? defaultTab.name;
           final chosenChannel = initialChannel == 'dynamic'
               ? 'videoDynamic'
               : 'dynamic';
@@ -578,6 +1315,7 @@ void main() {
             (_, tab) => _CounterPage(tab: tab, onDispose: disposed.add),
             navigationMode: mode,
             initialLocation: initial,
+            defaultDynamicTab: defaultTab,
             customCaption: true,
             accountBuilder: (_) => const Icon(Icons.account_circle),
           );
@@ -679,14 +1417,18 @@ void main() {
                 .dx,
             width,
           );
-          await tester.drag(
-            find.byKey(const ValueKey('caption-drag-region')),
+          // Keep a drag target beside the window controls even when tabs overflow.
+          await tester.dragFrom(
+            tester
+                    .getRect(find.byKey(const ValueKey('caption-controls')))
+                    .centerLeft -
+                const Offset(12, 0),
             const Offset(40, 0),
           );
           await tester.pumpAndSettle();
           expect(
             find.byKey(const ValueKey('workspace-common-tools')),
-            findsNothing,
+            width >= 600 ? findsOneWidget : findsNothing,
           );
           await _back(tester);
           await tester.pumpAndSettle();
@@ -698,6 +1440,71 @@ void main() {
         }
         expect(windowDrags, 2);
       },
+    );
+  }
+
+  for (final (width, platform, prefix) in [
+    (390.0, TargetPlatform.android, 'workspace-bottom'),
+    (1280.0, TargetPlatform.windows, 'workspace-nav'),
+  ]) {
+    _workspaceTestWidgets(
+      'dual $prefix closes the browsing stack and retains playback',
+      (tester) async {
+        final size = Size(width, 844);
+        tester.view.devicePixelRatio = 1;
+        tester.view.display.size = size;
+        tester.view.physicalSize = size;
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.display.resetSize);
+        addTearDown(tester.view.resetPhysicalSize);
+        final disposed = <String>[];
+        final router = _router(
+          (_, tab) => _CounterPage(tab: tab, onDispose: disposed.add),
+          navigationMode: WorkspaceNavigationMode.dualTabs,
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+        await tester.pumpAndSettle();
+        final root = tester.element(find.byType(_CounterPage));
+
+        router.go('/video/BV1234567890');
+        await tester.pumpAndSettle();
+        final playback = tester.element(find.byType(_CounterPage));
+        router.go('/user/42');
+        await tester.pumpAndSettle();
+        final profile = tester.element(find.byType(_CounterPage));
+        router.go('/article/123');
+        await tester.pumpAndSettle();
+        final article = tester.element(find.byType(_CounterPage));
+        expect(profile.mounted, isTrue);
+
+        if (platform == TargetPlatform.android) {
+          // History exposes the compact navigation while nested details are
+          // still retained in the browsing stack.
+          router.go('/history');
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.byKey(ValueKey('$prefix-dynamic')));
+        await tester.pumpAndSettle();
+        expect(
+          router.routeInformationProvider.value.uri.queryParameters['channel'],
+          'dynamic',
+        );
+        expect(tester.element(find.byType(_CounterPage)), same(root));
+        expect(profile.mounted, isFalse);
+        expect(article.mounted, isFalse);
+        expect(playback.mounted, isTrue);
+        expect(
+          disposed,
+          unorderedEquals([
+            'tab-2',
+            'tab-3',
+            if (platform == TargetPlatform.android) 'tab-4',
+          ]),
+        );
+        expect(tester.takeException(), isNull);
+      },
+      variant: TargetPlatformVariant.only(platform),
     );
   }
 
@@ -722,8 +1529,8 @@ void main() {
       router.go('/video/BV1234567890');
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('workspace-tab-strip')), findsNothing);
-      expect(find.byTooltip('返回上一视频'), findsNothing);
-      expect(find.byTooltip('关闭播放'), findsNothing);
+      expect(findMaterialTooltip('返回上一视频'), findsNothing);
+      expect(findMaterialTooltip('关闭播放'), findsNothing);
       await tester.tap(find.text('count 0'));
       await tester.pump();
       final playback = tester.element(find.byType(_CounterPage));
@@ -741,8 +1548,8 @@ void main() {
         );
         expect(tester.element(find.byType(_CounterPage)), same(playback));
         expect(find.byKey(const ValueKey('workspace-tab-strip')), findsNothing);
-        expect(find.byTooltip('返回上一视频'), findsNothing);
-        expect(find.byTooltip('关闭播放'), findsNothing);
+        expect(findMaterialTooltip('返回上一视频'), findsNothing);
+        expect(findMaterialTooltip('关闭播放'), findsNothing);
         expect(tester.takeException(), isNull);
       }
       tester.view.physicalSize = const Size(390, 844);
@@ -750,8 +1557,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.element(find.byType(_CounterPage)), same(browse));
       expect(find.text('count 1'), findsOneWidget);
-      expect(find.byTooltip('返回上一视频'), findsNothing);
-      await tester.tap(find.byTooltip('返回播放'));
+      expect(findMaterialTooltip('返回上一视频'), findsNothing);
+      await tester.tap(findMaterialTooltip('返回播放'));
       await tester.pumpAndSettle();
       expect(tester.element(find.byType(_CounterPage)), same(playback));
       expect(find.text('count 1'), findsOneWidget);
@@ -759,8 +1566,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.element(find.byType(_CounterPage)), same(browse));
       expect(disposed, ['tab-1']);
-      expect(find.byTooltip('返回播放'), findsNothing);
-      expect(find.byTooltip('关闭播放'), findsNothing);
+      expect(findMaterialTooltip('返回播放'), findsNothing);
+      expect(findMaterialTooltip('关闭播放'), findsNothing);
       expect(tester.takeException(), isNull);
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
@@ -839,7 +1646,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       if (workspaceHeaderVisible) {
-        expect(find.byTooltip('新建标签页（⌘ Command+T）'), findsOneWidget);
+        expect(findMaterialTooltip('新建标签页（⌘ Command+T）'), findsOneWidget);
       }
       for (var i = 0; i < 2; i++) {
         await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
@@ -964,6 +1771,43 @@ void main() {
   );
 
   _workspaceTestWidgets(
+    'mobile Back closes separate tabs through the page button and system route',
+    (tester) async {
+      final router = _router(
+        (_, tab) => Builder(
+          builder: (context) => TextButton(
+            onPressed: PlaybackNavigation.maybeOf(context)?.onBack,
+            child: Text('back from ${tab.location.path}'),
+          ),
+        ),
+      );
+      addTearDown(router.dispose);
+      await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+      for (final path in ['/video/A', '/user/42', '/history', '/user/42']) {
+        router.go(path);
+        await tester.pumpAndSettle();
+      }
+      final profile = tester.element(find.text('back from /user/42'));
+      await tester.tap(find.text('back from /user/42'));
+      await tester.pumpAndSettle();
+      expect(profile.mounted, isFalse);
+      final video = tester.element(find.text('back from /video/A'));
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(video.mounted, isFalse);
+      expect(router.routeInformationProvider.value.uri.path, '/');
+      expect(
+        find.text('back from /history', skipOffstage: false),
+        findsOneWidget,
+      );
+    },
+    variant: TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
+  );
+
+  _workspaceTestWidgets(
     'workspace back restores state without closing pages and handles system back',
     (tester) async {
       final disposed = <String>[];
@@ -976,8 +1820,13 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('workspace-tab-strip')), findsOneWidget);
       expect(
-        tester.getTopLeft(find.byKey(const ValueKey('workspace-search'))).dy,
-        65,
+        tester.getCenter(find.byKey(const ValueKey('workspace-search'))).dy,
+        tester
+                .getBottomLeft(
+                  find.byKey(const ValueKey('workspace-tabs-toolbar')),
+                )
+                .dy +
+            22,
       );
       expect(find.byKey(const ValueKey('new-workspace-tab')), findsOneWidget);
       await tester.tap(find.text('count 0'));
@@ -1187,7 +2036,7 @@ void main() {
     },
   );
 
-  for (final width in [420.0, 1000.0]) {
+  for (final width in [420.0, 700.0]) {
     _workspaceTestWidgets(
       'home channel strip scrolls to its final tab using a mouse wheel at width $width',
       (tester) async {
@@ -1573,7 +2422,7 @@ void main() {
 
   for (final mode in WorkspaceNavigationMode.values) {
     _workspaceTestWidgets(
-      'settings keep their category without tools or an extra tab in $mode',
+      'settings keep their category under the wide toolbar without an extra tab in $mode',
       (tester) async {
         final router = _router(
           (context, tab) => Text(
@@ -1590,9 +2439,9 @@ void main() {
         expect(find.byKey(const ValueKey('channel-recommended')), findsNothing);
         expect(
           find.byKey(const ValueKey('workspace-common-tools')),
-          findsNothing,
+          findsOneWidget,
         );
-        expect(find.byIcon(Icons.account_circle), findsNothing);
+        expect(find.byIcon(Icons.account_circle), findsOneWidget);
         expect(
           find.byKey(const ValueKey('settings-category-strip')),
           findsNothing,
@@ -1612,7 +2461,7 @@ void main() {
         expect(find.text('page home shortcuts'), findsOneWidget);
         expect(
           find.byKey(const ValueKey('workspace-common-tools')),
-          findsNothing,
+          findsOneWidget,
         );
         expect(find.byKey(const ValueKey('workspace-tab-tab-1')), findsNothing);
         router.go('/search?q=category-memory');
@@ -1622,7 +2471,7 @@ void main() {
         expect(find.text('page home shortcuts'), findsOneWidget);
         expect(
           find.byKey(const ValueKey('workspace-common-tools')),
-          findsNothing,
+          findsOneWidget,
         );
         expect(find.byKey(const ValueKey('workspace-tab-tab-2')), findsNothing);
         expect(tester.takeException(), isNull);
@@ -1678,11 +2527,13 @@ void main() {
               [entry == selected],
             );
           }
+          final tools = selected == 'mine' ? findsNothing : findsOneWidget;
+          expect(find.byKey(const ValueKey('workspace-common-tools')), tools);
+          expect(find.byIcon(Icons.account_circle), tools);
           expect(
-            find.byKey(const ValueKey('workspace-common-tools')),
-            findsNothing,
+            find.byKey(const ValueKey('workspace-page-title')),
+            findsOneWidget,
           );
-          expect(find.byIcon(Icons.account_circle), findsNothing);
           expect(
             find.byKey(const ValueKey('workspace-tab-tab-1')),
             findsNothing,
@@ -1694,7 +2545,7 @@ void main() {
             const ValueKey('workspace-bottom-navigation'),
           );
           expect(tester.getSize(bottom).height, 52);
-          if (selected == 'messages' || selected == 'downloads') {
+          if (const {'messages', 'downloads', 'settings'}.contains(selected)) {
             expect(find.byType(NavigationBar), findsNothing);
             final flags = tester
                 .widgetList<Semantics>(
@@ -1710,7 +2561,7 @@ void main() {
             find.byKey(const ValueKey('workspace-bottom-live')),
             findsNothing,
           );
-          for (final entry in ['home', 'dynamic', 'mine', 'settings']) {
+          for (final entry in ['home', 'featured', 'dynamic', 'mine']) {
             expect(
               find.byKey(ValueKey('workspace-bottom-$entry')).hitTestable(),
               findsOneWidget,
@@ -1875,6 +2726,20 @@ void _workspaceTestWidgets(
   variant: variant ?? TargetPlatformVariant.only(TargetPlatform.windows),
 );
 
+Future<void> _clickTab(WidgetTester tester, Finder tab, String method) async {
+  final buttons = switch (method) {
+    'middle' => kMiddleMouseButton,
+    'right' => kSecondaryMouseButton,
+    _ => kPrimaryMouseButton,
+  };
+  await tester.tap(tab, kind: PointerDeviceKind.mouse, buttons: buttons);
+  if (method == 'double') {
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(tab, kind: PointerDeviceKind.mouse, buttons: buttons);
+  }
+  await tester.pumpAndSettle();
+}
+
 GoRouter _router(
   WorkspacePageBuilder builder, {
   bool customCaption = false,
@@ -1884,46 +2749,58 @@ GoRouter _router(
   WorkspaceNavigationMode? navigationMode =
       WorkspaceNavigationMode.multipleTabs,
   String initialLocation = '/',
+  DynamicPageTab defaultDynamicTab = DynamicPageTab.dynamic,
+  bool closeTabOnMiddleClick = false,
+  bool closeTabOnRightClick = false,
+  bool closeTabOnDoubleClick = false,
 }) => GoRouter(
   observers: [],
   initialLocation: initialLocation,
   routes: [
     ShellRoute(
       observers: [],
-      builder: (context, state, child) => BiliAppShell(
-        shortcuts: shortcuts,
-        navigationMode: navigationMode,
-        location: state.uri.toString(),
-        accountBuilder: accountBuilder,
-        pageBuilder: (context, tab) => tab.location.path == '/search'
-            ? ProviderScope(
-                overrides: [
-                  searchRepositoryProvider.overrideWithValue(
-                    _ShellSearchRepository(),
+      builder: (context, state, child) => ProviderScope(
+        child: BiliAppShell(
+          shortcuts: shortcuts,
+          navigationMode: navigationMode,
+          closeTabOnMiddleClick: closeTabOnMiddleClick,
+          closeTabOnRightClick: closeTabOnRightClick,
+          closeTabOnDoubleClick: closeTabOnDoubleClick,
+          location: state.uri.toString(),
+          accountBuilder: accountBuilder,
+          pageBuilder: (context, tab) => tab.location.path == '/search'
+              ? ProviderScope(
+                  overrides: [
+                    searchRepositoryProvider.overrideWithValue(
+                      _ShellSearchRepository(),
+                    ),
+                  ],
+                  child: Builder(
+                    builder: (context) => WorkspacePageHeader.wrap(
+                      context,
+                      builder(context, tab),
+                    ),
                   ),
-                ],
-                child: Builder(
-                  builder: (context) =>
-                      WorkspacePageHeader.wrap(context, builder(context, tab)),
-                ),
-              )
-            : builder(context, tab),
-        windowControlsBuilder: customCaption && workspaceHeaderVisible
-            ? (_) => const SizedBox(
-                key: ValueKey('caption-controls'),
-                width: 138,
-                height: 42,
-              )
-            : null,
-        dragRegionBuilder: customCaption && workspaceHeaderVisible
-            ? (_, child) => GestureDetector(
-                key: const ValueKey('caption-drag-region'),
-                behavior: HitTestBehavior.translucent,
-                onPanStart: (_) => onWindowDrag?.call(),
-                child: child,
-              )
-            : null,
-        child: child,
+                )
+              : builder(context, tab),
+          windowControlsBuilder: customCaption && workspaceHeaderVisible
+              ? (_) => const SizedBox(
+                  key: ValueKey('caption-controls'),
+                  width: 138,
+                  height: 42,
+                )
+              : null,
+          dragRegionBuilder: customCaption && workspaceHeaderVisible
+              ? (_, child) => GestureDetector(
+                  key: const ValueKey('caption-drag-region'),
+                  behavior: HitTestBehavior.translucent,
+                  onPanStart: (_) => onWindowDrag?.call(),
+                  child: child,
+                )
+              : null,
+          defaultDynamicTab: defaultDynamicTab,
+          child: child,
+        ),
       ),
       routes: [
         for (final path in [
@@ -1933,12 +2810,14 @@ GoRouter _router(
           '/live/:id',
           '/offline/:id',
           '/user/:mid',
+          '/article/:id',
           '/search',
           '/settings',
           '/history',
           '/messages',
           '/downloads',
           '/me',
+          '/featured',
         ])
           GoRoute(path: path, builder: (_, state) => const SizedBox.shrink()),
       ],
@@ -1955,6 +2834,9 @@ final class _ShellSearchRepository implements SearchRepository {
     required SearchOrder order,
     required SearchDuration duration,
     required SearchUserType userType,
+    SearchVideoZone videoZone = SearchVideoZone.any,
+    SearchArticleZone articleZone = SearchArticleZone.any,
+    SearchPublicationRange? publicationRange,
     required RequestCancellation cancellation,
   }) async => SearchPage(items: [], hasMore: false);
 }

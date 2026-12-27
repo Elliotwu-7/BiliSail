@@ -5,9 +5,11 @@ import 'package:bilisail/features/feed/domain/home_channel.dart';
 import 'package:bilisail/features/feed/domain/home_repository.dart';
 import 'package:bilisail/features/feed/presentation/home_content.dart';
 import 'package:bilisail/shared/ui/responsive_card_grid.dart';
-import 'package:flutter/material.dart';
+import 'package:bilisail/shared/ui/season_card.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:go_router/go_router.dart';
 
 void main() {
   for (final channel in [
@@ -25,8 +27,8 @@ void main() {
       final repository = _Repository();
       // Widths include 8px compact or 40px desktop horizontal page padding.
       for (final (width, scale, columns) in [
-        (307.0, 1.0, 1),
-        (308.0, 1.0, 2),
+        (293.0, 1.0, 1),
+        (294.0, 1.0, 2),
         (320.0, 1.0, 2),
         (375.0, 1.0, 2),
         (499.0, 1.0, 2),
@@ -35,11 +37,11 @@ void main() {
         (640.0, 1.0, 3),
         (979.0, 1.0, 3),
         (980.0, 1.0, 3),
-        (1299.0, 1.0, 3),
-        (1300.0, 1.0, 4),
-        (1920.0, 1.0, 5),
-        (447.0, 2.0, 1),
-        (448.0, 2.0, 2),
+        (1139.0, 1.0, 3),
+        (1140.0, 1.0, 4),
+        (1920.0, 1.0, 6),
+        (433.0, 2.0, 1),
+        (434.0, 2.0, 2),
         (799.0, 2.0, 2),
         (800.0, 2.0, 3),
         (375.0, 1.0, 2),
@@ -51,7 +53,7 @@ void main() {
         await tester.pumpAndSettle();
 
         final slots = _slots(tester);
-        expect(slots.length, inInclusiveRange(columns + 1, 6));
+        expect(slots.length, inInclusiveRange(columns + 1, 8));
         final first = tester.getRect(slots.first);
         final last = tester.getRect(slots[columns - 1]);
         final next = tester.getRect(slots[columns]);
@@ -70,7 +72,10 @@ void main() {
           find.descendant(of: slots.first, matching: find.byType(AspectRatio)),
         );
         expect(cover.width, closeTo(first.width, .01));
-        expect(cover.aspectRatio, closeTo(16 / 9, .01));
+        expect(
+          cover.aspectRatio,
+          closeTo(channel == HomeChannel.live ? 16 / 9 : 3 / 4, .01),
+        );
         expect(
           repository.calls,
           channel == HomeChannel.live ? 2 : 1,
@@ -89,9 +94,64 @@ void main() {
           find.text(channel == HomeChannel.live ? '直播作者' : '更新至第12集'),
           findsNWidgets(slots.length),
         );
+        if (channel != HomeChannel.live) {
+          expect(find.byType(SeasonCard), findsNWidgets(slots.length));
+          expect(find.text(channel.label), findsNWidgets(slots.length));
+        }
         expect(tester.takeException(), isNull, reason: section);
       }
     });
+  }
+
+  for (final channel in [
+    HomeChannel.bangumi,
+    HomeChannel.guochuang,
+    HomeChannel.cinema,
+  ]) {
+    testWidgets(
+      '${channel.name} poster opens the requested season and episode',
+      (tester) async {
+        final router = GoRouter(
+          routes: [
+            GoRoute(
+              path: '/',
+              builder: (_, _) => Scaffold(
+                body: HomeContent(
+                  channel: channel,
+                  section: channel == HomeChannel.cinema ? '电影' : '时间表',
+                  isSignedIn: true,
+                ),
+              ),
+            ),
+            GoRoute(
+              path: '/pgc/season/:seasonId',
+              builder: (_, state) => Scaffold(
+                body: Text(
+                  '影视 ${state.pathParameters['seasonId']} '
+                  '剧集 ${state.uri.queryParameters['ep']}',
+                ),
+              ),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+        await tester.pumpWidget(
+          ProviderScope(
+            overrides: [
+              homeRepositoryProvider.overrideWithValue(
+                _Repository(firstId: '9007199254740993123:17'),
+              ),
+            ],
+            child: MaterialApp.router(routerConfig: router),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byType(SeasonCard).first);
+        await tester.pumpAndSettle();
+        expect(find.text('影视 9007199254740993123 剧集 17'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
   }
 }
 
@@ -131,6 +191,9 @@ Widget _app(
 );
 
 final class _Repository implements HomeRepository {
+  _Repository({this.firstId = '1'});
+
+  final String firstId;
   int calls = 0;
 
   @override
@@ -148,14 +211,16 @@ final class _Repository implements HomeRepository {
       return const HomePage([], hasMore: false);
     }
     return HomePage([
-      for (var index = 0; index < 6; index++)
+      for (var index = 0; index < 8; index++)
         HomeEntry(
-          id: '${index + 1}',
+          id: index == 0 ? firstId : '${index + 1}',
           title: '第${index + 1}张卡片的长标题，用于检查窄屏布局与文字缩放',
           kind: query.channel == HomeChannel.live
               ? HomeEntryKind.live
               : HomeEntryKind.season,
-          coverUrl: Uri.https('example.invalid', '/cover-$index.jpg'),
+          coverUrl: index == 0
+              ? null
+              : Uri.https('example.invalid', '/cover-$index.jpg'),
           authorName: query.channel == HomeChannel.live ? '直播作者' : '',
           subtitle: '更新至第12集',
           popularityText: '8万',

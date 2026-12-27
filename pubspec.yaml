@@ -1,29 +1,42 @@
 name: bilisail
 description: BiliSail, a cross-platform third-party Bilibili client focused on the viewing experience, built with Flutter.
 publish_to: none
-version: 1.2.4+5
+version: 1.3.4+8
 
 environment:
-  sdk: '>=3.13.0 <4.0.0'
-  flutter: '>=3.47.6'
+  sdk: '>=3.14.0 <4.0.0'
+  flutter: '>=3.50.0'
 
 dependencies:
   flutter:
     sdk: flutter
-  flutter_localizations:
-    sdk: flutter
+  material_ui: 1.11.0
   flutter_riverpod: 3.4.3
-  flutter_markdown_plus: 1.0.12
+  flutter_markdown_plus:
+    path: third_party/flutter_markdown_plus
+    version: 1.0.12+bilisail.1
+  visibility_detector: 0.4.0+2
+  scroll_animator: 0.3.0
+  smooth_scroll_multiplatform:
+    path: third_party/smooth_scroll_multiplatform
+    version: 1.0.8+bilisail.2
   go_router: 18.0.2
   drift: 2.35.2
   path: 1.9.1
+  archive: 4.5.2
   crypto: 3.0.7
+  xml: 6.6.1
+  pointycastle: 4.0.0
   path_provider: 2.1.6
+  file_selector: 1.1.0
   flutter_secure_storage: 11.2.0
   qr_flutter: 4.1.0
   window_manager: 0.5.2
   url_launcher: 6.3.3
   package_info_plus: 10.2.2
+  audio_service: 0.18.19
+  audio_session: 0.2.4
+  audio_service_mpris: 1.0.0-beta.3
   bili_api:
     path: packages/bili_api
   bili_player:
@@ -32,22 +45,24 @@ dependencies:
     path: packages/bili_danmaku
   bili_mux:
     path: packages/bili_mux
-  flutter_inappwebview: 6.2.0-beta.3
+  webview_all: 1.5.0
+  webview_all_android: 1.5.0
+  image_picker: 1.2.4
 
-# Keep transitive media_kit resolution on the same immutable Native Assets fork.
+# Resolve the player and texture plugin from the same Native Assets revision.
 dependency_overrides:
-  # Predidit pins 1.3.3, whose package_info_plus constraint predates this app.
-  # The video plugin only uses enable/disable; retain our existing locked API.
+  # Retain the existing wakelock API and package_info_plus compatibility.
   wakelock_plus: 1.8.1
-  # Linux uses QR login until the experimental WPE WebKit implementation has
-  # a separately validated portable packaging path. No native WebView is linked.
-  flutter_inappwebview_linux:
-    path: linux/plugins/flutter_inappwebview_linux
   media_kit:
     git:
-      url: https://github.com/Predidit/media-kit.git
+      url: https://github.com/CKopoer/media-kit.git
       path: media_kit
-      ref: 83b7ca63772856e1ea0158916177e136f7b7b0be
+      ref: 679e6c07ae560a1cafde48f1a671de99b29d3891
+  media_kit_video:
+    git:
+      url: https://github.com/CKopoer/media-kit.git
+      path: media_kit_video
+      ref: 679e6c07ae560a1cafde48f1a671de99b29d3891
 
 dev_dependencies:
   flutter_driver:
@@ -57,17 +72,28 @@ dev_dependencies:
   integration_test:
     sdk: flutter
   flutter_lints: 6.0.0
+  webview_platform_interface: 1.5.0
 
 flutter:
-  # Keep the existing CocoaPods integration during the Native Assets migration.
+  # Use CocoaPods for Flutter plugins on Apple platforms.
   config:
     enable-swift-package-manager: false
   uses-material-design: true
   assets:
+    - packages/bili_mux/LICENSE-FFmpeg.txt
     - assets/icons/
     - assets/branding/app_icon.png
+    - assets/branding/bilibili_pink.png
+    - assets/branding/bilibili_pink_macos.icns
+    - assets/branding/bilibili_LICENSE.md
+    - assets/licenses/scroll_animator_chromium.txt
     - assets/fonts/harmonyos_sans/LICENSE.txt
+    - assets/fonts/douyin_sans/OFL.txt
   fonts:
+    - family: Douyin Sans
+      fonts:
+        - asset: assets/fonts/douyin_sans/DouyinSansBold.ttf
+          weight: 400
     - family: HarmonyOS Sans
       fonts:
         - asset: assets/fonts/harmonyos_sans/HarmonyOS_Sans_SC_Regular.ttf

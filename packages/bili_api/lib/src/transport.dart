@@ -22,6 +22,15 @@ abstract interface class ApiTransport {
   });
 }
 
+abstract interface class ApiHeadTransport {
+  Future<ApiHttpResponse> head(
+    Uri uri, {
+    required Map<String, String> headers,
+    required Duration timeout,
+    ApiCancellation? cancellation,
+  });
+}
+
 /// Optional bounded reads stop receiving once the decompressed byte cap is hit.
 abstract interface class ApiBoundedTransport {
   Future<ApiHttpResponse> getBounded(
@@ -44,6 +53,17 @@ abstract interface class ApiFormTransport {
   });
 }
 
+abstract interface class ApiBytesTransport {
+  Future<ApiHttpResponse> postBytes(
+    Uri uri, {
+    required Uint8List bytes,
+    required String contentType,
+    required Map<String, String> headers,
+    required Duration timeout,
+    ApiCancellation? cancellation,
+  });
+}
+
 abstract interface class ApiJsonTransport {
   Future<ApiHttpResponse> postJson(
     Uri uri, {
@@ -54,11 +74,26 @@ abstract interface class ApiJsonTransport {
   });
 }
 
+abstract interface class ApiMultipartTransport {
+  Future<ApiHttpResponse> postMultipart(
+    Uri uri, {
+    required Map<String, String> fields,
+    required Uint8List bytes,
+    required String mimeType,
+    required Map<String, String> headers,
+    required Duration timeout,
+    ApiCancellation? cancellation,
+  });
+}
+
 final class DioApiTransport
     implements
         ApiTransport,
+        ApiHeadTransport,
         ApiFormTransport,
+        ApiBytesTransport,
         ApiJsonTransport,
+        ApiMultipartTransport,
         ApiBoundedTransport {
   DioApiTransport({Dio? dio}) : _dio = dio ?? Dio();
   final Dio _dio;
@@ -75,7 +110,7 @@ final class DioApiTransport
       throw const ApiFailure(ApiFailureCategory.cancelled, 'transport');
     }
     final token = CancelToken();
-    cancellation?.whenCancelled.then((_) => token.cancel());
+    final detach = cancellation?.onCancel(() => token.cancel());
     Future<ApiHttpResponse> receive() async {
       final response = await _dio.get<ResponseBody>(
         uri.toString(),
@@ -100,11 +135,10 @@ final class DioApiTransport
           body.add(chunk);
         }
       }
-      return ApiHttpResponse(
-        response.statusCode ?? 0,
-        body.takeBytes(),
-        response.headers.map,
-      );
+      return ApiHttpResponse(response.statusCode ?? 0, body.takeBytes(), {
+        for (final e in response.headers.map.entries)
+          e.key.toLowerCase(): e.value,
+      });
     }
 
     try {
@@ -130,7 +164,12 @@ final class DioApiTransport
     } on Exception {
       // A streamed IO/decompression failure may arrive after Dio returned the
       // response headers. Keep it inside the transport failure boundary.
+      if (cancellation?.isCancelled == true) {
+        throw const ApiFailure(ApiFailureCategory.cancelled, 'transport');
+      }
       throw const ApiFailure(ApiFailureCategory.network, 'transport');
+    } finally {
+      detach?.call();
     }
   }
 
@@ -140,11 +179,26 @@ final class DioApiTransport
     required Map<String, String> headers,
     required Duration timeout,
     ApiCancellation? cancellation,
+  }) => getBounded(
+    uri,
+    headers: headers,
+    maxBytes: 4 * 1024 * 1024,
+    timeout: timeout,
+    cancellation: cancellation,
+  );
+
+  @override
+  Future<ApiHttpResponse> head(
+    Uri uri, {
+    required Map<String, String> headers,
+    required Duration timeout,
+    ApiCancellation? cancellation,
   }) => _send(
     uri,
     headers: headers,
     timeout: timeout,
     cancellation: cancellation,
+    method: 'HEAD',
   );
 
   @override
@@ -162,12 +216,30 @@ final class DioApiTransport
     body: Uri(queryParameters: fields).query,
   );
 
+  @override
+  Future<ApiHttpResponse> postBytes(
+    Uri uri, {
+    required Uint8List bytes,
+    required String contentType,
+    required Map<String, String> headers,
+    required Duration timeout,
+    ApiCancellation? cancellation,
+  }) => _send(
+    uri,
+    headers: headers,
+    body: bytes,
+    contentType: contentType,
+    timeout: timeout,
+    cancellation: cancellation,
+  );
+
   Future<ApiHttpResponse> _send(
     Uri uri, {
     required Map<String, String> headers,
     required Duration timeout,
     ApiCancellation? cancellation,
-    String? body,
+    String? method,
+    Object? body,
     String contentType = Headers.formUrlEncodedContentType,
   }) async {
     if (cancellation?.isCancelled ?? false) {
@@ -182,7 +254,7 @@ final class DioApiTransport
             data: body,
             cancelToken: token,
             options: Options(
-              method: body == null ? 'GET' : 'POST',
+              method: method ?? (body == null ? 'GET' : 'POST'),
               contentType: body == null ? null : contentType,
               headers: headers,
               responseType: ResponseType.bytes,
@@ -225,6 +297,36 @@ final class DioApiTransport
   }
 
   void close() => _dio.close(force: true);
+
+  @override
+  Future<ApiHttpResponse> postMultipart(
+    Uri uri, {
+    required Map<String, String> fields,
+    required Uint8List bytes,
+    required String mimeType,
+    required Map<String, String> headers,
+    required Duration timeout,
+    ApiCancellation? cancellation,
+  }) => _send(
+    uri,
+    headers: headers,
+    timeout: timeout,
+    cancellation: cancellation,
+    contentType: Headers.multipartFormDataContentType,
+    body: FormData.fromMap({
+      ...fields,
+      'file_up': MultipartFile.fromBytes(
+        bytes,
+        filename:
+            'comment.${mimeType == 'image/png'
+                ? 'png'
+                : mimeType == 'image/gif'
+                ? 'gif'
+                : 'jpg'}',
+        contentType: DioMediaType.parse(mimeType),
+      ),
+    }),
+  );
 
   @override
   Future<ApiHttpResponse> postJson(

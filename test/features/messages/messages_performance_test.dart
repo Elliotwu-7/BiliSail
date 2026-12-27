@@ -1,11 +1,14 @@
+import '../../support/material_tooltip_finder.dart';
+
 import 'dart:ui' as ui;
 
 import 'package:bilisail/domain/user.dart';
 import 'package:bilisail/features/auth/application/auth_controller.dart';
 import 'package:bilisail/features/messages/application/messages_controller.dart';
 import 'package:bilisail/features/messages/domain/message_repository.dart';
+import 'package:bilisail/features/messages/presentation/message_rich_text.dart';
 import 'package:bilisail/features/messages/presentation/messages_screen.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -38,7 +41,7 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(find.byType(ListView), findsNWidgets(2));
-    expect(find.byType(SelectableText), findsWidgets);
+    expect(find.byType(MessageRichText), findsWidgets);
 
     final lists = tester
         .stateList<ScrollableState>(find.byType(Scrollable))
@@ -56,7 +59,7 @@ void main() {
         final widget = element.widget;
         if (widget is ListView) counts['lists'] = counts['lists']! + 1;
         if (widget is ListTile) counts['inboxRows'] = counts['inboxRows']! + 1;
-        if (widget is SelectableText) {
+        if (widget is MessageRichText) {
           counts['bodyRows'] = counts['bodyRows']! + 1;
         }
       };
@@ -115,7 +118,7 @@ void main() {
     var listBuilds = 0, rowBuilds = 0;
     debugOnRebuildDirtyWidget = (element, _) {
       if (element.widget is ListView) listBuilds++;
-      if (element.widget is ListTile || element.widget is SelectableText) {
+      if (element.widget is ListTile || element.widget is MessageRichText) {
         rowBuilds++;
       }
     };
@@ -123,17 +126,7 @@ void main() {
     controller.pagination(loading: true);
     await tester.pump();
     expect(find.byType(LinearProgressIndicator), findsNWidgets(2));
-    expect(find.byTooltip('标为已读'), findsOneWidget);
-    expect(
-      tester
-          .widget<IconButton>(
-            find.byWidgetPredicate(
-              (widget) => widget is IconButton && widget.tooltip == '标为已读',
-            ),
-          )
-          .onPressed,
-      isNull,
-    );
+    expect(findMaterialTooltip('聊天设置'), findsOneWidget);
     controller.pagination(error: '分页失败');
     await tester.pumpAndSettle();
     expect(find.text('分页失败'), findsNWidgets(2));
@@ -172,13 +165,16 @@ void main() {
         await tester.pumpAndSettle();
         controller.replaceBody(withTarget: true);
         await tester.pumpAndSettle();
-        final originalBody = tester.element(find.byType(SelectableText));
+        final originalBody = tester.element(find.byType(MessageRichText));
         await tester.tap(find.widgetWithText(TextButton, '会话 0'));
         await tester.tap(find.text('查看分享内容'));
         expect(calls, ['user:0:2', 'target:0:/share']);
         host.currentState!.nextVersion();
         await tester.pumpAndSettle();
-        expect(tester.element(find.byType(SelectableText)), same(originalBody));
+        expect(
+          tester.element(find.byType(MessageRichText)),
+          same(originalBody),
+        );
         await tester.tap(find.widgetWithText(TextButton, '会话 0'));
         await tester.tap(find.text('查看分享内容'));
         expect(calls, [
@@ -198,7 +194,12 @@ void main() {
     final auth = AuthFake();
     addTearDown(auth.stream.close);
     final controller = _MessagesProbeController(itemCount: 2);
-    const provider = NetworkImage('https://example.test/private.png');
+    final provider = await const ResizeImage(
+      NetworkImage('https://example.test/private.png'),
+      width: 880,
+      height: 1280,
+      policy: ResizeImagePolicy.fit,
+    ).obtainKey(ImageConfiguration.empty);
     final recorder = ui.PictureRecorder();
     Canvas(recorder).drawColor(Colors.blue, BlendMode.src);
     final picture = recorder.endRecording();
@@ -237,10 +238,10 @@ void main() {
 
 class _UnreadProbeController extends UnreadMessagesController {
   @override
-  Future<Map<InboxSection, int>> build() async => const {};
+  Future<InboxUnread> build() async => InboxUnread(const {});
 
   void setCount(int value) {
-    state = AsyncData({InboxSection.private: value + 1});
+    state = AsyncData(InboxUnread({InboxSection.private: value + 1}));
   }
 }
 

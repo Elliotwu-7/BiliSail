@@ -1,33 +1,21 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/gestures.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/presentation/public_image_variant.dart';
+import '../../core/presentation/television_scope.dart';
 import '../../domain/dynamic_post.dart';
 import '../../domain/user.dart';
 import '../../domain/video.dart';
+import '../../features/dynamic/domain/dynamic_link.dart';
 import 'image_viewer.dart';
-import 'network_avatar.dart';
-import 'bili_icons.dart';
+import 'dynamic_content_card.dart';
+import 'dynamic_post_text.dart';
+export 'dynamic_post_text.dart' show DynamicPostExpansionState;
+import 'interaction_icon.dart';
+import 'post_author_header.dart';
+import 'post_card_surface.dart';
 import 'video_card.dart';
 import 'app_network_image.dart';
-
-/// Expansion belongs to the retained list, rather than to an evictable row.
-class DynamicPostExpansionState {
-  final _expanded = <String>{};
-
-  bool isExpanded(String id) => _expanded.contains(id);
-
-  void setExpanded(String id, bool expanded) {
-    if (expanded) {
-      _expanded.add(id);
-    } else {
-      _expanded.remove(id);
-    }
-  }
-
-  void retain(Set<String> ids) =>
-      _expanded.removeWhere((id) => !ids.contains(id));
-}
+import 'workspace_link.dart';
 
 /// Dynamic content; navigation and account actions belong to the owning feature.
 class DynamicPostCard extends StatelessWidget {
@@ -37,15 +25,21 @@ class DynamicPostCard extends StatelessWidget {
     this.onOpenUser,
     this.onOpenVideo,
     this.onOpenLink,
+    this.onOpenDetail,
     this.onShare,
     this.onComment,
     this.onLike,
+    this.onMore,
     this.liked,
     this.likeCount,
     this.repostCount,
     this.busy = false,
     this.expansionState,
-  }) : _layoutOnly = false;
+    this.inDetail = false,
+    this.autofocusPictures = false,
+    this.contentCardBuilder,
+  }) : _layoutOnly = false,
+       _measureForTv = false;
 
   /// Uses the same layout without image requests or account state subscriptions.
   /// Only the detached extent measurement tree should use this constructor.
@@ -54,51 +48,66 @@ class DynamicPostCard extends StatelessWidget {
     required this.post,
     this.onOpenLink,
     this.expansionState,
+    bool television = false,
   }) : _layoutOnly = true,
+       _measureForTv = television,
+       inDetail = false,
+       autofocusPictures = false,
        onOpenUser = null,
        onOpenVideo = null,
+       onOpenDetail = null,
        onShare = null,
        onComment = null,
        onLike = null,
+       onMore = null,
        liked = null,
        likeCount = null,
        repostCount = null,
-       busy = false;
+       busy = false,
+       contentCardBuilder = null;
 
-  final bool _layoutOnly;
+  final bool _layoutOnly, _measureForTv;
+  final bool inDetail;
+  final bool autofocusPictures;
   final DynamicPostExpansionState? expansionState;
   final DynamicPost post;
   final ValueChanged<UserId>? onOpenUser;
   final ValueChanged<VideoSummary>? onOpenVideo;
   final ValueChanged<Uri>? onOpenLink;
+  final VoidCallback? onOpenDetail;
   final VoidCallback? onShare, onComment, onLike;
+  final VoidCallback? onMore;
   final bool? liked;
   final int? likeCount, repostCount;
   final bool busy;
+  final Widget? Function(DynamicPost, DynamicContentCard)? contentCardBuilder;
 
   @override
-  Widget build(BuildContext context) => Material(
-    color: Theme.of(context).colorScheme.surfaceContainerLow,
-    borderRadius: BorderRadius.circular(8),
-    child: Padding(
-      padding: const EdgeInsets.all(16),
-      child: _PostBody(
+  Widget build(BuildContext context) => PostCardSurface(
+    onTap: onOpenDetail,
+    onMore: onMore,
+    child: _PostBody(
+      tv: !inDetail && (_measureForTv || TelevisionScope.active(context)),
+      post: post,
+      contentCardBuilder: contentCardBuilder,
+      inDetail: inDetail,
+      autofocusPictures: autofocusPictures,
+      onOpenDetail: onOpenDetail,
+      layoutOnly: _layoutOnly,
+      expansionState: expansionState,
+      onOpenUser: onOpenUser,
+      onOpenVideo: onOpenVideo,
+      onOpenLink: onOpenLink,
+      onMore: onMore,
+      actions: _DynamicActions(
         post: post,
-        layoutOnly: _layoutOnly,
-        expansionState: expansionState,
-        onOpenUser: onOpenUser,
-        onOpenVideo: onOpenVideo,
-        onOpenLink: onOpenLink,
-        actions: _DynamicActions(
-          post: post,
-          onShare: onShare,
-          onComment: onComment,
-          onLike: onLike,
-          liked: liked ?? post.liked,
-          likeCount: likeCount ?? post.likeCount,
-          repostCount: repostCount ?? post.repostCount,
-          busy: busy,
-        ),
+        onShare: onShare,
+        onComment: onComment,
+        onLike: onLike,
+        liked: liked ?? post.liked,
+        likeCount: likeCount ?? post.likeCount,
+        repostCount: repostCount ?? post.repostCount,
+        busy: busy,
       ),
     ),
   );
@@ -106,23 +115,33 @@ class DynamicPostCard extends StatelessWidget {
 
 class _PostBody extends StatelessWidget {
   const _PostBody({
+    required this.tv,
     required this.post,
     this.onOpenUser,
     this.onOpenVideo,
     this.onOpenLink,
+    this.onOpenDetail,
+    this.onMore,
     this.depth = 0,
     this.actions,
     this.layoutOnly = false,
+    this.inDetail = false,
+    this.autofocusPictures = false,
     this.expansionState,
+    this.contentCardBuilder,
   });
   final DynamicPost post;
   final ValueChanged<UserId>? onOpenUser;
   final ValueChanged<VideoSummary>? onOpenVideo;
   final ValueChanged<Uri>? onOpenLink;
+  final VoidCallback? onOpenDetail;
+  final VoidCallback? onMore;
   final int depth;
   final Widget? actions;
-  final bool layoutOnly;
+  final bool layoutOnly, inDetail, tv;
+  final bool autofocusPictures;
   final DynamicPostExpansionState? expansionState;
+  final Widget? Function(DynamicPost, DynamicContentCard)? contentCardBuilder;
 
   @override
   Widget build(BuildContext context) {
@@ -130,6 +149,27 @@ class _PostBody extends StatelessWidget {
     final userId = post.authorId;
     final video = post.video;
     final original = post.original;
+    final topic = post.topic;
+    final topicTarget = topic == null
+        ? null
+        : dynamicTopicDestination(
+            id: topic.id,
+            name: topic.name,
+            url: topic.url,
+          );
+    final openAuthor = userId != null && onOpenUser != null
+        ? () => onOpenUser!(userId)
+        : null;
+    final openTopic = topicTarget == null || onOpenLink == null
+        ? null
+        : () => onOpenLink!(topicTarget);
+    final openVideo = video == null || onOpenVideo == null
+        ? null
+        : () => onOpenVideo!(video);
+    final link = post.linkUrl;
+    final openLink = link != null && onOpenLink != null
+        ? () => onOpenLink!(link)
+        : null;
     final time = post.publishText.isNotEmpty
         ? post.publishText
         : post.publishedAt?.toLocal().toString().split('.').first ?? '';
@@ -140,153 +180,160 @@ class _PostBody extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Expanded(
-              child: InkWell(
-                onTap: userId != null && onOpenUser != null
-                    ? () => onOpenUser!(userId)
-                    : null,
-                child: Row(
-                  children: [
-                    NetworkAvatar(
-                      url: layoutOnly ? null : post.authorAvatarUrl,
-                      name: post.authorName,
-                      radius: depth == 0 ? 20 : 14,
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            post.authorName.isEmpty ? '动态' : post.authorName,
-                            style: Theme.of(context).textTheme.titleSmall,
-                          ),
-                          if (time.isNotEmpty || post.actionText.isNotEmpty)
-                            Text(
-                              [
-                                time,
-                                post.actionText,
-                              ].where((s) => s.isNotEmpty).join(' · '),
-                              style: Theme.of(context).textTheme.bodySmall
-                                  ?.copyWith(color: scheme.onSurfaceVariant),
-                            ),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
+              child: PostAuthorHeader(
+                name: post.authorName,
+                fallbackName: '动态',
+                subtitle: [
+                  time,
+                  post.actionText,
+                ].where((s) => s.isNotEmpty).join(' · '),
+                avatarUrl: layoutOnly ? null : post.authorAvatarUrl,
+                pendantUrl: layoutOnly ? null : post.authorPendantUrl,
+                avatarRadius: depth == 0 ? 20 : 14,
+                onOpenAuthor: openAuthor,
               ),
             ),
-            if (onOpenLink != null)
+            if (depth == 0 && !inDetail)
               IconButton(
-                tooltip: depth == 0 ? '在浏览器打开动态' : '在浏览器打开原动态',
-                onPressed: () =>
-                    onOpenLink!(Uri.https('t.bilibili.com', '/${post.id}')),
-                icon: const Icon(Icons.open_in_new, size: 18),
+                tooltip: '查看动态详情',
+                onPressed: onOpenDetail,
+                icon: const Icon(Icons.chevron_right, size: 20),
+              ),
+            if (depth == 0)
+              IconButton(
+                tooltip: '更多动态操作',
+                onPressed: onMore,
+                icon: const Icon(Icons.more_horiz, size: 20),
               ),
           ],
         ),
+        if (topic != null) ...[
+          const SizedBox(height: 10),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Semantics(
+              label: '查看话题 ${topic.name}',
+              button: true,
+              // RawChip's Ink decoration requires a mounted render tree.
+              // Keep this pill safe for the detached list extent measurement.
+              child: Material(
+                color: scheme.primaryContainer,
+                borderRadius: BorderRadius.circular(8),
+                child: InkWell(
+                  onTap: openTopic,
+                  onTertiaryTapUp: WorkspaceLinkScope.middleClick(
+                    context,
+                    openTopic,
+                  ),
+                  borderRadius: BorderRadius.circular(8),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 8,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.tag, size: 18, color: scheme.primary),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            topic.name,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: scheme.primary),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+        if (post.badge.isNotEmpty || post.typeLabel.isNotEmpty) ...[
+          const SizedBox(height: 8),
+          Text(
+            [post.badge, post.typeLabel].where((s) => s.isNotEmpty).join(' · '),
+            style: Theme.of(context).textTheme.labelMedium
+                ?.copyWith(color: scheme.primary),
+          ),
+        ],
+        if (post.pinned || post.onlySelf)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              [if (post.pinned) '置顶', if (post.onlySelf) '仅自己可见'].join(' · '),
+              style: Theme.of(context).textTheme.labelMedium
+                  ?.copyWith(color: scheme.primary),
+            ),
+          ),
         if (post.title.isNotEmpty) ...[
           const SizedBox(height: 12),
-          Text(post.title, style: Theme.of(context).textTheme.titleSmall),
+          Text(
+            post.title,
+            style: PostCardSurface.titleStyleOf(context, inDetail: inDetail),
+          ),
         ],
         if (post.text.isNotEmpty || post.spans.isNotEmpty) ...[
-          const SizedBox(height: 12),
-          _DynamicText(
+          SizedBox(height: tv ? 6 : 12),
+          DynamicPostText(
             post: post,
+            inDetail: inDetail,
             layoutOnly: layoutOnly,
             expansionState: expansionState,
             onOpenUser: onOpenUser,
             onOpenLink: onOpenLink,
           ),
         ],
+        if (post.articleAddress case final address?
+            when !post.contentCards.any(
+              (card) => card.kind == DynamicCardKind.article,
+            ))
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              onPressed: onOpenLink == null
+                  ? null
+                  : () => onOpenLink!(address.webUri),
+              child: const Text('阅读全文'),
+            ),
+          ),
         if (post.unavailable && post.text.isEmpty && post.spans.isEmpty)
           const Padding(
             padding: EdgeInsets.symmetric(vertical: 12),
             child: Text('原动态已不可用'),
           ),
         if (video != null) ...[
-          const SizedBox(height: 12),
-          InkWell(
-            onTap: onOpenVideo == null ? null : () => onOpenVideo!(video),
-            child: LayoutBuilder(
-              builder: (context, constraints) {
-                final coverWidth = constraints.maxWidth < 360 ? 112.0 : 160.0;
-                return Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SizedBox(
-                      width: coverWidth,
-                      child: AspectRatio(
-                        aspectRatio: 16 / 9,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            _image(
-                              Uri.tryParse(video.coverUrl),
-                              layoutOnly: layoutOnly,
-                              fit: BoxFit.cover,
-                              decodeWidth: 480,
-                            ),
-                            Positioned(
-                              right: 4,
-                              bottom: 4,
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: Colors.black.withValues(alpha: .7),
-                                  borderRadius: BorderRadius.circular(3),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 4,
-                                    vertical: 2,
-                                  ),
-                                  child: Text(
-                                    durationLabel(video.duration),
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 11,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            video.title,
-                            maxLines: 3,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                          const SizedBox(height: 8),
-                          Text(
-                            '${compactCount(video.playCount)}播放 · ${compactCount(video.danmakuCount)}弹幕',
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                );
-              },
+          SizedBox(height: tv ? 8 : 12),
+          Material(
+            color: scheme.surfaceContainerHighest.withValues(alpha: .55),
+            borderRadius: BorderRadius.circular(10),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: openVideo,
+              onTertiaryTapUp: WorkspaceLinkScope.middleClick(
+                context,
+                openVideo,
+              ),
+              child: _VideoPreview(
+                video: video,
+                tv: tv,
+                layoutOnly: layoutOnly,
+              ),
             ),
           ),
         ],
         if (post.imageUrls.isNotEmpty) ...[
-          const SizedBox(height: 12),
+          SizedBox(height: tv ? 8 : 12),
           if (post.imageUrls.length == 1)
             Align(
               alignment: Alignment.centerLeft,
               child: ConstrainedBox(
-                constraints: const BoxConstraints(
+                constraints: BoxConstraints(
                   maxWidth: 320,
-                  maxHeight: 360,
+                  maxHeight: tv ? 140 : 360,
                 ),
                 // Image loading and visibility must never change the sliver's
                 // geometry. Missing metadata keeps a square slot even after
@@ -298,6 +345,7 @@ class _PostBody extends StatelessWidget {
                     post.imageUrls.first,
                     images: post.imageUrls,
                     imageIndex: 0,
+                    autofocus: autofocusPictures,
                     decodeWidth: 960,
                     layoutOnly: layoutOnly,
                   ),
@@ -307,10 +355,23 @@ class _PostBody extends StatelessWidget {
           else
             LayoutBuilder(
               builder: (context, constraints) {
-                final columns = post.imageUrls.length == 4 ? 2 : 3;
+                final count = post.imageUrls.length;
+                final columns = tv
+                    ? (constraints.maxWidth / 84).floor().clamp(
+                        1,
+                        count.clamp(1, 6),
+                      )
+                    : count == 4
+                    ? 2
+                    : 3;
+                final tvTile = count <= columns ? 140.0 : 68.0;
                 final gridWidth = constraints.maxWidth.clamp(
                   0.0,
-                  columns == 2 ? 300.0 : 400.0,
+                  tv
+                      ? columns * tvTile + (columns - 1) * 6
+                      : columns == 2
+                      ? 300.0
+                      : 400.0,
                 );
                 final width = (gridWidth - (columns - 1) * 6) / columns;
                 return Align(
@@ -322,7 +383,7 @@ class _PostBody extends StatelessWidget {
                       runSpacing: 6,
                       children: [
                         for (final (index, image)
-                            in post.imageUrls.take(9).indexed)
+                            in post.imageUrls.take(18).indexed)
                           SizedBox.square(
                             dimension: width,
                             child: ClipRRect(
@@ -332,6 +393,7 @@ class _PostBody extends StatelessWidget {
                                 image,
                                 images: post.imageUrls,
                                 imageIndex: index,
+                                autofocus: autofocusPictures && index == 0,
                                 fit: BoxFit.cover,
                                 decodeWidth: 520,
                                 layoutOnly: layoutOnly,
@@ -345,12 +407,29 @@ class _PostBody extends StatelessWidget {
               },
             ),
         ],
-        if (post.linkTitle.isNotEmpty) ...[
+        for (final card in post.contentCards) ...[
+          const SizedBox(height: 10),
+          contentCardBuilder?.call(post, card) ??
+              DynamicContentCardView(
+                card: card,
+                inlineCover: tv,
+                onOpenLink: onOpenLink,
+                layoutOnly: layoutOnly,
+              ),
+        ],
+        if (post.notice.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Text(
+            post.notice,
+            style: Theme.of(context).textTheme.bodySmall
+                ?.copyWith(color: scheme.onSurfaceVariant),
+          ),
+        ],
+        if (post.contentCards.isEmpty && post.linkTitle.isNotEmpty) ...[
           const SizedBox(height: 12),
           InkWell(
-            onTap: post.linkUrl != null && onOpenLink != null
-                ? () => onOpenLink!(post.linkUrl!)
-                : null,
+            onTap: openLink,
+            onTertiaryTapUp: WorkspaceLinkScope.middleClick(context, openLink),
             child: Container(
               padding: const EdgeInsets.all(12),
               color: scheme.surfaceContainerHighest,
@@ -412,7 +491,11 @@ class _PostBody extends StatelessWidget {
               borderRadius: BorderRadius.circular(6),
             ),
             child: _PostBody(
+              tv: tv,
               post: original,
+              autofocusPictures: autofocusPictures && post.imageUrls.isEmpty,
+              contentCardBuilder: contentCardBuilder,
+              inDetail: inDetail,
               layoutOnly: layoutOnly,
               expansionState: expansionState,
               onOpenUser: onOpenUser,
@@ -422,8 +505,89 @@ class _PostBody extends StatelessWidget {
             ),
           ),
         ],
-        if (depth == 0) ...[const SizedBox(height: 16), ?actions],
+        if (depth == 0) ...[SizedBox(height: tv ? 6 : 16), ?actions],
       ],
+    );
+  }
+}
+
+class _VideoPreview extends StatelessWidget {
+  const _VideoPreview({
+    required this.video,
+    required this.tv,
+    required this.layoutOnly,
+  });
+
+  final VideoSummary video;
+  final bool tv, layoutOnly;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final counts =
+        '${compactCount(video.playCount)}播放 · ${compactCount(video.danmakuCount)}弹幕';
+    const overlay = TextStyle(color: Colors.white, fontSize: 12);
+    final cover = Stack(
+      fit: StackFit.expand,
+      children: [
+        _image(
+          Uri.tryParse(video.coverUrl),
+          layoutOnly: layoutOnly,
+          fit: BoxFit.cover,
+          decodeWidth: tv ? 520 : 960,
+        ),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 0,
+          child: Container(
+            padding: const EdgeInsets.all(8),
+            decoration: const BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [Colors.transparent, Colors.black87],
+              ),
+            ),
+            child: Wrap(
+              alignment: tv ? WrapAlignment.end : WrapAlignment.spaceBetween,
+              spacing: 8,
+              children: [
+                if (!tv) Text(counts, style: overlay),
+                Text(durationLabel(video.duration), style: overlay),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+    final title = Text(
+      video.title,
+      maxLines: 3,
+      overflow: TextOverflow.ellipsis,
+      style: tv ? theme.textTheme.titleMedium : theme.textTheme.titleSmall,
+    );
+    return DynamicMediaLayout(
+      inline: tv,
+      cover: cover,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: tv
+            ? Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  title,
+                  const SizedBox(height: 8),
+                  Text(
+                    counts,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              )
+            : title,
+      ),
     );
   }
 }
@@ -447,7 +611,7 @@ class _DynamicActions extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     Widget action(
-      IconData icon,
+      InteractionGlyph glyph,
       String label,
       int? count,
       VoidCallback? callback, {
@@ -466,9 +630,11 @@ class _DynamicActions extends StatelessWidget {
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Icon(
-                  icon,
+                InteractionIcon(
+                  glyph,
+                  key: ValueKey(post.id),
                   size: 18,
+                  selected: selected,
                   color: selected
                       ? Theme.of(context).colorScheme.primary
                       : null,
@@ -490,15 +656,15 @@ class _DynamicActions extends StatelessWidget {
       spacing: 12,
       runSpacing: 4,
       children: [
-        action(BiliIcons.share, '分享动态', repostCount, onShare),
+        action(InteractionGlyph.share, '分享动态', repostCount, onShare),
         action(
-          BiliIcons.comment,
+          InteractionGlyph.comment,
           post.commentForbidden ? '评论已关闭' : '查看评论',
           post.commentCount,
           onComment,
         ),
         action(
-          BiliIcons.like,
+          InteractionGlyph.like,
           liked ? '取消点赞动态' : '点赞动态',
           likeCount,
           onLike,
@@ -514,6 +680,7 @@ Widget _image(
   BoxFit fit = BoxFit.contain,
   int decodeWidth = 256,
   bool layoutOnly = false,
+  bool opensViewer = false,
 }) {
   if (layoutOnly) return const SizedBox.expand();
   if (url == null || !['http', 'https'].contains(url.scheme)) {
@@ -521,6 +688,7 @@ Widget _image(
   }
   return AppNetworkImage(
     url: publicImageThumbnail(url, width: decodeWidth).toString(),
+    viewerOriginal: opensViewer ? url : null,
     cacheWidth: decodeWidth,
     fit: fit,
     errorBuilder: (_, _, _) =>
@@ -538,6 +706,7 @@ Widget _picture(
   Uri url, {
   required List<Uri> images,
   required int imageIndex,
+  bool autofocus = false,
   BoxFit fit = BoxFit.contain,
   int decodeWidth = 256,
   bool layoutOnly = false,
@@ -545,170 +714,14 @@ Widget _picture(
   label: '查看动态图片',
   button: true,
   child: InkWell(
+    autofocus: autofocus,
     onTap: () => showImageViewer(context, images, imageIndex),
     child: _image(
       url,
       fit: fit,
       decodeWidth: decodeWidth,
       layoutOnly: layoutOnly,
+      opensViewer: true,
     ),
   ),
 );
-
-class _DynamicText extends StatefulWidget {
-  const _DynamicText({
-    required this.post,
-    this.onOpenUser,
-    this.onOpenLink,
-    this.layoutOnly = false,
-    this.expansionState,
-  });
-  final DynamicPost post;
-  final ValueChanged<UserId>? onOpenUser;
-  final ValueChanged<Uri>? onOpenLink;
-  final bool layoutOnly;
-  final DynamicPostExpansionState? expansionState;
-  @override
-  State<_DynamicText> createState() => _DynamicTextState();
-}
-
-class _DynamicTextState extends State<_DynamicText> {
-  bool _locallyExpanded = false;
-  bool get _expanded =>
-      widget.expansionState?.isExpanded(widget.post.id) ?? _locallyExpanded;
-  final _recognizers = <TapGestureRecognizer>[];
-  void _disposeRecognizers() {
-    for (final recognizer in _recognizers) {
-      recognizer.dispose();
-    }
-    _recognizers.clear();
-  }
-
-  @override
-  void dispose() {
-    _disposeRecognizers();
-    super.dispose();
-  }
-
-  @override
-  void didUpdateWidget(_DynamicText oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.post.id != widget.post.id) _locallyExpanded = false;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final style = Theme.of(context).textTheme.bodyMedium?.copyWith(height: 1.5);
-    _disposeRecognizers();
-    final parts = widget.post.spans;
-    final length = parts.isEmpty
-        ? widget.post.text.length
-        : parts.fold<int>(0, (sum, span) => sum + span.text.length);
-    final canExpand = length > 300 || widget.post.text.contains('\n');
-    // Even expanded text remains bounded for malformed upstream payloads.
-    var remaining = _expanded ? 12000 : 1000;
-    final children = <InlineSpan>[];
-    for (final part in parts) {
-      if (remaining <= 0) break;
-      final text = part.text.length > remaining
-          ? '${part.text.substring(0, remaining)}…'
-          : part.text;
-      remaining -= part.text.length;
-      final image = part.imageUrl;
-      if (part.kind == DynamicTextKind.emoji &&
-          image != null &&
-          ['http', 'https'].contains(image.scheme)) {
-        final size =
-            MediaQuery.textScalerOf(context).scale(24) *
-            part.emojiSize.clamp(1, 2);
-        children.add(
-          WidgetSpan(
-            alignment: PlaceholderAlignment.middle,
-            child: Semantics(
-              label: part.text,
-              image: true,
-              child: SizedBox.square(
-                dimension: size,
-                child: widget.layoutOnly
-                    ? const SizedBox.expand()
-                    : AppNetworkImage(
-                        url: image.toString(),
-                        width: size,
-                        height: size,
-                        cacheWidth: (size * 3).ceil(),
-                        errorBuilder: (_, _, _) =>
-                            Text(part.text, style: style),
-                      ),
-              ),
-            ),
-          ),
-        );
-      } else if ((part.userId != null && widget.onOpenUser != null) ||
-          (part.linkUrl != null && widget.onOpenLink != null)) {
-        final recognizer = TapGestureRecognizer()
-          ..onTap = () {
-            final userId = part.userId;
-            final link = part.linkUrl;
-            if (userId != null && widget.onOpenUser != null) {
-              widget.onOpenUser!(userId);
-            } else if (link != null) {
-              widget.onOpenLink?.call(link);
-            }
-          };
-        _recognizers.add(recognizer);
-        children.add(
-          TextSpan(
-            text: text,
-            recognizer: recognizer,
-            style: TextStyle(color: Theme.of(context).colorScheme.primary),
-          ),
-        );
-      } else {
-        children.add(
-          TextSpan(
-            text: text,
-            style: part.kind == DynamicTextKind.plain
-                ? null
-                : TextStyle(color: Theme.of(context).colorScheme.primary),
-          ),
-        );
-      }
-    }
-    final plain = widget.post.text;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text.rich(
-          TextSpan(
-            children: parts.isEmpty
-                ? [
-                    TextSpan(
-                      text: plain.length > remaining
-                          ? '${plain.substring(0, remaining)}…'
-                          : plain,
-                    ),
-                  ]
-                : children,
-          ),
-          style: style,
-          maxLines: canExpand && !_expanded ? 8 : null,
-          softWrap: true,
-          overflow: canExpand && !_expanded
-              ? TextOverflow.ellipsis
-              : TextOverflow.clip,
-        ),
-        if (canExpand)
-          TextButton(
-            onPressed: () {
-              setState(() {
-                final expanded = !_expanded;
-                widget.expansionState?.setExpanded(widget.post.id, expanded);
-                _locallyExpanded = expanded;
-              });
-            },
-            child: Text(_expanded ? '收起' : '展开全文'),
-          ),
-      ],
-    );
-  }
-}

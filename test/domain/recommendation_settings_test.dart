@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 VideoSummary _video({
   String title = 'video',
+  String author = '',
   int? plays,
   int? likes,
   int seconds = 60,
@@ -13,7 +14,7 @@ VideoSummary _video({
   id: const VideoId('sample'),
   title: title,
   coverUrl: '',
-  author: '',
+  author: author,
   duration: Duration(seconds: seconds),
   playCount: plays,
   likeCount: likes,
@@ -22,6 +23,43 @@ VideoSummary _video({
 );
 
 void main() {
+  test('featured source survives saving independently of home source', () {
+    for (final source in FeaturedSource.values) {
+      final settings = RecommendationSettings(source: RecommendationSource.web)
+          .copyWith(featuredSource: source);
+      final loaded = RecommendationSettings.fromJson(settings.toJson());
+      expect(loaded.featuredSource, source);
+      expect(loaded.source, RecommendationSource.web);
+    }
+    for (final json in <Map<String, Object?>>[
+      {},
+      {'featuredSource': 'obsolete'},
+    ]) {
+      expect(
+        RecommendationSettings.fromJson(json).featuredSource,
+        FeaturedSource.automatic,
+      );
+    }
+  });
+  test('Story cards open details by default and preserve opt-in', () {
+    expect(RecommendationSettings().openStoryCardsInFeed, isFalse);
+    expect(
+      const RecommendationSettings.defaults().openStoryCardsInFeed,
+      isFalse,
+    );
+    expect(RecommendationSettings.fromJson({}).openStoryCardsInFeed, isFalse);
+    expect(
+      RecommendationSettings.fromJson({'openStoryCardsInFeed': 'true'})
+          .openStoryCardsInFeed,
+      isFalse,
+    );
+    final saved = RecommendationSettings().copyWith(openStoryCardsInFeed: true);
+    expect(
+      RecommendationSettings.fromJson(saved.toJson()).openStoryCardsInFeed,
+      isTrue,
+    );
+    expect(saved.filterKey, RecommendationSettings().filterKey);
+  });
   test('custom thresholds persist and enforce numeric limits', () {
     final custom = RecommendationSettings(
       minimumLikeRatio: 7,
@@ -112,6 +150,22 @@ void main() {
       expect(allows(_video(title: 'spam title')), isFalse);
       expect(allows(_video(category: '网络游戏')), isFalse);
       expect(allows(_video(category: null)), isTrue);
+      expect(
+        filter.allows(
+          _video(),
+          RecommendationSurface.discovery,
+          fallbackCategoryName: '游戏',
+        ),
+        isFalse,
+      );
+      expect(
+        filter.allows(
+          _video(category: '音乐'),
+          RecommendationSurface.discovery,
+          fallbackCategoryName: '游戏',
+        ),
+        isTrue,
+      );
     },
   );
 
@@ -132,6 +186,56 @@ void main() {
       filter.allows(_video(plays: 1), RecommendationSurface.recommended),
       isFalse,
     );
+  });
+
+  test('uploader keywords match only names and respect filter switches', () {
+    final settings = RecommendationSettings(
+      uploaderKeywords: ['Studio', '猫.*'],
+    );
+    final filter = RecommendationFilter(settings);
+    final followed = _video(author: '猫.*频道', followed: true);
+    for (final surface in RecommendationSurface.values) {
+      expect(filter.allows(_video(author: '小猫STUDIO官方'), surface), isFalse);
+      expect(filter.allows(_video(author: '猫咪'), surface), isTrue);
+      expect(
+        filter.allows(_video(title: 'studio', category: '猫.*'), surface),
+        isTrue,
+      );
+      expect(
+        filter.allows(followed, surface),
+        surface == RecommendationSurface.recommended,
+      );
+    }
+    final changed = RecommendationFilter(
+      settings.copyWith(exemptFollowed: false, filterRelated: false),
+    );
+    expect(
+      changed.allows(followed, RecommendationSurface.recommended),
+      isFalse,
+    );
+    expect(changed.allows(followed, RecommendationSurface.related), isTrue);
+  });
+
+  test('invalid uploader keywords cannot enable or broaden a filter', () {
+    expect(
+      RecommendationSettings.fromJson({'uploaderKeywords': 'bad'})
+          .uploaderKeywords,
+      isEmpty,
+    );
+    final settings = RecommendationSettings.fromJson({
+      'uploaderKeywords': [
+        null,
+        1,
+        '',
+        '  ',
+        'a\u0000b',
+        'x' * 65,
+        ' UP ',
+        'UP',
+      ],
+    });
+    expect(settings.uploaderKeywords, ['UP']);
+    expect(() => settings.uploaderKeywords.clear(), throwsUnsupportedError);
   });
 
   test('malformed snapshots fall back by field; keyword collections are bounded and immutable', () {

@@ -8,6 +8,71 @@ final class SearchClient {
   const SearchClient(this.api);
   final BiliApiClient api;
   static const _endpoint = 'search';
+
+  Future<List<String>> suggestions(
+    String query, {
+    ApiRequestContext? context,
+  }) async {
+    final term = query.trim();
+    if (term.isEmpty || term.length > 200) return const [];
+    final data = await api.requestWbiJson(
+      '/x/web-interface/suggest',
+      {
+        'term': term,
+        'highlight': '0',
+        'spmid': '333.1365',
+        'web_location': '333.1365',
+      },
+      'search_suggestions',
+      context: context,
+    );
+    final result = data['result'];
+    if (result is! Map<String, Object?>) return _fail();
+    final tags = result['tag'];
+    if (tags == null) return const [];
+    if (tags is! List<Object?>) return _fail();
+    final terms = <String>{};
+    for (final tag in tags.take(30)) {
+      if (tag is! Map<String, Object?>) continue;
+      final value = tag['term'];
+      if (value is! String) continue;
+      final text = value.trim();
+      if (text.isNotEmpty && text.length <= 200) terms.add(text);
+      if (terms.length == 10) break;
+    }
+    return List.unmodifiable(terms);
+  }
+
+  Future<List<ApiSearchTrend>> trending({ApiRequestContext? context}) async {
+    final data = await api.requestJson(
+      Uri.https('api.bilibili.com', '/x/v2/search/trending/ranking', {
+        'limit': '10',
+      }),
+      'search_trending',
+      context: context,
+    );
+    final list = data['list'];
+    if (list is! List<Object?>) return _fail();
+    final keywords = <String>{};
+    final result = <ApiSearchTrend>[];
+    for (final item in list.take(30)) {
+      if (item is! Map<String, Object?>) continue;
+      final keyword = _clean(item['keyword']);
+      if (keyword.isEmpty || keyword.length > 200 || !keywords.add(keyword)) {
+        continue;
+      }
+      final label = _clean(item['show_name']);
+      result.add(
+        ApiSearchTrend(
+          keyword: keyword,
+          label: label.isEmpty ? keyword : label,
+        ),
+      );
+      if (result.length == 10) break;
+    }
+    return List.unmodifiable(result);
+  }
+
   static const _types = {
     ApiSearchType.video: 'video',
     ApiSearchType.bangumi: 'media_bangumi',
@@ -25,6 +90,10 @@ final class SearchClient {
     int orderSort = 0,
     int duration = 0,
     int userType = 0,
+    int? videoZoneId,
+    int? articleZoneId,
+    int? publishedFromSeconds,
+    int? publishedThroughSeconds,
     ApiRequestContext? context,
   }) async {
     final orders = switch (type) {
@@ -34,6 +103,7 @@ final class SearchClient {
         'pubdate',
         'dm',
         'stow',
+        'scores',
       },
       ApiSearchType.article => const {
         'totalrank',
@@ -45,6 +115,11 @@ final class SearchClient {
       ApiSearchType.user => const {'totalrank', 'fans', 'level'},
       _ => const {'totalrank'},
     };
+    final videoOptions =
+        duration != 0 ||
+        videoZoneId != null ||
+        publishedFromSeconds != null ||
+        publishedThroughSeconds != null;
     if (keyword.trim().isEmpty ||
         page < 1 ||
         !orders.contains(order) ||
@@ -53,23 +128,34 @@ final class SearchClient {
         duration < 0 ||
         duration > 4 ||
         userType < 0 ||
-        userType > 2 ||
-        (duration != 0 &&
+        userType > 3 ||
+        (videoOptions &&
             type != ApiSearchType.all &&
             type != ApiSearchType.video) ||
+        (videoZoneId != null && videoZoneId <= 0) ||
+        (articleZoneId != null &&
+            (type != ApiSearchType.article || articleZoneId <= 0)) ||
+        (publishedFromSeconds == null) != (publishedThroughSeconds == null) ||
+        (publishedFromSeconds != null &&
+            publishedThroughSeconds != null &&
+            (publishedFromSeconds < 0 ||
+                publishedFromSeconds > publishedThroughSeconds)) ||
         (userType != 0 && type != ApiSearchType.user)) {
       throw ArgumentError('Invalid search options');
     }
     final all = type == ApiSearchType.all;
-    // All/v2 ranks mixed modules but ignores video order/duration in live
-    // responses. Subsequent pages contain only the independently ranked videos.
-    if (all && page > 1) {
+    // All/v2 supplies mixed modules for default relevance. Custom video
+    // options and subsequent pages use the video endpoint directly.
+    if (all && (page > 1 || order != 'totalrank' || videoOptions)) {
       return search(
         keyword,
         type: ApiSearchType.video,
         page: page,
         order: order,
         duration: duration,
+        videoZoneId: videoZoneId,
+        publishedFromSeconds: publishedFromSeconds,
+        publishedThroughSeconds: publishedThroughSeconds,
         context: context,
       );
     }
@@ -93,6 +179,12 @@ final class SearchClient {
         },
         if (all || type == ApiSearchType.video)
           'duration': all ? '0' : '$duration',
+        if (videoZoneId != null) 'tids': '$videoZoneId',
+        if (articleZoneId != null) 'category_id': '$articleZoneId',
+        if (publishedFromSeconds != null)
+          'pubtime_begin_s': '$publishedFromSeconds',
+        if (publishedThroughSeconds != null)
+          'pubtime_end_s': '$publishedThroughSeconds',
         if (type == ApiSearchType.live) 'cover_type': 'user_cover',
         'highlight': '1',
       },
@@ -124,8 +216,6 @@ final class SearchClient {
       final videoPage = await search(
         keyword,
         type: ApiSearchType.video,
-        order: order,
-        duration: duration,
         context: context,
       );
       items.removeWhere((item) => item is ApiSearchVideo);
@@ -248,6 +338,10 @@ final class SearchClient {
           yield ApiSearchArticle(
             id: _id(item['id']),
             title: _requiredText(item['title']),
+            url:
+                _uri(item['arcurl']) ??
+                _uri(item['url']) ??
+                _uri(item['jump_url']),
             author: _clean(item['author']),
             authorMid: _optionalId(item['mid']),
             coverUrl: _uri(images.firstOrNull),
@@ -285,6 +379,7 @@ final class SearchClient {
       bvid: bvid,
       title: _requiredText(item['title']),
       coverUrl: _uri(item['pic']),
+      cover43Url: _uri(item['cover43']),
       ownerName: _clean(item['author']),
       ownerMid: _optionalId(item['mid']),
       ownerAvatarUrl: _uri(item['upic']),

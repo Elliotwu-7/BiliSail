@@ -3,6 +3,10 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
+#include <flutter_windows.h>
+#include <shobjidl.h>
+#include <winrt/Windows.ApplicationModel.DataTransfer.h>
+#include <winrt/Windows.Foundation.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -134,10 +138,11 @@ class CaptionBackButton {
   bool UpdateIcon() {
     const HICON replacement = BackIcon(window_, enabled_);
     if (!replacement) return false;
+    const HICON previous = icon_;
+    icon_ = replacement;
     SendMessage(window_, WM_SETICON, ICON_SMALL,
                  reinterpret_cast<LPARAM>(replacement));
-    if (icon_) DestroyIcon(icon_);
-    icon_ = replacement;
+    if (previous) DestroyIcon(previous);
     return true;
   }
 
@@ -161,6 +166,13 @@ class CaptionBackButton {
                                      LPARAM lparam, UINT_PTR subclass_id,
                                      DWORD_PTR reference) {
     auto* const self = reinterpret_cast<CaptionBackButton*>(reference);
+    if (message == WM_SETICON && wparam == ICON_SMALL && self->attached_ &&
+        self->icon_ && reinterpret_cast<HICON>(lparam) != self->icon_) {
+      // Keep the Back caption visible while updating the icon restored on detach.
+      const HICON previous = self->original_icon_;
+      self->original_icon_ = reinterpret_cast<HICON>(lparam);
+      return reinterpret_cast<LRESULT>(previous);
+    }
     if (message == WM_NCHITTEST) {
       const LRESULT hit = DefSubclassProc(window, message, wparam, lparam);
       if ((hit == HTCAPTION || hit == HTSYSMENU) &&
@@ -208,11 +220,38 @@ class CaptionBackButton {
   bool orphaned_ = false;
 };
 
+// WinRT requests the data after ShowShareUIForWindow returns. Keep one
+// registration alive and revoke it before a new share or engine shutdown.
+class WindowShare {
+ public:
+  WindowShare(HWND window, const std::string& text) {
+    const auto interop = winrt::get_activation_factory<
+        Manager, IDataTransferManagerInterop>();
+    winrt::check_hresult(interop->GetForWindow(
+        window, winrt::guid_of<Manager>(), winrt::put_abi(manager_)));
+    requested_ = manager_.DataRequested(
+        winrt::auto_revoke,
+        [content = winrt::to_hstring(text)](const auto&, const auto& args) {
+          const auto data = args.Request().Data();
+          data.Properties().Title(L"BiliSail");
+          data.SetText(content);
+        });
+    winrt::check_hresult(interop->ShowShareUIForWindow(window));
+  }
+
+ private:
+  using Manager = winrt::Windows::ApplicationModel::DataTransfer::DataTransferManager;
+  Manager manager_{nullptr};
+  Manager::DataRequested_revoker requested_;
+};
+
 DesktopWindowChannel::DesktopWindowChannel(flutter::BinaryMessenger* messenger,
-                                         ViewResolver resolve_view)
+                                         ViewResolver resolve_view,
+                                         std::function<void(HWND)> apply_icon)
     : channel_(messenger, "bilisail/desktop_window",
                &flutter::StandardMethodCodec::GetInstance()),
-      resolve_view_(std::move(resolve_view)) {
+      resolve_view_(std::move(resolve_view)),
+      apply_icon_(std::move(apply_icon)) {
   channel_.SetMethodCallHandler(
       [this](const auto& call, auto result) {
         const auto* arguments = call.arguments()
@@ -235,6 +274,9 @@ DesktopWindowChannel::DesktopWindowChannel(flutter::BinaryMessenger* messenger,
         }
         if (call.method_name() == "retireGeometry") {
           if (geometry_.Owns(id, owner)) {
+            const auto mini = mini_players_.find(id);
+            if (mini != mini_players_.end()) mini->second->Retire();
+            mini_players_.erase(id);
             geometry_.Retire(id, owner);
             if (frame_view_ == id) {
               playback_frame_.reset();
@@ -266,7 +308,52 @@ DesktopWindowChannel::DesktopWindowChannel(flutter::BinaryMessenger* messenger,
           result->Error("window_unavailable", "Flutter view is unavailable.");
           return;
         }
-        if (call.method_name() == "setPlaybackTitleBar") {
+        if (call.method_name() == "shareText") {
+          const auto entry = arguments->find(flutter::EncodableValue("text"));
+          const auto* text = entry == arguments->end()
+                                 ? nullptr : std::get_if<std::string>(&entry->second);
+          if (!text || text->empty()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          try {
+            share_.reset();
+            share_ = std::make_unique<WindowShare>(window, *text);
+            result->Success(flutter::EncodableValue(true));
+          } catch (const winrt::hresult_error&) {
+            result->Success(flutter::EncodableValue(false));
+          }
+          return;
+        }
+        if (call.method_name() == "setMiniPlayer" || call.method_name() == "setAlwaysOnTop") {
+          const auto entry = arguments->find(flutter::EncodableValue("enabled"));
+          const auto* enabled = entry == arguments->end() ? nullptr : std::get_if<bool>(&entry->second);
+          if (!enabled) {
+            result->Error("invalid_argument", "Expected a presentation state.");
+            return;
+          }
+          if (call.method_name() == "setAlwaysOnTop") {
+            if (!SetWindowPos(window, *enabled ? HWND_TOPMOST : HWND_NOTOPMOST,
+                0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) {
+              result->Error("window_presentation_failed", "Cannot change window level.");
+              return;
+            }
+          } else if (*enabled) {
+            auto& mini = mini_players_[id];
+            if (!mini) mini = std::make_unique<playback_window::MiniPlayerWindow>(window);
+            if (!mini->Enter()) {
+              mini_players_.erase(id);
+              result->Error("window_presentation_failed", "Cannot enter mini player.");
+              return;
+            }
+          } else {
+            const auto mini = mini_players_.find(id);
+            if (mini != mini_players_.end()) mini->second->Restore();
+            mini_players_.erase(id);
+          }
+          result->Success();
+        } else if (call.method_name() == "setPlaybackTitleBar") {
+          apply_icon_(window);
           const auto dark_entry = arguments->find(flutter::EncodableValue("dark"));
           const auto* dark = dark_entry != arguments->end()
                                  ? std::get_if<bool>(&dark_entry->second)
@@ -309,11 +396,17 @@ DesktopWindowChannel::DesktopWindowChannel(flutter::BinaryMessenger* messenger,
           PostMessage(window, WM_SYSCOMMAND, SC_MINIMIZE, 0);
           result->Success();
         } else if (call.method_name() == "restoreGeometry") {
-          if (!geometry_.Restore(window, id, owner)) {
+          if (!geometry_.Restore(window, id, owner, FlutterDesktopGetDpiForMonitor)) {
             result->Error("geometry_restore_failed", "Cannot restore playback bounds.");
             return;
           }
-          result->Success();
+          if (const auto size = geometry_.InitialContentSize(window)) {
+            result->Success(flutter::EncodableValue(flutter::EncodableList{
+                flutter::EncodableValue(static_cast<double>(size->cx)),
+                flutter::EncodableValue(static_cast<double>(size->cy))}));
+          } else {
+            result->Success();
+          }
         } else if (call.method_name() == "captureGeometry" ||
                    call.method_name() == "saveGeometry") {
           std::optional<bool> maximized;
@@ -330,6 +423,11 @@ DesktopWindowChannel::DesktopWindowChannel(flutter::BinaryMessenger* messenger,
           const bool captured = save
               ? geometry_.SaveAndHide(window, id, owner, maximized)
               : geometry_.Capture(window, id, owner, maximized);
+          if (save) {
+            const auto mini = mini_players_.find(id);
+            if (mini != mini_players_.end()) mini->second->Retire();
+            mini_players_.erase(id);
+          }
           if (save && frame_view_ == id) {
             playback_frame_.reset();
             frame_view_ = -1;

@@ -1,5 +1,95 @@
 enum ApiInboxSection { private, replies, mentions, likes, system }
 
+final class ApiUnreadBadge {
+  const ApiUnreadBadge({this.count = 0, this.dot = false});
+  final int count;
+  final bool dot;
+}
+
+final class ApiUnreadSummary {
+  const ApiUnreadSummary(this.sections, {this.pendingBreakdown = false});
+  final bool pendingBreakdown;
+  final Map<ApiInboxSection, ApiUnreadBadge> sections;
+
+  ApiUnreadBadge get total {
+    final count = sections.values.fold<int>(
+      0,
+      (sum, badge) => sum + badge.count,
+    );
+    return ApiUnreadBadge(
+      count: count,
+      dot: count == 0 && sections.values.any((badge) => badge.dot),
+    );
+  }
+}
+
+enum ApiSessionFolder { unfollowed, stranger, fanGroups, customer, ai, dustbin }
+
+enum ApiMessageContentKind {
+  text,
+  image,
+  share,
+  notification,
+  video,
+  article,
+  pictureCard,
+  commonCard,
+  autoReply,
+  notice,
+  voice,
+  miniProgram,
+  withdrawn,
+  unsupported,
+}
+
+final class ApiMessageCard {
+  const ApiMessageCard({
+    this.title = '',
+    this.description = '',
+    this.imageUrl,
+    this.targetUrl,
+  });
+  final String title, description;
+  final Uri? imageUrl, targetUrl;
+}
+
+final class ApiMessageDetail {
+  const ApiMessageDetail({required this.label, required this.value});
+  final String label, value;
+}
+
+final class ApiMessageLink {
+  const ApiMessageLink({required this.label, required this.url});
+  final String label;
+  final Uri url;
+}
+
+final class ApiMessageReplyContext {
+  const ApiMessageReplyContext({
+    required this.subjectId,
+    required this.businessId,
+    this.rootId,
+    required this.parentId,
+    required this.author,
+    this.userMid,
+  });
+  final String subjectId, parentId, author;
+  final int businessId;
+  final String? rootId, userMid;
+}
+
+final class ApiMessageEmotePackage {
+  const ApiMessageEmotePackage(this.name, this.items);
+  final String name;
+  final List<ApiMessageEmote> items;
+}
+
+final class ApiMessageEmote {
+  const ApiMessageEmote(this.text, this.imageUrl);
+  final String text;
+  final Uri? imageUrl;
+}
+
 final class ApiInboxEntry {
   const ApiInboxEntry({
     required this.id,
@@ -10,18 +100,36 @@ final class ApiInboxEntry {
     this.time,
     this.targetUrl,
     this.sessionType,
+    this.folder,
     this.system = false,
     this.unread = 0,
+    this.unreadDot = false,
     this.lastSequence,
+    this.canClearSessionUnread = false,
     this.readCursor,
+    this.sourceText = '',
+    this.sourceTitle = '',
+    this.sourceImageUrl,
+    this.pinned = false,
+    this.muted = false,
+    this.emotes = const {},
+    this.replyContext,
   });
   final String id, title, text;
   final String? userMid, lastSequence, readCursor;
+  final bool canClearSessionUnread;
   final Uri? avatarUrl, targetUrl;
   final DateTime? time;
   final int? sessionType;
+  final ApiSessionFolder? folder;
   final bool system;
   final int unread;
+  final bool unreadDot;
+  final String sourceText, sourceTitle;
+  final Uri? sourceImageUrl;
+  final bool pinned, muted;
+  final Map<String, Uri> emotes;
+  final ApiMessageReplyContext? replyContext;
 }
 
 final class ApiPrivateMessage {
@@ -31,14 +139,35 @@ final class ApiPrivateMessage {
     required this.senderMid,
     required this.text,
     required this.type,
+    this.messageKey,
+    this.isChatHint = false,
     this.time,
     this.imageUrl,
     this.targetUrl,
+    this.kind = ApiMessageContentKind.text,
+    this.title = '',
+    this.subtitle = '',
+    this.cards = const [],
+    this.details = const [],
+    this.links = const [],
+    this.durationSeconds,
+    this.imageAspectRatio,
+    this.emotes = const {},
   });
   final String id, sequence, senderMid, text;
+  final String? messageKey;
   final int type;
+  final bool isChatHint;
   final DateTime? time;
   final Uri? imageUrl, targetUrl;
+  final ApiMessageContentKind kind;
+  final String title, subtitle;
+  final List<ApiMessageCard> cards;
+  final List<ApiMessageDetail> details;
+  final List<ApiMessageLink> links;
+  final int? durationSeconds;
+  final double? imageAspectRatio;
+  final Map<String, Uri> emotes;
 }
 
 final class ApiAccountOverview {

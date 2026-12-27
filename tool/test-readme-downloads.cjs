@@ -2,11 +2,12 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { updateReadmeDownloads, syncReadmeDownloads } = require('./update-readme-downloads.cjs');
 
-const platforms = ['Windows x64', 'Android arm64', 'Android x86_64', 'macOS arm64 / Intel x64', 'iOS arm64', 'Linux x64'];
+const platforms = ['Windows x64', 'Windows ARM64', 'Android arm64', 'Android ARMv7', 'Android x64', 'macOS arm64 / Intel x64', 'iOS arm64', 'Linux x64'];
 const suffixes = [
   'windows-x64.exe', 'windows-x64.msi', 'windows-x64.msix', 'windows-x64.cer',
-  'android-arm64.apk', 'android-x86_64.apk', 'macos-arm64.dmg', 'macos-x64.dmg', 'ios-arm64-unsigned.ipa',
-  'linux-x64.flatpak', 'linux-x64.AppImage',
+  'windows-arm64.exe', 'windows-arm64.msi', 'windows-arm64.msix', 'windows-arm64.cer',
+  'android-arm64.apk', 'android-armv7.apk', 'android-x64.apk', 'macos-arm64.dmg', 'macos-x64.dmg', 'ios-arm64-unsigned.ipa',
+  'linux-x64.flatpak', 'linux-x64.AppImage', 'linux-x64.deb',
 ];
 const readme = [
   'Content before the table.', '<!-- release-downloads:start -->', '下载版本：old',
@@ -39,6 +40,25 @@ test('matches every package format while preserving instructions and surrounding
   assert.equal(updateReadmeDownloads(updated, release), updated);
 });
 
+test('Linux releases without a DEB retain the other package links', () => {
+  const release = makeRelease('1.3.3+0', ['linux-x64.AppImage', 'linux-x64.flatpak']);
+  const updated = updateReadmeDownloads(readme, release);
+  for (const asset of release.assets) assert.ok(updated.includes(asset.browser_download_url));
+  assert.ok(updated.includes('DEB：暂未提供'));
+  assert.ok(!updated.includes('.deb'));
+});
+
+test('legacy tables gain ARMv7 and x64 rows without copying the arm64 link or instructions', () => {
+  const legacy = readme.split('\n').filter((line) => !line.startsWith('| Android ARMv7 |') && !line.startsWith('| Android x64 |')).join('\n');
+  const updated = updateReadmeDownloads(legacy, makeRelease('1.3.0+2', ['android-arm64.apk']));
+  assert.ok(updated.includes('| Android ARMv7 | APK：暂未提供 |  |'));
+  assert.ok(updated.includes('| Android x64 | APK：暂未提供 |  |'));
+  const complete = updateReadmeDownloads(updated, makeRelease());
+  assert.equal(complete.match(/android-armv7\.apk/g).length, 1);
+  assert.equal(complete.match(/android-x64\.apk/g).length, 1);
+  assert.equal(updateReadmeDownloads(complete, makeRelease()), complete);
+});
+
 test('partial releases clear obsolete links and do not infer unavailable platforms', () => {
   const previous = updateReadmeDownloads(readme, makeRelease());
   const release = makeRelease('1.3.0+2', ['android-arm64.apk', 'android-arm64.apk.sha256']);
@@ -46,7 +66,7 @@ test('partial releases clear obsolete links and do not infer unavailable platfor
   assert.ok(updated.includes(release.assets[0].browser_download_url));
   assert.ok(!updated.includes('.sha256'));
   assert.ok(!updated.includes('1.2.3'));
-  assert.equal((updated.match(/暂未提供/g) ?? []).length, 10);
+  assert.equal((updated.match(/暂未提供/g) ?? []).length, suffixes.length - 1);
 });
 
 test('ignores attachments from another version and incomplete uploads', () => {
@@ -55,7 +75,7 @@ test('ignores attachments from another version and incomplete uploads', () => {
     ...makeRelease('1.3.0+1', ['android-arm64.apk']).assets.map((asset) => ({ ...asset, state: 'starter' })),
   ] };
   const updated = updateReadmeDownloads(readme, release);
-  assert.equal((updated.match(/暂未提供/g) ?? []).length, 11);
+  assert.equal((updated.match(/暂未提供/g) ?? []).length, suffixes.length);
   assert.ok(!updated.includes('/download/'));
 });
 

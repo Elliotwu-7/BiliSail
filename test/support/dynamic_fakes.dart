@@ -1,3 +1,6 @@
+import 'package:bilisail/domain/user.dart';
+import 'package:bilisail/features/comments/domain/comment_composer.dart';
+
 import 'dart:async';
 
 import 'package:bilisail/domain/dynamic_post.dart';
@@ -32,7 +35,7 @@ final class DynamicAuthFake implements AuthRepository {
   Future<void> signOut() async => change(const AuthState());
 }
 
-final class DynamicRepositoryFake implements DynamicRepository {
+class DynamicRepositoryFake implements DynamicRepository {
   @override
   String accountScope = 'user:7';
   @override
@@ -47,8 +50,9 @@ final class DynamicRepositoryFake implements DynamicRepository {
   @override
   Future<DynamicPost> detail(
     String id,
-    RequestCancellation cancellation,
-  ) async => loaded;
+    RequestCancellation cancellation, {
+    bool byResourceId = false,
+  }) async => loaded;
   @override
   Future<void> like(
     String id,
@@ -116,10 +120,12 @@ final class DynamicCommentsFake
   @override
   Future<CommentPage> replies(
     String aid,
-    String rootId,
+    CommentEntry thread,
     int page,
-    RequestCancellation cancellation,
-  ) async => CommentPage(items: items.first.replies, hasMore: false);
+    RequestCancellation cancellation, {
+    required CommentSort? sort,
+    String? cursor,
+  }) async => CommentPage(items: items.first.replies, hasMore: false);
   @override
   Future<void> like(
     String aid,
@@ -136,6 +142,9 @@ final class DynamicCommentsFake
     String message, {
     String? rootId,
     String? parentId,
+    List<CommentPicture> pictures = const [],
+    Map<String, UserId> mentions = const {},
+    bool syncToDynamic = false,
     required RequestCancellation cancellation,
   }) async {
     writes.add((aid, message, rootId, parentId));

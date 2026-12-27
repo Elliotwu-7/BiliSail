@@ -11,11 +11,96 @@ import 'package:bilisail/features/playback/domain/playback_repository.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  for (final quality in [0, 400, 10000]) {
+  for (final (protocol, format, codec) in [
+    ('http_stream', 'flv', 'avc'),
+    ('http_hls', 'fmp4', 'hevc'),
+    ('http_hls', 'ts', 'av1'),
+  ]) {
     test(
-      'live resolution keeps stream-specific qualities and server line order: qn=$quality',
+      'selects and retains live combination $protocol/$format/$codec',
       () async {
-        final transport = _Transport();
+        final requests = ApiRequests();
+        final api = BiliApiClient(
+          transport: _Transport(),
+          sessionProvider: requests,
+        );
+        addTearDown(api.close);
+        final repository = ApiContentPlaybackRepository(
+          PgcClient(api),
+          LiveClient(api),
+          requests,
+        );
+        final preference = LiveStreamPreference(
+          protocol: protocol,
+          format: format,
+          codec: codec,
+        );
+        final media = await repository.resolveLive(
+          const LivePlaybackTarget('8'),
+          quality: 400,
+          preference: preference,
+          cancellation: RequestCancellation(),
+        );
+        expect(media.liveStream, preference);
+        expect(media.video.codec, codec);
+        expect(media.liveStreams.length, 5);
+        expect(
+          media.kind,
+          format == 'flv'
+              ? PlaybackMediaKind.liveFlv
+              : PlaybackMediaKind.liveHls,
+        );
+        final fallback = await repository.resolveLive(
+          const LivePlaybackTarget('8'),
+          quality: 400,
+          preference: const LiveStreamPreference(
+            protocol: 'http_stream',
+            format: 'flv',
+            codec: 'av1',
+          ),
+          cancellation: RequestCancellation(),
+        );
+        expect(fallback.liveStream?.format, 'flv');
+        expect(fallback.liveStream?.codec, 'hevc');
+      },
+    );
+  }
+  test(
+    'unavailable HLS preference keeps the deepest available match',
+    () async {
+      final requests = ApiRequests();
+      final api = BiliApiClient(
+        transport: _Transport(),
+        sessionProvider: requests,
+      );
+      addTearDown(api.close);
+      final repository = ApiContentPlaybackRepository(
+        PgcClient(api),
+        LiveClient(api),
+        requests,
+      );
+      for (final (format, codec) in [('fmp4', 'av1'), ('absent', 'hevc')]) {
+        final media = await repository.resolveLive(
+          const LivePlaybackTarget('8'),
+          quality: 400,
+          preference: LiveStreamPreference(
+            protocol: 'http_hls',
+            format: format,
+            codec: codec,
+          ),
+          cancellation: RequestCancellation(),
+        );
+        expect(media.liveStream?.protocol, 'http_hls');
+        expect(media.liveStream?.format, format == 'fmp4' ? 'fmp4' : 'ts');
+        expect(media.video.codec, format == 'fmp4' ? 'avc' : 'av1');
+      }
+    },
+  );
+  for (final (quality, hlsFirst) in [(0, false), (400, true), (10000, false)]) {
+    test(
+      'automatic live playback follows server stream and line order: qn=$quality hlsFirst=$hlsFirst',
+      () async {
+        final transport = _Transport(hlsFirst: hlsFirst);
         final requests = ApiRequests();
         final api = BiliApiClient(
           transport: transport,
@@ -34,18 +119,23 @@ void main() {
           cancellation: RequestCancellation(),
         );
         expect(transport.request?.queryParameters['qn'], '$quality');
-        expect(media.kind, PlaybackMediaKind.liveHls);
-        expect(media.video.codec, 'avc');
+        expect(media.liveStreams.first.preference, media.liveStream);
+        expect(media.liveStream?.format, hlsFirst ? 'ts' : 'flv');
+        expect(
+          media.kind,
+          hlsFirst ? PlaybackMediaKind.liveHls : PlaybackMediaKind.liveFlv,
+        );
+        expect(media.video.codec, hlsFirst ? 'av1' : 'hevc');
         expect(media.quality, quality == 0 ? 250 : quality);
-        // HEVC/FLV-only qualities must not appear in the selected AVC HLS menu.
-        expect(media.qualities, [10000, 400, 250]);
+        expect(media.qualities, [if (!hlsFirst) 20000, 10000, 400, 250]);
         expect(media.qualityLabels[400], '1080P 蓝光');
         expect(media.video.urls.map((uri) => uri.host), [
           'primary.example',
           'backup.example',
         ]);
         expect(media.video.urls.last.queryParameters['sign'], 'backup');
-        expect(media.headers['Referer'], 'https://live.bilibili.com/');
+        expect(media.headers['Referer'], 'https://www.bilibili.com');
+        expect(media.headers['User-Agent'], contains('Version/15.2 Safari/'));
         expect(media.audio, isNull);
         expect(media.duration, Duration.zero);
       },
@@ -54,6 +144,9 @@ void main() {
 }
 
 final class _Transport implements ApiTransport {
+  _Transport({this.hlsFirst = false});
+
+  final bool hlsFirst;
   Uri? request;
   @override
   Future<ApiHttpResponse> get(
@@ -62,6 +155,25 @@ final class _Transport implements ApiTransport {
     required Duration timeout,
     ApiCancellation? cancellation,
   }) async {
+    if (uri.path == '/x/web-interface/nav') {
+      return ApiHttpResponse(
+        200,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'code': 0,
+              'data': {
+                'wbi_img': {
+                  'img_url': 'https://i0.hdslb.com/bfs/wbi/${'a' * 32}.png',
+                  'sub_url': 'https://i0.hdslb.com/bfs/wbi/${'b' * 32}.png',
+                },
+              },
+            }),
+          ),
+        ),
+        const {},
+      );
+    }
     request = uri;
     final requested = int.parse(uri.queryParameters['qn'] ?? '0');
     Map<String, Object?> codec(String name, List<int> qualities) => {
@@ -72,6 +184,19 @@ final class _Transport implements ApiTransport {
       'url_info': [
         {'host': 'https://primary.example', 'extra': 'sign=primary'},
         {'host': 'https://backup.example', 'extra': 'sign=backup'},
+      ],
+    };
+    final flv = {
+      'protocol_name': 'http_stream',
+      'format': [
+        {
+          'format_name': 'flv',
+          'codec': [
+            codec('unknown', [400]),
+            codec('hevc', [20000, 10000, 400, 250]),
+            codec('avc', [10000, 400, 250]),
+          ],
+        },
       ],
     };
     final data = {
@@ -92,20 +217,16 @@ final class _Transport implements ApiTransport {
             {'qn': 20000, 'desc': '4K'},
           ],
           'stream': [
-            {
-              'protocol_name': 'http_stream',
-              'format': [
-                {
-                  'format_name': 'flv',
-                  'codec': [
-                    codec('avc', [20000, 10000, 400, 250]),
-                  ],
-                },
-              ],
-            },
+            if (!hlsFirst) flv,
             {
               'protocol_name': 'http_hls',
               'format': [
+                {
+                  'format_name': 'ts',
+                  'codec': [
+                    codec('av1', [10000, 400, 250]),
+                  ],
+                },
                 {
                   'format_name': 'fmp4',
                   'codec': [
@@ -115,6 +236,7 @@ final class _Transport implements ApiTransport {
                 },
               ],
             },
+            if (hlsFirst) flv,
           ],
         },
       },

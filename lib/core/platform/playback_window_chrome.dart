@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'window_caption.dart';
 import 'window_service.dart';
@@ -7,18 +7,30 @@ class PlaybackWindowChrome extends StatelessWidget {
   const PlaybackWindowChrome({
     super.key,
     required this.window,
+    this.title = '哔帆 · 播放',
     required this.onBack,
     required this.onHome,
     required this.onClose,
   });
 
   final WindowService window;
+  final String title;
   final VoidCallback onBack;
   final VoidCallback onHome;
   final VoidCallback onClose;
 
   @override
-  Widget build(BuildContext context) => SizedBox(
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (context, bounds) {
+      // The page keeps laying out behind the mini player at its smaller size.
+      if (bounds.maxWidth < 7 * desktopCaptionButtonWidth) {
+        return const SizedBox.shrink();
+      }
+      return _buildCaption();
+    },
+  );
+
+  Widget _buildCaption() => SizedBox(
     key: const ValueKey('playback-window-caption'),
     height: desktopCaptionHeight,
     child: Row(
@@ -39,16 +51,29 @@ class PlaybackWindowChrome extends StatelessWidget {
             behavior: HitTestBehavior.opaque,
             onPanStart: (_) => window.startDraggingPlaybackWindow(),
             onDoubleTap: window.togglePlaybackWindowMaximized,
-            child: const Align(
+            child: Align(
               alignment: Alignment.centerLeft,
               child: Text(
-                '哔帆 · 播放',
+                title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: desktopCaptionTextStyle,
               ),
             ),
           ),
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: window.alwaysOnTop,
+          builder: (context, pinned, _) => DesktopCaptionButton(
+            tooltip: pinned ? '取消置顶' : '置顶',
+            icon: pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+            onPressed: () => window.setAlwaysOnTop(!pinned),
+          ),
+        ),
+        DesktopCaptionButton(
+          tooltip: '迷你小窗',
+          icon: Icons.picture_in_picture_alt_rounded,
+          onPressed: () => window.onMiniPlayerRequested?.call(),
         ),
         DesktopCaptionButton(
           tooltip: '最小化',

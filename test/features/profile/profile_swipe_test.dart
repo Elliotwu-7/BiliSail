@@ -18,8 +18,9 @@ import 'package:bilisail/features/profile/presentation/profile_header.dart';
 import 'package:bilisail/features/video/application/video_author_controller.dart';
 import 'package:bilisail/shared/ui/app_network_image.dart';
 import 'package:bilisail/shared/ui/smooth_scroll_behavior.dart';
+import 'package:bilisail/shared/ui/dynamic_compose_dialog.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -100,6 +101,72 @@ void main() {
     );
     await tester.pumpAndSettle();
   }
+
+  for (final (width, scale) in [(320.0, 2.0), (768.0, 1.0), (1280.0, 1.0)]) {
+    testWidgets(
+      'own dynamic compose action shares retained profile tabs at $width/$scale',
+      (tester) async {
+        auth.state = const AuthState(status: AuthStatus.signedIn, mid: '7');
+        await mount(
+          tester,
+          width: width,
+          scale: scale,
+          initialSection: ProfileSection.dynamics,
+        );
+        final navigation = find.byType(ProfileSectionNavigation);
+        final compose = find.byKey(const ValueKey('dynamic-compose'));
+        expect(compose.hitTestable(), findsOneWidget);
+        expect(
+          tester.getCenter(compose).dy,
+          closeTo(tester.getCenter(navigation).dy, 1),
+        );
+        final scroll = find.descendant(
+          of: navigation,
+          matching: find.byType(Scrollable),
+        );
+        final navigationState = tester.state<ScrollableState>(scroll);
+        expect(
+          tester
+              .widget<DynamicComposeButton>(find.byType(DynamicComposeButton))
+              .compact,
+          width == 320,
+        );
+        controller().select(ProfileSection.videos);
+        await tester.pumpAndSettle();
+        expect(compose, findsNothing);
+        expect(tester.state(scroll), same(navigationState));
+        controller().select(ProfileSection.dynamics);
+        await tester.pumpAndSettle();
+        expect(compose.hitTestable(), findsOneWidget);
+        expect(tester.state(scroll), same(navigationState));
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'other profiles and signed-out profiles hide the compose action',
+    (tester) async {
+      await mount(
+        tester,
+        initialSection: ProfileSection.dynamics,
+        isSelf: false,
+      );
+      expect(find.byKey(const ValueKey('dynamic-compose')), findsNothing);
+      auth.emit(const AuthState(status: AuthStatus.signedIn, mid: '7'));
+      await tester.pumpAndSettle();
+      controller().select(ProfileSection.dynamics);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('dynamic-compose')).hitTestable(),
+        findsOneWidget,
+      );
+      auth.emit(const AuthState());
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('dynamic-compose')), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   for (final (width, scale) in [(320.0, 2.0), (375.0, 1.0), (900.0, 1.0)]) {
     testWidgets(
@@ -195,37 +262,94 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('wide profile collapses the header without moving hidden lists', (
+    tester,
+  ) async {
+    await mount(tester, width: 900);
+    final header = find.byType(ProfileHeader, skipOffstage: false);
+    final navigation = find.byType(ProfileSectionNavigation);
+    final headerHeight = tester.getSize(header).height;
+    final videos = _position(tester);
+    await tester.drag(_surface, const Offset(0, -420));
+    await tester.pumpAndSettle();
+    expect(videos.pixels, greaterThan(0));
+    expect(header.hitTestable(), findsNothing);
+    expect(tester.getTopLeft(navigation).dy, 4);
+    expect(tester.getSize(header).height, headerHeight);
+    final saved = videos.pixels;
+    controller().select(ProfileSection.dynamics);
+    await tester.pumpAndSettle();
+    final dynamics = _position(tester);
+    await tester.drag(_surface, const Offset(0, -260));
+    await tester.pumpAndSettle();
+    expect(dynamics.pixels, greaterThan(0));
+    expect(videos.pixels, closeTo(saved, .1));
+    controller().select(ProfileSection.videos);
+    await tester.pumpAndSettle();
+    expect(_position(tester), same(videos));
+    expect(videos.pixels, closeTo(saved, .1));
+    expect(header.hitTestable(), findsNothing);
+    expect(tester.getTopLeft(navigation).dy, 4);
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final reduced in [false, true]) {
+    testWidgets(
+      'narrow profile pins tabs and restores header after the list top reduced=$reduced',
+      (tester) async {
+        await mount(tester, disableAnimations: reduced);
+        final header = find.byKey(
+          const ValueKey('profile-collapsing-header'),
+          skipOffstage: false,
+        );
+        final navigation = find.byType(ProfileSectionNavigation);
+        final headerHeight = tester.getSize(header).height;
+        final initialTop = tester.getTopLeft(navigation).dy;
+        final videos = _position(tester);
+        await tester.drag(_surface, const Offset(0, -340));
+        await tester.pumpAndSettle();
+        expect(header.hitTestable(), findsNothing);
+        expect(
+          tester.getTopLeft(navigation).dy,
+          closeTo(initialTop - headerHeight, .1),
+        );
+        expect(videos.pixels, greaterThan(0));
+        final saved = videos.pixels;
+        controller().select(ProfileSection.dynamics);
+        await tester.pumpAndSettle();
+        expect(
+          header.hitTestable().evaluate().length,
+          0,
+          reason: 'Horizontal paging does not restore the header',
+        );
+        await tester.drag(_surface, const Offset(0, -200));
+        await tester.pumpAndSettle();
+        expect(videos.pixels, closeTo(saved, .1));
+        await tester.drag(_surface, const Offset(0, 120));
+        await tester.pumpAndSettle();
+        expect(header.hitTestable(), findsNothing);
+        expect(_position(tester).pixels, greaterThan(0));
+        await tester.drag(_surface, const Offset(0, 600));
+        await tester.pumpAndSettle();
+        expect(header.hitTestable(), findsOneWidget);
+        controller().select(ProfileSection.videos);
+        await tester.pumpAndSettle();
+        expect(_position(tester), same(videos));
+        expect(videos.pixels, closeTo(saved, .1));
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
-    'vertical scrolling keeps the header and tabs fixed without moving hidden lists',
+    'hidden profile scroll notifications do not collapse its header',
     (tester) async {
-      await mount(tester);
-      final header = find.byType(ProfileHeader);
-      final navigation = find.byType(ProfileSectionNavigation);
-      final headerRect = tester.getRect(header);
-      final navigationRect = tester.getRect(navigation);
-      final contentRect = tester.getRect(_surface);
-      final videos = _position(tester);
-      await tester.drag(_surface, const Offset(0, -420));
+      await mount(tester, active: false);
+      final header = find.byKey(const ValueKey('profile-collapsing-header'));
+      final height = tester.getSize(header).height;
+      await tester.drag(_surface, const Offset(0, -300), warnIfMissed: false);
       await tester.pumpAndSettle();
-      expect(videos.pixels, greaterThan(0));
-      expect(tester.getRect(header), headerRect);
-      expect(tester.getRect(navigation), navigationRect);
-      expect(tester.getRect(_surface), contentRect);
-      final saved = videos.pixels;
-      controller().select(ProfileSection.dynamics);
-      await tester.pumpAndSettle();
-      final dynamics = _position(tester);
-      await tester.drag(_surface, const Offset(0, -260));
-      await tester.pumpAndSettle();
-      expect(dynamics.pixels, greaterThan(0));
-      expect(videos.pixels, closeTo(saved, .1));
-      controller().select(ProfileSection.videos);
-      await tester.pumpAndSettle();
-      expect(_position(tester), same(videos));
-      expect(videos.pixels, closeTo(saved, .1));
-      expect(tester.getRect(header), headerRect);
-      expect(tester.getRect(navigation), navigationRect);
-      expect(tester.takeException(), isNull);
+      expect(tester.getSize(header).height, height);
     },
   );
 
@@ -236,14 +360,19 @@ void main() {
       final videos = _position(tester);
       videos.jumpTo(260);
       await tester.pumpAndSettle();
-      final headerRect = tester.getRect(find.byType(ProfileHeader));
+      final headerRect = tester.getRect(
+        find.byType(ProfileHeader, skipOffstage: false),
+      );
       final navigationRect = tester.getRect(
         find.byType(ProfileSectionNavigation),
       );
       controller().select(ProfileSection.followers);
       await tester.pumpAndSettle();
       expect(videos.pixels, closeTo(260, .1));
-      expect(tester.getRect(find.byType(ProfileHeader)), headerRect);
+      expect(
+        tester.getRect(find.byType(ProfileHeader, skipOffstage: false)),
+        headerRect,
+      );
       expect(
         tester.getRect(find.byType(ProfileSectionNavigation)),
         navigationRect,
@@ -256,43 +385,84 @@ void main() {
     },
   );
 
-  for (final height in [800.0, 360.0]) {
+  for (final (width, height, isSelf) in [
+    for (final width in [320.0, 900.0])
+      for (final height in [800.0, 360.0])
+        for (final isSelf in [true, false]) (width, height, isSelf),
+    (1000.0, 360.0, true),
+    (1000.0, 360.0, false),
+  ]) {
     testWidgets(
-      'a long enlarged introduction leaves usable content at height=$height',
+      'introduction uses natural height and page scrolling at $width/$height self=$isSelf',
       (tester) async {
-        repository.signature = List.filled(60, '这是一段较长的简介。').join();
-        await mount(tester, width: 320, height: height, scale: 2);
+        repository.signature = List.filled(12, '这是一段较长的简介。').join('\n');
+        await mount(
+          tester,
+          width: width,
+          height: height,
+          scale: width == 1000 ? 1 : 2,
+          isSelf: isSelf,
+        );
         final introduction = find.byKey(
-          const ValueKey('profile-header-scroll'),
+          const ValueKey('profile-collapsing-header'),
+          skipOffstage: false,
         );
-        final position = tester
-            .state<ScrollableState>(
-              find.descendant(
-                of: introduction,
-                matching: find.byType(Scrollable),
-              ),
-            )
-            .position;
-        expect(position.maxScrollExtent, greaterThan(0));
-        final navigationRect = tester.getRect(
-          find.byType(ProfileSectionNavigation),
-        );
-        final contentRect = tester.getRect(_surface);
-        expect(contentRect.height, greaterThan(height * .25));
-        final list = _position(tester);
-        await tester.drag(introduction, const Offset(0, -260));
-        await tester.pumpAndSettle();
-        expect(position.pixels, greaterThan(0));
-        expect(list.pixels, 0);
+        expect(tester.getSize(introduction).height, greaterThan(height * .5));
         expect(
-          tester.getRect(find.byType(ProfileSectionNavigation)),
-          navigationRect,
+          find.descendant(
+            of: introduction,
+            matching: find.byWidgetPredicate(
+              (widget) =>
+                  widget is Scrollable &&
+                  axisDirectionToAxis(widget.axisDirection) == Axis.vertical,
+            ),
+          ),
+          findsNothing,
         );
-        await tester.drag(_surface, const Offset(0, -180));
+        final collapsedHeight = tester.getSize(introduction).height;
+        final toggle = find.byKey(const ValueKey('profile-signature-toggle'));
+        await tester.ensureVisible(toggle);
+        await tester.pumpAndSettle();
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        final expandedHeight = tester.getSize(introduction).height;
+        expect(expandedHeight, greaterThan(collapsedHeight));
+        expect(expandedHeight, greaterThan(height));
+        final nested = tester.state<NestedScrollViewState>(
+          find.byType(NestedScrollView),
+        );
+        final outer = nested.outerController;
+        outer.jumpTo(0);
+        await tester.pumpAndSettle();
+        final list = nested.innerController.position;
+        final gesture = await tester.startGesture(
+          Offset(width - 8, height * .75),
+        );
+        await gesture.moveBy(const Offset(0, -80));
+        await tester.pump();
+        final before = tester.getTopLeft(introduction).dy;
+        await gesture.moveBy(const Offset(0, -40));
+        await tester.pump();
+        expect(tester.getTopLeft(introduction).dy, closeTo(before - 40, .1));
+        expect(list.pixels, 0);
+        await gesture.moveBy(Offset(0, -expandedHeight - height));
+        await gesture.up();
         await tester.pumpAndSettle();
         expect(list.pixels, greaterThan(0));
-        expect(tester.getRect(_surface), contentRect);
+        expect(tester.getSize(introduction).height, expandedHeight);
+        expect(introduction.hitTestable(), findsNothing);
+        expect(tester.getTopLeft(find.byType(ProfileSectionNavigation)).dy, 4);
         expect(_currentList(tester).hitTestable(), findsOneWidget);
+        outer.jumpTo(0);
+        await tester.pumpAndSettle();
+        await tester.ensureVisible(toggle);
+        await tester.pumpAndSettle();
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        expect(
+          tester.getSize(introduction).height,
+          closeTo(collapsedHeight, .1),
+        );
         expect(tester.takeException(), isNull);
       },
     );
@@ -399,6 +569,10 @@ void main() {
     tester,
   ) async {
     await mount(tester);
+    if (find.byType(TextField).evaluate().isEmpty) {
+      await tester.tap(find.byKey(const ValueKey('profile-search-toggle')));
+      await tester.pumpAndSettle();
+    }
     await tester.enterText(find.byType(TextField), '关键词');
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.pumpAndSettle();
@@ -476,6 +650,10 @@ void main() {
     'session change disposes retained pages and resets their scroll',
     (tester) async {
       await mount(tester);
+      if (find.byType(TextField).evaluate().isEmpty) {
+        await tester.tap(find.byKey(const ValueKey('profile-search-toggle')));
+        await tester.pumpAndSettle();
+      }
       await tester.enterText(find.byType(TextField), '旧账号关键词');
       await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pumpAndSettle();
@@ -492,6 +670,10 @@ void main() {
       expect(_position(tester), isNot(same(old)));
       expect(_position(tester).pixels, 0);
       expect(state().lists.keys, [ProfileSection.videos]);
+      if (find.byType(TextField).evaluate().isEmpty) {
+        await tester.tap(find.byKey(const ValueKey('profile-search-toggle')));
+        await tester.pumpAndSettle();
+      }
       expect(
         tester.widget<TextField>(find.byType(TextField)).controller?.text,
         '',
@@ -518,18 +700,23 @@ void main() {
   });
 
   for (final section in ProfileSection.values) {
-    testWidgets('desktop wheel smoothly scrolls $section with a fixed header', (
+    testWidgets('desktop wheel smoothly collapses the header before $section', (
       tester,
     ) async {
       await mount(
         tester,
+        width: 900,
         platform: TargetPlatform.windows,
         scrollBehavior: const SmoothScrollBehavior(),
       );
       controller().select(section);
       await tester.pumpAndSettle();
       final position = _position(tester);
-      final headerRect = tester.getRect(find.byType(ProfileHeader));
+      final outer = tester
+          .state<NestedScrollViewState>(find.byType(NestedScrollView))
+          .outerController;
+      double offset() => outer.offset + position.pixels;
+      final headerHeight = outer.position.maxScrollExtent;
       final navigationRect = tester.getRect(
         find.byType(ProfileSectionNavigation),
       );
@@ -537,24 +724,32 @@ void main() {
         PointerScrollEvent(
           position: tester.getCenter(_surface),
           kind: PointerDeviceKind.mouse,
-          scrollDelta: const Offset(0, 240),
+          scrollDelta: const Offset(0, 480),
         ),
       );
-      expect(position.pixels, 0);
+      expect(offset(), 0);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 16));
-      final first = position.pixels;
+      final first = offset();
       expect(first, greaterThan(0));
-      expect(first, lessThan(240));
+      expect(first, lessThan(headerHeight));
+      expect(position.pixels, 0);
       await tester.pump(const Duration(milliseconds: 16));
-      expect(position.pixels, greaterThan(first));
-      expect(position.pixels, lessThan(240));
+      expect(offset(), greaterThan(first));
+      expect(offset(), lessThan(480));
       await tester.pumpAndSettle();
-      expect(position.pixels, closeTo(240, .5));
-      expect(tester.getRect(find.byType(ProfileHeader)), headerRect);
+      // Nested overlap changes the inner extent as the header collapses. The
+      // compact user grid may reach its end before all 480 wheel pixels.
+      final expectedOffset = 480.0.clamp(
+        0.0,
+        headerHeight + position.maxScrollExtent,
+      );
+      expect(offset(), closeTo(expectedOffset, .5));
+      expect(position.pixels, closeTo(expectedOffset - headerHeight, .5));
+      expect(find.byType(ProfileHeader).hitTestable(), findsNothing);
       expect(
-        tester.getRect(find.byType(ProfileSectionNavigation)),
-        navigationRect,
+        tester.getTopLeft(find.byType(ProfileSectionNavigation)).dy,
+        closeTo(navigationRect.top - headerHeight, .1),
       );
       expect(state().section, section);
       expect(tester.takeException(), isNull);
@@ -569,19 +764,24 @@ void main() {
       platform: TargetPlatform.windows,
       scrollBehavior: const SmoothScrollBehavior(),
       disableAnimations: true,
+      width: 900,
     );
     final position = _position(tester);
-    final headerRect = tester.getRect(find.byType(ProfileHeader));
+    final outer = tester
+        .state<NestedScrollViewState>(find.byType(NestedScrollView))
+        .outerController;
+    final headerHeight = outer.position.maxScrollExtent;
     await tester.sendEventToBinding(
       PointerScrollEvent(
         position: tester.getCenter(_surface),
         kind: PointerDeviceKind.mouse,
-        scrollDelta: const Offset(0, 240),
+        scrollDelta: const Offset(0, 480),
       ),
     );
-    expect(position.pixels, 240);
+    expect(outer.offset, headerHeight);
+    expect(position.pixels, 480 - headerHeight);
     await tester.pumpAndSettle();
-    expect(tester.getRect(find.byType(ProfileHeader)), headerRect);
+    expect(find.byType(ProfileHeader).hitTestable(), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -795,6 +995,7 @@ final class _Profile implements ProfileRepository {
     String order = 'pubdate',
     String keyword = '',
     String? folderId,
+    ProfileCollectionId? collection,
     required RequestCancellation cancellation,
   }) async {
     calls.add(section);

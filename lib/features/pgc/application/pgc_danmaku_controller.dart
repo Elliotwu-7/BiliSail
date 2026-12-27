@@ -66,17 +66,28 @@ final class PgcDanmakuController extends Notifier<PgcDanmakuState> {
       session.media != null &&
       session.danmakuCid == target.cid &&
       switch (session.contentTarget) {
-        PgcPlaybackTarget(:final episodeId) => episodeId == target.episodeId,
+        PgcPlaybackTarget(:final episodeId) ||
+        CoursePlaybackTarget(:final episodeId) => episodeId == target.episodeId,
         _ => false,
       };
+
+  void acknowledgeUncertain() {
+    if (state.busy || !state.uncertain) return;
+    state = PgcDanmakuState(signedIn: state.signedIn);
+  }
 
   Future<bool> send(
     String text, {
     required int mode,
     required int color,
+    bool colorful = false,
   }) async {
     final message = text.trim();
     if (!state.signedIn || state.busy || state.uncertain) return false;
+    if (colorful && !ref.read(authControllerProvider).isVip) {
+      state = PgcDanmakuState(signedIn: true, message: '会员彩色弹幕需要有效的大会员权益');
+      return false;
+    }
     if (message.isEmpty ||
         message.runes.length > 100 ||
         !target.video.isValid ||
@@ -113,15 +124,26 @@ final class PgcDanmakuController extends Notifier<PgcDanmakuState> {
         _matchesSource(session);
     state = PgcDanmakuState(signedIn: true, busy: true);
     try {
-      await repository.send(
+      final id = await repository.send(
         target,
         message,
         position,
         mode: mode,
         color: color,
+        colorful: colorful,
         cancellation: cancellation,
       );
       if (!current()) return false;
+      session.showSentDanmaku(
+        cid: target.cid,
+        generation: sourceGeneration,
+        id: id,
+        text: message,
+        position: position,
+        mode: mode,
+        color: colorful ? 0xffffff : color,
+        colorful: colorful,
+      );
       state = const PgcDanmakuState(signedIn: true, message: '弹幕已发送');
       return true;
     } catch (error) {

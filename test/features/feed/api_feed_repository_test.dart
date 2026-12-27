@@ -3,13 +3,73 @@ import 'dart:typed_data';
 
 import 'package:bili_api/bili_api.dart';
 import 'package:bilisail/core/network/api_requests.dart';
+import 'package:bilisail/domain/recommendation_settings.dart';
 import 'package:bilisail/domain/request_cancellation.dart';
+import 'package:bilisail/features/feed/application/feed_controller.dart';
 import 'package:bilisail/features/feed/data/api_feed_repository.dart';
+import 'package:bilisail/features/feed/domain/popular_feed.dart';
+import 'package:bilisail/shared/application/recommendation_filter_provider.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('only comprehensive popular omits account cookies on the first and next page', () async {
+    final transport = _Transport();
+    final requests = ApiRequests();
+    final api = BiliApiClient(transport: transport, sessionProvider: requests);
+    addTearDown(api.close);
+    api.cookieJar.receive(Uri.https('api.bilibili.com'), [
+      'SESSDATA=fixture; Domain=.bilibili.com; Path=/; Secure',
+      'DedeUserID=7; Domain=.bilibili.com; Path=/; Secure',
+    ]);
+    final guest = ApiFeedRepository.guest(
+      api,
+      requests,
+      appIdentity: null,
+      transport: transport,
+    );
+    addTearDown(guest.api.close);
+    final container = ProviderContainer(
+      overrides: [
+        feedRepositoryProvider.overrideWithValue(
+          ApiFeedRepository(api, requests),
+        ),
+        guestFeedRepositoryProvider.overrideWithValue(guest),
+        recommendationSettingsProvider.overrideWithValue(
+          RecommendationSettings(popularAsGuest: true),
+        ),
+      ],
+    );
+    addTearDown(container.dispose);
+    final controller = container.read(feedControllerProvider.notifier);
+    await controller.selectPopular();
+    await controller.loadMore();
+    await controller.selectPopularSection(PopularSection.weekly);
+    await controller.selectPopularSection(PopularSection.precious);
+    await container.read(rankingCategoriesProvider.future);
+    await controller.selectPopularSection(PopularSection.ranking);
+    expect(transport.requests.map((uri) => uri.path), [
+      '/x/web-interface/popular',
+      '/x/web-interface/popular',
+      '/x/web-interface/nav',
+      '/x/web-interface/popular/series/list',
+      '/x/web-interface/popular/series/one',
+      '/x/web-interface/popular/precious',
+      '/x/kv-frontend/namespace/data',
+      '/x/web-interface/ranking/v2',
+    ]);
+    for (final cookie in transport.cookies.take(2)) {
+      expect(cookie, isNot(contains('SESSDATA')));
+      expect(cookie, isNot(contains('DedeUserID')));
+    }
+    for (final cookie in transport.cookies.skip(2)) {
+      expect(cookie, contains('SESSDATA=fixture'));
+      expect(cookie, contains('DedeUserID=7'));
+    }
+  });
+
   test(
-    'current ranking regions reach the API independently of newlist IDs',
+    'ranking and video feeds use their own official directory orders',
     () async {
       final transport = _Transport();
       final requests = ApiRequests();
@@ -44,21 +104,30 @@ void main() {
         expect(page.hasMore, isFalse);
         expect(page.items.single.title, '榜单$id');
         expect(page.items.single.playCount, 42);
+        expect(
+          page.items.single.cover43Url,
+          Uri.parse('https://i0.hdslb.com/cover43.jpg'),
+        );
       }
       final categories = await repository.loadCategories(
         cancellation: RequestCancellation(),
       );
-      for (final (name, id) in [('动画', '1'), ('音乐', '3'), ('游戏', '4')]) {
-        expect(categories.singleWhere((region) => region.name == name).id, id);
+      expect(categories.map((region) => (region.name, region.id)), [
+        ('动物', '1024'),
+        ('舞蹈', '1004'),
+        ('新动画名称', '1005'),
+      ]);
+      for (final category in categories) {
+        final id = category.id;
         await repository.loadFeed(
           page: 2,
           categoryId: id,
           cancellation: RequestCancellation(),
         );
         final uri = transport.requests.last;
-        expect(uri.path, '/x/web-interface/newlist');
-        expect(uri.queryParameters['rid'], id);
-        expect(uri.queryParameters['pn'], '2');
+        expect(uri.path, '/x/web-interface/region/feed/rcmd');
+        expect(uri.queryParameters['from_region'], id);
+        expect(uri.queryParameters['display_id'], '2');
       }
       expect(
         transport.requests
@@ -76,6 +145,7 @@ void main() {
 
 final class _Transport implements ApiTransport {
   final List<Uri> requests = [];
+  final List<String> cookies = [];
 
   @override
   Future<ApiHttpResponse> get(
@@ -85,6 +155,7 @@ final class _Transport implements ApiTransport {
     ApiCancellation? cancellation,
   }) async {
     requests.add(uri);
+    cookies.add(headers['Cookie'] ?? '');
     final Object data;
     if (uri.path.endsWith('/nav')) {
       data = {
@@ -104,11 +175,30 @@ final class _Transport implements ApiTransport {
             'anime',
             'all',
           ]),
+          'channel_list.sort': jsonEncode([
+            'anime',
+            'animal',
+            'missing',
+            'dance',
+            'douga',
+            'duplicate',
+            'all',
+          ]),
           'channel_list.game': jsonEncode({'tid': 1008, 'name': '游戏'}),
           'channel_list.douga': jsonEncode({'tid': 1005, 'name': '新动画名称'}),
           'channel_list.future': jsonEncode({'tid': 9999, 'name': '新增分区'}),
           'channel_list.anime': jsonEncode({'seasonType': 1, 'name': '番剧'}),
           'channel_list.all': jsonEncode({'tid': 0, 'name': '全部'}),
+          'channel_list.animal': jsonEncode({
+            'tid': 1024,
+            'channelId': 22,
+            'name': '动物',
+            'sub': [
+              {'tid': 2167, 'name': '猫'},
+            ],
+          }),
+          'channel_list.dance': jsonEncode({'tid': 1004, 'name': '舞蹈'}),
+          'channel_list.duplicate': jsonEncode({'tid': '1004', 'name': '重复'}),
         },
       };
     } else {
@@ -116,16 +206,24 @@ final class _Transport implements ApiTransport {
         'bvid': 'BV1234567890',
         'title': '榜单${uri.queryParameters['rid']}',
         'duration': 60,
+        'cover43': '//i0.hdslb.com/cover43.jpg',
         'owner': {'name': 'UP'},
         'stat': {'view': 42, 'danmaku': 2},
       };
       data = switch (uri.path) {
+        '/x/web-interface/popular/series/list' => {
+          'list': [
+            {'number': 10, 'name': '第10期'},
+          ],
+        },
+        '/x/web-interface/popular' ||
+        '/x/web-interface/popular/series/one' ||
+        '/x/web-interface/popular/precious' ||
         '/x/web-interface/ranking/v2' => {
           'list': [entry],
         },
-        '/x/web-interface/newlist' => {
+        '/x/web-interface/region/feed/rcmd' => {
           'archives': [entry],
-          'page': {'count': 41},
         },
         _ => throw StateError('Unexpected endpoint: ${uri.path}'),
       };

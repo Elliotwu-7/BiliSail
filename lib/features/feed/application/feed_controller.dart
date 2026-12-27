@@ -19,13 +19,21 @@ final feedRepositoryProvider = Provider<FeedRepository>(
   (ref) => throw UnimplementedError('FeedRepository must be provided by app'),
 );
 
+final guestFeedRepositoryProvider = Provider<FeedRepository>(
+  (ref) => throw UnimplementedError('Guest feed must be provided by app'),
+);
+
 final feedCategoriesProvider = FutureProvider<List<VideoCategory>>((ref) {
   final cancellation = RequestCancellation();
   ref.onDispose(cancellation.cancel);
   return ref
       .read(feedRepositoryProvider)
       .loadCategories(cancellation: cancellation);
-});
+}, retry: (_, _) => null);
+
+final _popularAsGuest = recommendationSettingsProvider.select(
+  (settings) => settings.popularAsGuest,
+);
 
 final rankingCategoriesProvider = FutureProvider<List<VideoCategory>>((ref) {
   final cancellation = RequestCancellation();
@@ -58,7 +66,6 @@ final class FeedState {
     this.pageError,
     this.rejecting = const {},
     this.rejected = const {},
-    this.uncertainRestorations = const {},
   });
 
   final AsyncValue<List<VideoSummary>> items;
@@ -68,14 +75,14 @@ final class FeedState {
   final int? weeklyIssue;
   final List<PopularWeek> weeklyIssues;
   bool get popular => channel == HomeChannel.popular;
+  bool get _isPopularAll => popular && popularSection == PopularSection.all;
   final bool hasMore;
   final bool loadingMore;
   final bool refreshing;
   final int? previousStartIndex;
   final Object? pageError;
   final Set<VideoId> rejecting;
-  final Set<VideoId> rejected;
-  final Set<VideoId> uncertainRestorations;
+  final Map<VideoId, RecommendationFeedback> rejected;
 
   FeedState copyWith({
     AsyncValue<List<VideoSummary>>? items,
@@ -94,8 +101,7 @@ final class FeedState {
     Object? pageError,
     bool clearPageError = false,
     Set<VideoId>? rejecting,
-    Set<VideoId>? rejected,
-    Set<VideoId>? uncertainRestorations,
+    Map<VideoId, RecommendationFeedback>? rejected,
   }) => FeedState(
     items: items ?? this.items,
     categoryId: clearCategory ? null : categoryId ?? this.categoryId,
@@ -112,7 +118,6 @@ final class FeedState {
     pageError: clearPageError ? null : pageError ?? this.pageError,
     rejecting: rejecting ?? this.rejecting,
     rejected: rejected ?? this.rejected,
-    uncertainRestorations: uncertainRestorations ?? this.uncertainRestorations,
   );
 }
 
@@ -135,9 +140,9 @@ final class FeedController extends Notifier<FeedState> {
   final _rejectWrites = <VideoId, RequestCancellation>{};
   // Undo uses the exact context that was accepted, even after a refresh.
   final _rejected = <VideoId, RecommendationFeedback>{};
-  final _uncertainRejections = <VideoId>{};
-  final _uncertainRestorations = <VideoId>{};
-  Object? _recommendationKey;
+  late RecommendationQueryKey _recommendationKey;
+  String _appRecommendationCursor = '0';
+  AppRecommendationRequest? _failedAppRefresh;
 
   /// Keep cached content visible during the widget's deferred channel change.
   /// A temporary short loading page would clamp the restored scroll offset.
@@ -159,11 +164,8 @@ final class FeedController extends Notifier<FeedState> {
         saved.$1.rejecting.length == _rejectWrites.length &&
             saved.$1.rejecting.containsAll(_rejectWrites.keys) &&
             saved.$1.rejected.length == _rejected.length &&
-            saved.$1.rejected.containsAll(_rejected.keys) &&
-            saved.$1.uncertainRestorations.length ==
-                _uncertainRestorations.length &&
-            saved.$1.uncertainRestorations.containsAll(
-              _uncertainRestorations,
+            _rejected.entries.every(
+              (entry) => identical(saved.$1.rejected[entry.key], entry.value),
             )) {
       return saved.$1;
     }
@@ -221,10 +223,7 @@ final class FeedController extends Notifier<FeedState> {
         ? Set.unmodifiable(_rejectWrites.keys)
         : const {},
     rejected: value.channel == HomeChannel.recommended
-        ? Set.unmodifiable(_rejected.keys)
-        : const {},
-    uncertainRestorations: value.channel == HomeChannel.recommended
-        ? Set.unmodifiable(_uncertainRestorations)
+        ? Map.unmodifiable(_rejected)
         : const {},
   );
 
@@ -233,7 +232,13 @@ final class FeedController extends Notifier<FeedState> {
     _recommendationKey = ref.read(recommendationQueryKeyProvider);
     ref.listen(recommendationQueryKeyProvider, (_, next) {
       if (_recommendationKey == next) return;
+      final identityChanged =
+          _recommendationKey.source == next.source &&
+          (_recommendationKey.identity != next.identity ||
+              _recommendationKey.asGuest != next.asGuest);
       _recommendationKey = next;
+      _appRecommendationCursor = '0';
+      _failedAppRefresh = null;
       _savedChannels.remove(HomeChannel.recommended);
       _unloadedChannels.remove(HomeChannel.recommended);
       _itemIndices.remove(HomeChannel.recommended);
@@ -242,20 +247,25 @@ final class FeedController extends Notifier<FeedState> {
       }
       _rejectWrites.clear();
       _rejected.clear();
-      _uncertainRejections.clear();
-      _uncertainRestorations.clear();
       if (state.channel == HomeChannel.recommended) {
         _generation++;
         _cancellation?.cancel();
         _page = 0;
         _pagesWithoutNewItems = 0;
-        state = const FeedState();
-        unawaited(refresh());
+        state = _withFeedback(const FeedState());
+        unawaited(
+          refresh(
+            appReason: identityChanged
+                ? AppRecommendationLoadReason.identityChanged
+                : AppRecommendationLoadReason.initial,
+          ),
+        );
       } else {
         // Notify retained recommendation selectors without replacing other data.
         state = state.copyWith();
       }
     });
+    ref.listen(_popularAsGuest, (_, _) => _resetPopularAll());
     ref.listen(
       recommendationFilterProvider,
       (_, filter) => _applyPreferences(filter),
@@ -275,13 +285,29 @@ final class FeedController extends Notifier<FeedState> {
       _popularWeeks = const [];
       _rejectWrites.clear();
       _rejected.clear();
-      _uncertainRejections.clear();
-      _uncertainRestorations.clear();
       _page = 0;
       _pagesWithoutNewItems = 0;
       _cancellation = null;
+      _appRecommendationCursor = '0';
+      _failedAppRefresh = null;
     });
     return const FeedState();
+  }
+
+  void _resetPopularAll() {
+    // The channel snapshot tracks the last visited section, which can be a
+    // different list from the one affected by this setting.
+    if (_savedChannels[HomeChannel.popular]?.$1._isPopularAll == true) {
+      _savedChannels.remove(HomeChannel.popular);
+    }
+    final saved = _savedPopular.remove(PopularSection.all);
+    if (state._isPopularAll) {
+      unawaited(refresh());
+    } else if (saved != null) {
+      _itemIndices.remove(_indexKey(saved.$1));
+      // Notify the retained pane without refreshing the active section.
+      state = state.copyWith();
+    }
   }
 
   RecommendationSurface _surface(FeedState value) =>
@@ -339,6 +365,7 @@ final class FeedController extends Notifier<FeedState> {
 
   Future<bool> rejectRecommendation(
     VideoSummary video, {
+    RecommendationFeedbackTarget target = RecommendationFeedbackTarget.content,
     RecommendationFeedbackReason? reason,
   }) async {
     if (!ref.mounted ||
@@ -348,19 +375,23 @@ final class FeedController extends Notifier<FeedState> {
         _rejected.containsKey(video.id)) {
       return false;
     }
-    if (_uncertainRejections.contains(video.id)) {
-      throw const UnknownWriteOutcome();
-    }
     final repository = ref.read(feedRepositoryProvider);
     final feedback = video.recommendationFeedback;
     if (repository is! RecommendationFeedbackRepository || feedback == null) {
       throw const AppFailure(AppFailureKind.protocol, '此推荐暂不支持反馈，请刷新后重试');
     }
-    if (_rejected.length + _uncertainRejections.length >= 500) {
+    if (_rejected.length >= 500) {
       throw const AppFailure(AppFailureKind.protocol, '本次浏览的反馈操作已达上限');
     }
     if (feedback.source != ref.read(recommendationQueryKeyProvider).source) {
       return false;
+    }
+    if (target == RecommendationFeedbackTarget.uploader) {
+      final selected = feedback.selectUploader();
+      if (selected == null) {
+        throw const AppFailure(AppFailureKind.protocol, '此推荐暂不支持按 UP 主反馈');
+      }
+      return _submitFeedback(video.id, selected, undo: false);
     }
     if (feedback.source == RecommendationSource.app && reason == null) {
       throw const AppFailure(AppFailureKind.protocol, '请选择此视频的反馈原因');
@@ -380,9 +411,6 @@ final class FeedController extends Notifier<FeedState> {
     }
     final feedback = _rejected[id];
     if (feedback == null) return false;
-    if (_uncertainRestorations.contains(id)) {
-      throw const UnknownWriteOutcome();
-    }
     return _submitFeedback(id, feedback, undo: true);
   }
 
@@ -424,7 +452,6 @@ final class FeedController extends Notifier<FeedState> {
       return true;
     } on UnknownWriteOutcome {
       if (!current()) return false;
-      (undo ? _uncertainRestorations : _uncertainRejections).add(id);
       rethrow;
     } on AppFailure catch (failure) {
       if (!current() || failure.kind == AppFailureKind.cancelled) return false;
@@ -461,14 +488,16 @@ final class FeedController extends Notifier<FeedState> {
     state = _withFeedback(
       FeedState(
         channel: channel,
-        categoryId: channel == HomeChannel.categories
-            ? '1'
-            : channel == HomeChannel.ranking
-            ? '0'
-            : null,
+        categoryId: channel == HomeChannel.ranking ? '0' : null,
       ),
     );
-    await refresh(reloadRankingRegions: channel != HomeChannel.ranking);
+    await refresh(
+      reloadCategories: false,
+      reloadRankingRegions: channel != HomeChannel.ranking,
+      appReason: channel == HomeChannel.recommended
+          ? AppRecommendationLoadReason.tabClick
+          : null,
+    );
   }
 
   Future<void> selectPopularSection(PopularSection section) async {
@@ -525,13 +554,45 @@ final class FeedController extends Notifier<FeedState> {
   Future<void> selectCategory(String id) async {
     if (state.categoryId == id) return;
     state = state.copyWith(categoryId: id);
-    await refresh(reloadRankingRegions: false);
+    await refresh(reloadCategories: false, reloadRankingRegions: false);
+  }
+
+  Future<List<VideoCategory>> _loadCategories({required bool reload}) async {
+    final snapshot = ref.read(feedCategoriesProvider);
+    final cached = snapshot.value;
+    if (reload && !snapshot.isLoading) {
+      ref.invalidate(feedCategoriesProvider);
+    } else if (!snapshot.isLoading && cached != null) {
+      return cached;
+    }
+    try {
+      return await ref.read(feedCategoriesProvider.future);
+    } on AppFailure catch (failure) {
+      if (cached != null && failure.kind != AppFailureKind.cancelled) {
+        return cached;
+      }
+      rethrow;
+    }
   }
 
   Future<void> refresh({
     bool reloadWeeklyIndex = true,
     bool reloadRankingRegions = true,
+    bool reloadCategories = true,
+    AppRecommendationLoadReason? appReason,
   }) async {
+    final failedAppRefresh = _failedAppRefresh;
+    final appRequest = appReason == null && failedAppRefresh != null
+        ? failedAppRefresh
+        : AppRecommendationRequest(
+            cursor: _appRecommendationCursor,
+            column: _recommendationKey.appColumn,
+            reason:
+                appReason ??
+                (_page == 0
+                    ? AppRecommendationLoadReason.initial
+                    : AppRecommendationLoadReason.refreshButton),
+          );
     if (reloadRankingRegions &&
         (state.channel == HomeChannel.ranking ||
             state.popular && state.popularSection == PopularSection.ranking)) {
@@ -565,10 +626,36 @@ final class FeedController extends Notifier<FeedState> {
       return;
     }
     try {
+      String? categoryName;
+      if (state.channel == HomeChannel.categories) {
+        final categories = await _loadCategories(reload: reloadCategories);
+        if (!ref.mounted ||
+            generation != _generation ||
+            cancellation.isCancelled) {
+          return;
+        }
+        final selected =
+            categories
+                .where((category) => category.id == state.categoryId)
+                .firstOrNull ??
+            categories.firstOrNull;
+        if (selected == null) {
+          state = state.copyWith(
+            clearCategory: true,
+            items: const AsyncData([]),
+          );
+          return;
+        }
+        categoryName = selected.name;
+        if (selected.id != state.categoryId) {
+          state = state.copyWith(categoryId: selected.id);
+        }
+      }
       final result = await _loadPage(
         1,
         cancellation,
         reloadWeeklyIndex: reloadWeeklyIndex,
+        appRequest: appRequest,
       );
       if (!ref.mounted ||
           generation != _generation ||
@@ -578,6 +665,7 @@ final class FeedController extends Notifier<FeedState> {
       final index = FilteredFeedIndex(
         ref.read(recommendationFilterProvider),
         _surface(state),
+        fallbackCategoryName: categoryName,
       );
       final merged = index.merge(result.items);
       final freshCount = merged.length;
@@ -592,6 +680,12 @@ final class FeedController extends Notifier<FeedState> {
       final items = _boundedItems(index.items);
       _itemIndices[_indexKey(state)] = index;
       _page = 1;
+      if (state.channel == HomeChannel.recommended &&
+          ref.read(recommendationQueryKeyProvider).source ==
+              RecommendationSource.app) {
+        _appRecommendationCursor = result.nextCursor ?? appRequest.cursor;
+        _failedAppRefresh = null;
+      }
       _pagesWithoutNewItems = freshCount == 0 ? 1 : 0;
       state = state.copyWith(
         items: AsyncData(items),
@@ -606,6 +700,11 @@ final class FeedController extends Notifier<FeedState> {
           cancellation.isCancelled ||
           error is AppFailure && error.kind == AppFailureKind.cancelled) {
         return;
+      }
+      if (state.channel == HomeChannel.recommended &&
+          ref.read(recommendationQueryKeyProvider).source ==
+              RecommendationSource.app) {
+        _failedAppRefresh = appRequest;
       }
       state = keepPrevious
           ? state.copyWith(refreshing: false, pageError: error)
@@ -644,6 +743,8 @@ final class FeedController extends Notifier<FeedState> {
           ? _pagesWithoutNewItems + 1
           : 0;
       _page++;
+      // Official LoadMoreAction keeps the first card's batch anchor. A refresh
+      // replaces it; appended pages must not turn it into a page counter/tail.
       state = state.copyWith(
         items: AsyncData(items),
         hasMore: result.hasMore && _underLimit(items),
@@ -685,16 +786,38 @@ final class FeedController extends Notifier<FeedState> {
     int page,
     RequestCancellation cancellation, {
     bool reloadWeeklyIndex = false,
+    AppRecommendationRequest? appRequest,
   }) async {
-    final repository = ref.read(feedRepositoryProvider);
-    if (state.channel == HomeChannel.recommended &&
-        ref.read(recommendationQueryKeyProvider).source ==
-            RecommendationSource.app) {
+    final recommended = state.channel == HomeChannel.recommended;
+    final asGuest = recommended
+        ? _recommendationKey.asGuest
+        : state._isPopularAll && ref.read(_popularAsGuest);
+    final repository = ref.read(
+      asGuest ? guestFeedRepositoryProvider : feedRepositoryProvider,
+    );
+    if (recommended &&
+        _recommendationKey.source == RecommendationSource.desktop) {
+      if (repository is! DesktopRecommendationFeedRepository) {
+        throw const AppFailure(AppFailureKind.protocol, '当前推荐服务暂不支持桌面端来源');
+      }
+      return (repository as DesktopRecommendationFeedRepository)
+          .loadDesktopRecommendations(page: page, cancellation: cancellation);
+    }
+    if (recommended && _recommendationKey.source == RecommendationSource.app) {
       if (repository is! AppRecommendationFeedRepository) {
         throw const AppFailure(AppFailureKind.protocol, '当前推荐服务暂不支持 App 来源');
       }
       return (repository as AppRecommendationFeedRepository)
-          .loadAppRecommendations(page: page, cancellation: cancellation);
+          .loadAppRecommendations(
+            request:
+                appRequest ??
+                AppRecommendationRequest(
+                  cursor: _appRecommendationCursor,
+                  reason: AppRecommendationLoadReason.loadMore,
+                  column: _recommendationKey.appColumn,
+                ),
+            cancellation: cancellation,
+          );
     }
     if (state.channel == HomeChannel.ranking ||
         state.popular && state.popularSection == PopularSection.ranking) {

@@ -2,8 +2,36 @@
 
 日期：2026-10-07。覆盖首页“动态”的全部／视频／图文子标签和个人／UP 主空间动态，沿用既有图片预览、富文本、作者及视频导航；“视频动态”频道继续使用专用视频网格。
 
+2026-11-21 专栏和图文作品从当前页面进入独立阅读页，复用动态详情的布局。身份分流和验证见[应用内专栏阅读](article-reader-2026-11-20.md)。
+
+2026-11-24 动态详情识别专栏和标记了「全文」的图文作品。动态链接和列表的详情按钮共用原生阅读页，按正文顺序显示文字和等比图片，点图可浏览本篇原图。列表仍显示摘要，折叠图文可从「阅读全文」进入。详见[动态中的专栏正文图片](article-reader-2026-11-20.md#2026-11-24-动态中的专栏正文图片)。
+
+2026-11-12 增加动态预约／取消预约，列表、详情与转发内容共用预约状态；协议、参考来源与验证边界见[动态预约](dynamic-reservations-2026-11-12.md)。
+
+2026-11-09 动态内容与详情已重构：补充话题、商品及各类主／附加卡片，评论改为详情中的宽屏左右分栏和窄屏上下滚动。具体覆盖、官方页面动作边界及本轮验证见[动态内容重构](dynamic-content-redesign-2026-11-09.md)。下文早期的独立评论弹窗样式以该记录为准，评论身份和写入约束继续适用。
+
+2026-11-05 视频列表增加联合投稿的 BVID 跨页合并和主投稿优先，保留所选动态的完整互动身份；“动态·全部”和转发仍保留独立记录。接口对照、规则及验证见[联合投稿视频动态去重](coauthored-video-dynamics-2026-11-05.md)。
+
+## 动态抽奖
+
+2026-12-24。首页动态、空间、话题、详情和图文阅读器共用抽奖窗口。
+
+- 正文的 `RICH_TEXT_NODE_TYPE_LOTTERY` 使用所属动态或图文作品的十进制 ID 打开抽奖详情。转发中的抽奖属于原动态。服务端提供的 `orig_text` 优先显示，缺少文案时显示「互动抽奖」。
+- 预约卡片的 `desc3` 和充电抽奖的 `desc` 各自保留奖品和链接。点击奖品不会预约或取消预约。充电卡片保留提示、卡片目标和按钮目标，按钮没有跳转地址时只显示状态。
+- 抽奖条件、时间、奖品和开奖结果由哔哩哔哩官方页面提供。普通抽奖能匹配到允许转发的动态时，「转发原动态」打开已有编辑框。只有确认发送后才调用转发接口。是否满足抽奖条件以官方页面为准。
+- [应用内网页](../../lib/core/platform/bilibili_webview.dart)通过 HTTPS GET 加载 `www.bilibili.com/h5/lottery/result`。正文使用 `business_id`，附件保留服务端的业务类型和抽奖标识。首跳验证结果页路径及数字标识，后续导航限同站 `/h5/lottery/`。沿用临时隔离会话和根域 Web Cookie 白名单，账号切换时关闭窗口。首屏加载超时为 30 秒，失败后可手动选择在浏览器打开，外跳不传应用凭据。客户端不签名、不分页、不自动重发，不注入脚本或代替用户操作网页。
+
+只读对照 [PiliPlus c9e6c2f7](https://github.com/bggRGjQaUbCoE/PiliPlus/tree/c9e6c2f78fb11f5ecad8533881e39d192595a312/lib) 的 `pages/dynamics/widgets/{rich_node_panel,additional_panel}.dart`、`pages/article/widgets/opus_content.dart` 和 `models/dynamics/result.dart`，并核对其依赖覆盖及锁文件和[官方结果页路由](https://s1.hdslb.com/bfs/static/2233-monorepo/lottery-h5/static/js/index.f1e883bb.js)。按本项目主题和共享交互独立实现，未复制参考仓库源码或资源，未增加运行依赖。
+
+验证使用 Flutter 3.50.2 和 Dart 3.14.2。[抽奖组件测试](../../test/features/dynamic/dynamic_lottery_test.dart)覆盖点击隔离、转发确认、会话切换、网页加载失败与大字号布局。[动态解析测试](../../packages/bili_api/test/dynamic_content_test.dart)和[专栏解析测试](../../packages/bili_api/test/article_client_test.dart)覆盖长 ID、占位链接和嵌套内容。另用项目字体和明暗主题渲染样例卡片并检查排版。
+
+Linux 下 `tool/check.ps1 -SkipPub` 通过，根应用和四包共 8,958 项测试通过，37 项因平台或原生环境限制跳过，其中包括未配置 `BILI_MUX_LIBRARY` 的 14 项封装测试。另有 7 项 iOS 工具测试因缺少 Swift 编译器跳过。未在实机上用真实账号验证网页、参与或领奖。
+
 ## 交互与状态
 
+在 iOS 上，动态详情弹窗内可使用侧滑返回。打开楼中楼时，首次返回回到一级评论，下一次返回关闭弹窗。图文动态在窄屏专栏阅读器里还会先从评论列表回到正文。
+
+- 动态卡片、正文“查看图片”和编辑器中的已有图片共用查看器。查看器保留入口传入的整组地址，从点中的图片开始，按需加载当前页。18 张图片的动态可一直滑到第 18 张。[Issue #146](https://github.com/CKopoer/BiliSail/issues/146)
 - 卡片分享入口提供复制 `https://t.bilibili.com/<动态 ID>` 链接和带可选文字的转发弹窗。复制允许游客；只有用户明确点击“转发动态”才提交一次账号写请求。成功更新转发数，未知结果保留草稿并要求用户核对后才允许再次提交。
 - 评论在应用内弹窗查看，复用 `features/comments` 控制器和 `shared/ui` 评论区的最热／最新、分页、楼中楼、回复、评论点赞、表情选择、图片预览和用户主页跳转。草稿只在当前编辑框保存；成功发送后只清空仍与提交内容相同的草稿。账号 scope/epoch 改变时清理草稿和评论状态。控制栏和草稿按实际可用高度测量；键盘/大字体导致空间不足时，发送区可滚动，不把按钮挤出布局。
 - 动态点赞和取消点赞读取服务端初始 `module_stat.like.status`，提交成功才更新数量/选中态。进行中禁用重复点击；未知结果禁止重复提交，可通过详情只读请求确认新的服务端点赞状态。
@@ -16,7 +44,7 @@
 
 | 能力 | host / method / path | 关键参数、鉴权与分页 |
 | --- | --- | --- |
-| 动态详情/点赞确认 | `api.bilibili.com` GET `/x/polymer/web-dynamic/v1/detail` | `id` 十进制字符串，`features=itemOpusStyle`；Cookie 可选，无 CSRF |
+| 动态详情/点赞确认 | `api.bilibili.com` GET `/x/polymer/web-dynamic/v1/detail` | `id` 十进制字符串，旧版资源链接使用 `rid` 和 `type=2`。均携带 `features=itemOpusStyle`，Cookie 可选，无 CSRF |
 | 评论列表 | `api.bilibili.com` GET `/x/v2/reply` | `oid`、`type`、`pn`、`ps=20`、`sort=1/0`、`nohot=1`；Cookie 可选 |
 | 楼中楼 | `api.bilibili.com` GET `/x/v2/reply/reply` | 同一 `oid/type`，`root`、`pn`、`ps=20` |
 | 评论点赞/取消 | `api.bilibili.com` POST `/x/v2/reply/action` | form：`oid/type/rpid/action=1/0`；Cookie 必需，表单注入 `csrf` |
@@ -46,3 +74,19 @@ Windows Profile 只读探针构建成功、进程退出码 0。现有登录会�
 `flutter build windows --profile -t lib/main.dart` 成功，已将 `build/windows/x64/runner/Profile/bilisail.exe` 恢复为普通应用入口。未自动提交真实账号的点赞、发送或转发；实际写入、桌面鼠标／触感及 Android/macOS 设备交互尚未验证。本轮共用评论布局的视觉证据来自 widget 测试，不宣称完成三端实机验收。日志位于本机忽略目录 `artifacts/dynamic-interactions-check.log`、`dynamic-interactions-probe-build.log`、`dynamic-interactions-probe.log` 和 `dynamic-interactions-build.log`。
 
 显式开发探针 [dynamic_interactions_probe.dart](../../tool/dynamic_interactions_probe.dart) 使用既有安全会话读取一页动态、最多三类评论及其楼中楼、一个动态详情。只输出类型/数量/错误分类，不输出 ID、正文、URL 或凭据；普通启动和 CI 不运行此探针，也没有写操作路径。运行后需以 `lib/main.dart` 恢复普通 Windows 构建。
+
+## 正文“查看图片”打开方式修复（2026-11-17）
+
+公开只读查询[用户提供的动态](https://t.bilibili.com/1271520214728572935)的[详情接口](https://api.bilibili.com/x/polymer/web-dynamic/v1/detail?id=1271520214728572935)返回成功：`module_dynamic.desc.rich_text_nodes` 中的 `RICH_TEXT_NODE_TYPE_VIEW_PICTURE` 自带 `pics[].src`，但 `jump_url` 是 `//www.bilibili.com/read/cv/` 占位地址。原解析器将该节点归为普通链接并丢弃图片列表，共享正文随后把占位地址交给外链回调，导致默认浏览器打开。
+
+修复将该节点保留为独立的 `pictures` 类型，通过 API 模型和领域映射传递不可变图片列表，点击时直接调用已有的共享图片查看器。每个节点保留自己的图片组，不与主图网格或转发原文的图片混合；HTTP／协议相对图片地址沿用现有规则统一为 HTTPS，并限制每组解析前 18 条，过滤非法协议和带凭据的地址。普通网页、用户、话题和表情沿用原行为；离屏高度测量不加载图片。
+
+只读参考本地 PiliPlus 提交 `217fb54f51f6764176319bbdedab2a7522d75401` 的 [rich_node_panel.dart](../../../PiliPlus/lib/pages/dynamics/widgets/rich_node_panel.dart) 和 [result.dart](../../../PiliPlus/lib/models/dynamics/result.dart)，借鉴“保留图片节点及优先使用节点内图片”的职责。其根 [LICENSE](../../../PiliPlus/LICENSE) 为 GPLv3；本次独立编写解析、领域映射与点击处理，未复制参考源码或资源，未修改相邻仓库或增加依赖。本次覆盖响应已有 `pics` 的情况；缺失／非法图片列表只保留可读文字，不打开占位网页，未新增 PiliPlus 的按需图片查询端点。
+
+新增 [跨解析／映射／点击的组件回归](../../test/shared/ui/dynamic_inline_images_test.dart)，修复前已确认点击会错误回调空专栏地址。修复后覆盖窄屏／宽屏、详情正文／转发原文、不同图片组、关闭查看器及普通外链；[API 测试](../../packages/bili_api/test/dynamic_content_test.dart)另覆盖首页／空间入口、容量与非法数据，[领域映射测试](../../test/shared/data/dynamic_post_mapper_test.dart)覆盖转发及不可变列表。定向应用测试 59 项、API 测试 93 项通过。
+
+完整检查的格式及打包边界脚本通过；首轮静态分析受到同期评论链接测试文件的未使用 import 阻塞，该文件后续更新后，独立重跑 `flutter analyze --no-pub` 通过。`tool/check.ps1 -SkipPub -Stage PackageTests` 通过：`bili_api` 1028、`bili_player` 258、`bili_danmaku` 161、`bili_mux` 5 项；播放器原生用例跳过 3 项，未配置 `BILI_MUX_LIBRARY` 的 mux 原生用例跳过 10 项。
+
+`tool/check.ps1 -SkipPub -Stage RootTests` 完成：5782 项通过、13 项跳过，1 项同期评论链接测试失败（`comment_video_link_test.dart` 的 `app references normalize without adding an empty query`，视频 URL 尾部多出 `?`）。同期代码更新后，对该失败项单独复跑通过；未再次执行整套根应用测试。本任务未修改或提交评论链接文件。
+
+按用户要求不构建、不执行设备操作；真实动态的运行构建和实机交互由用户后续验收。

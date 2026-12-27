@@ -126,3 +126,20 @@ APK 内的 `assets/car_media/inject_xsf_session_bilisail.js` 运行在 `ecarx.xs
   - **正式版 `dev.bilisail.bilisail`（`vc12405`）**：`build/release/android-x86_64/BiliSail-1.2.4+5-android-x86_64.apk`，APK SHA-256 `85af20e021b9e56fa8248c5d8b272c1d8e44d0458570cf39bd46365efb40145d`，官方证书 SHA-256 `19093a34f83ebe38768bfbebc5556e61daaa40e01b0f75a41b1ce55e4b0ab11b`；
   - **测试版 `dev.bilisail.bilisail.test`（`vc12405`）**：`build/development/android-x86_64/BiliSail-test-x86_64-release.apk`，APK SHA-256 `159494251310e016dfccafa458537b50667ebb90f6bccba6648e7e318b55200d`，本地开发证书 SHA-256 `4eb2e667cff06f3caacb4ba30e3c9467a55eb341605ea2281a1d76a068616868`；
   - 按统筹安排未操作车机 ADB，实车端到端弹窗与跳转验收待统一推送后完成。
+
+## 2026-12-28 上游 `v1.3.4+8` 合并与 `audio_service` 共存架构
+
+上游 `CKopoer/BiliSail` `v1.3.4+8` 引入了 `audio_service` 统一承载 Android 后台播放通知、标准 `MediaSession` 与系统 `MEDIA_BUTTON` 路由（`MainActivity : AudioServiceActivity()`、`com.ryanheise.audioservice.AudioService`、`com.ryanheise.audioservice.MediaButtonReceiver` 与 Flutter 侧 `PlaybackSystemMediaController`）。为彻底避免双 `MediaSession` 抢焦点与双 `MEDIA_BUTTON` Receiver 触发重复命令，本次同步对车机媒体桥做了职责收口与状态对齐：
+
+- **标准通道归上游 `audio_service`**：`AndroidManifest.xml` 中仅保留 `com.ryanheise.audioservice.MediaButtonReceiver` 监听 `android.intent.action.MEDIA_BUTTON`；`CarMediaBridge.kt` 移除自建的 Android `MediaSession`，不再与 `AudioService` 竞争系统媒体会话与音频焦点。
+- **私有车机通道归 `CarMediaBridge` + `CarMediaButtonReceiver`**：
+  - `CarMediaButtonReceiver` 在 `AndroidManifest.xml` 中仅注册显式广播 `dev.bilisail.bilisail.car.CONTROL`（`play` / `pause` / `toggle` / `next` / `prev` / `seekForward` / `seekBack`），将 XSF / MediaControl 转发的方向盘与小窗控制命令通过有界队列路由至 `CarMediaCoordinator`；
+  - `CarMediaBridge` 专注负责 `xsf_payload.json` 原子落盘（`cache/car_media/`、`externalCacheDir/car_media/` 与带 30 秒退避的 `/data/local/tmp/wyyyy_frida/bilisail_payload.json` 镜像）及独立队列（`bilisail.lkstore-frida`）托管 `LkStoreFridaClient` 三个受控槽位；
+  - `CarMediaCoordinator` 同时监听 `PlaybackSession` 与 `PlaybackSession.snapshots`，与上游 `PlaybackSystemMediaController` 共享同一 `PlaybackSession` 单一状态源，确保车机 XSF 控制命令执行后，XSF payload 与 `audio_service` 系统通知状态严格同步。
+- **2026-12-28 离线验证（`1.3.4+8` / `vc13408`）**：
+  - `gradlew-serial :app:testDebugUnitTest -Ptarget-platform=android-x64 --no-daemon`：**36/36 PASS**（8 个测试套件全过，含 `LkStoreFridaClientTest` 7/7、`LkStoreUpdateCheckerTest` 7/7 及全部上游原生单测）；
+  - `CarMediaTaskQueueTest.java`：**3/3 PASS**；
+  - `flutter test test/features/playback/car_media_coordinator_test.dart`：**PASS**；
+  - `node --check` 校验 `inject_mediacontrol_bilisail.js` 与 `inject_xsf_session_bilisail.js`：**PASS**；
+  - 产出 `build/development/android-x64/BiliSail-test-x64-release.apk`（`vc13408`），`aapt dump xmltree` 已证实 Manifest 仅 `com.ryanheise.audioservice.MediaButtonReceiver` 注册 `MEDIA_BUTTON`、`CarMediaButtonReceiver` 仅注册 `dev.bilisail.bilisail.car.CONTROL`，`<queries>` 含 `site.lynkco.shop` 与 `site.lynkco.shop.identity`，`networkSecurityConfig` 与两份 Frida JS 资源完整打包且 SHA-256 与源码一致；
+  - 未操作车机 ADB，实车 XSF 小窗显示、方向盘控制、`audio_service` 联动及 LKStore 更新弹窗仍待实车验收。

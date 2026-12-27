@@ -2,6 +2,34 @@
 
 日期：2026-10-25；导航栏模式启停更新于 2026-10-27。
 
+## 移动端多标签返回（2026-12-02）
+
+Android 系统返回键、预测式侧滑和页内返回按钮共用工作区的关闭操作。多标签模式下，弹窗和页内详情优先处理返回，随后关闭当前临时标签并显示相邻标签，与桌面鼠标侧键一致。侧滑预览同一个相邻标签，取消手势保留当前页。底栏一级入口返回主页，主页根层才询问是否退出。从消息页新开的前台标签紧邻消息页，关闭后可继续阅读原消息列表。
+
+iOS 工作区边缘侧滑原已关闭临时标签，系统返回回调此前仍只切换访问历史。两条路径现在使用相同的关闭规则。iOS 主页没有 Android 的退出确认流程。
+
+[预测式返回测试](../../test/app/predictive_back_test.dart)覆盖标签访问顺序与排列顺序不同、取消与确认、退出清理与原生请求顺序。[工作区测试](../../test/app/workspace_shell_test.dart)覆盖 Android 和 iOS 页内按钮、系统返回及页面释放。Android 启动器重开和两端实机手势待设备验收。
+
+## 预测式返回动画开关（2026-11-14）
+
+- Android 的“设置 → 外观”增加“预测式返回动画”，默认开启，修改后立即保存并应用。关闭后工作区不接管预测预览，系统确认返回仍执行原有页面／媒体历史返回和退出确认；不改变手动导航、弹窗和全屏的返回优先级。
+- 开启时继续遵守底栏布局、有效返回目标、页内返回、键盘和模态等原有条件；侧边栏布局仍不启用预览。其他平台不显示此开关，独立 Material 路由继续沿用原过渡。
+- `AppSettings.predictiveBackEnabled` 沿用设置控制器的串行保存、即时应用和失败回退。`preferences.v1` 快照版本由 49 增至 50，SQLite schema 仍为 3；缺失／非法值和恢复默认均为开启，已保存的关闭值在重启及其他设置修改后保留。
+- 开关传入现有 `PredictiveBackRegion.enabled`，保持工作区、缓存页面与播放会话身份。预览中关闭会撤销当前手势，迟到确认不触发返回；重新开启后新手势恢复预览。
+- [设置回归](../../test/features/settings/predictive_back_settings_test.dart)覆盖旧快照、非法值、双向持久化、恢复默认、Android 设置入口、其他平台隐藏及保存失败回退；[手势回归](../../test/app/predictive_back_test.dart)覆盖单／双／多标签、左右边缘、关闭后取消／确认、即时重开与进行中关闭的迟到事件。
+- 设置与手势专项 120 项通过（`build/predictive-back-toggle/targeted.log`）。首轮 `tool/check.ps1 -SkipPub` 的格式、静态分析和打包边界检查通过；根测试发现[响应式布局快照测试](../../test/features/settings/responsive_layout_settings_test.dart)仍断言版本 49，已同步为 50，该文件 5 项复测通过。随后按同一检查脚本分阶段复跑：根应用 5458 项通过、13 项按既有条件跳过；bili_api 935、bili_player 280（另跳过 3）、bili_danmaku 161、bili_mux 5 项通过，共 6839 项通过。mux 另有 10 项原生用例因未配置 `BILI_MUX_LIBRARY` 跳过，不计原生集成通过。完整日志为 `build/predictive-back-toggle/check.log`、`root-tests-final.log` 和 `package-tests.log`（后两者位于同一目录）；检查基于含同期其他修改的共享工作区。
+- 本轮未构建或安装平台包，未进行 Android 实机边缘手势、原生画面或性能验收；其他平台仅验证设置入口隐藏。未发现运行中的 DTD／Flutter 调试应用，热重载请求未能执行。本页本地链接及任务文件的 `git diff --check` 通过。
+
+## 播放页侧滑返回被状态栏通知中断（2026-11-07）
+
+- 现象：播放页左上角返回及普通系统返回键可用，系统侧滑却停留在播放页。Xiaomi 13（Android 16、手势导航）开发测试包复现：预测预览切入首页时收到窗口指标通知，原实现无条件取消已接管的手势，后续确认事件因不再处于跟踪状态被忽略。
+- 临时真机诊断确认，播放页黑色状态栏与首页状态栏样式切换期间，Android 会重新发布**值未改变**的窗口指标。修复后同样收到通知，但快照比较为未变化，手势确认正常返回首页；诊断输出未保留在代码中。
+- [共享手势区域](../../lib/core/presentation/predictive_back_region.dart)在手势开始时保存窗口物理尺寸、像素密度、padding、viewPadding 与 viewInsets 的值快照，仅在实际几何变化时取消。保留播放页黑色状态栏及首页样式；旋转、分屏、缩放、安全区和键盘变化仍使旧手势失效，不将迟到确认转交新页面。
+- [组件回归](../../test/app/predictive_back_test.dart)新增 24 组重复指标用例，覆盖单／双／多标签、视频／影视／直播／离线播放，以及拖动取消和确认动画两个阶段；旧实现全部失败，修复后通过。另增加真实尺寸、密度、padding 和 viewPadding 变化的取消验证，既有键盘／路由／模态隔离继续覆盖。
+- 定向预测返回与移动状态栏回归共 111 项通过（`build/android-back-targeted.log`）；Android 开发 Debug 构建及热重载通过。Android arm64 开发 Release 构建通过（`build/android-back-release-build.log`），APK 为 `build/development/android-arm64/BiliSail-test-arm64-release.apk`，确认测试包身份、1.2.7+0 版本、原开发签名及不可调试后覆盖安装，未清除数据或修改正式包。
+- `tool/check.ps1 -SkipPub` 通过（`build/android-back-check.log`）：格式、静态分析和打包边界通过，根应用 4545、bili_api 677、bili_player 181、bili_danmaku 161、bili_mux 5，共 5569 项通过。根应用 13 项按既有条件跳过；另有 10 项 mux 原生用例因未配置 `BILI_MUX_LIBRARY` 跳过，不计原生集成通过。本页相对链接及 `git diff --check` 通过。
+- 同一台 Xiaomi 13 使用最终 Release 产物，左右边缘各两次进入视频后侧滑返回首页均通过（`build/android-back-device-results.json`）。本轮未测性能，未对其他 Android 设备、影视／直播／离线实际播放或其他平台作原生验收；这些路由的共享返回行为由组件回归覆盖。
+
 ## 行为与边界
 
 - Android Manifest 显式开启 `android:enableOnBackInvokedCallback`。Android 14 及以上、工作区采用底栏布局时，通过 Flutter 的系统返回手势事件驱动工作区的两页横向平移：当前页沿手势方向移出，上一页从另一侧移入，两页边缘相接并保持原尺寸与垂直位置；左右边缘均支持，取消手势回到原位。侧栏布局停用工作区预测动画，确认手势直接执行普通返回。导航栏默认自动，按安全区内可用宽度 600 逻辑像素断点选择；手动固定底栏／侧边栏后，动画跟随所选布局。旧系统、实体返回键及三键导航沿用现有返回入口。

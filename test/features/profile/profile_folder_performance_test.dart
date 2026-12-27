@@ -8,7 +8,7 @@ import 'package:bilisail/features/profile/application/profile_controller.dart';
 import 'package:bilisail/features/profile/domain/profile_repository.dart';
 import 'package:bilisail/features/profile/presentation/profile_screen.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -160,7 +160,10 @@ void main() {
       await mount(tester);
       controller().openFolder(_folder);
       await tester.pumpAndSettle();
-      final wide = tester.getSize(find.byType(VideoCard).first).width;
+      expect(
+        tester.getSize(find.byType(VideoCard).first).width,
+        closeTo(297.6, .01),
+      );
       await mount(
         tester,
         width: 375,
@@ -170,7 +173,7 @@ void main() {
       );
       expect(
         tester.getSize(find.byType(VideoCard).first).width,
-        lessThan(wide),
+        closeTo(343, .01),
       );
       final card = tester.widget<VideoCard>(find.byType(VideoCard).first);
       card.onTap();
@@ -256,6 +259,7 @@ final class _Profile implements ProfileRepository {
     String order = 'pubdate',
     String keyword = '',
     String? folderId,
+    ProfileCollectionId? collection,
     required RequestCancellation cancellation,
   }) async {
     if (section != ProfileSection.folders || folderId == null) {

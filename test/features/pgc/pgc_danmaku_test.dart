@@ -1,3 +1,5 @@
+import '../../support/material_tooltip_finder.dart';
+
 import 'dart:async';
 
 import 'package:bilisail/domain/app_failure.dart';
@@ -12,9 +14,13 @@ import 'package:bilisail/features/pgc/presentation/pgc_danmaku_composer.dart';
 import 'package:bilisail/features/playback/application/playback_session.dart';
 import 'package:bilisail/features/playback/domain/content_playback.dart';
 import 'package:bilisail/features/playback/domain/playback_repository.dart';
+import 'package:bilisail/features/settings/application/settings_controller.dart';
+
+import '../../support/memory_settings_repository.dart';
+
 import 'package:bilisail/shared/ui/app_notice.dart';
 import 'package:bili_player/bili_player.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -27,6 +33,61 @@ const _episode = PgcEpisode(
 const _target = (episodeId: '7', video: VideoId('BV1234567890'), cid: '101');
 
 void main() {
+  test(
+    'member entitlement gates PGC sends and successful echoes keep the effect',
+    () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      expect(
+        await harness.controller.send(
+          'member',
+          mode: 1,
+          color: 0xffffff,
+          colorful: true,
+        ),
+        isFalse,
+      );
+      expect(harness.repository.calls, 0);
+      harness.auth.emit(
+        const AuthState(status: AuthStatus.signedIn, mid: '1', isVip: true),
+      );
+      expect(
+        await harness.controller.send(
+          'member',
+          mode: 4,
+          color: 0x123456,
+          colorful: true,
+        ),
+        isTrue,
+      );
+      expect(harness.repository.colorful, isTrue);
+      expect(harness.session.sentColorful, [true]);
+      expect(harness.session.sent.single.color, 0xffffff);
+    },
+  );
+
+  test(
+    'expired membership during a PGC write cannot echo the previous result',
+    () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      harness.auth.emit(
+        const AuthState(status: AuthStatus.signedIn, mid: '1', isVip: true),
+      );
+      harness.repository.pending = Completer<void>();
+      final sending = harness.controller.send(
+        'member',
+        mode: 1,
+        color: 0xffffff,
+        colorful: true,
+      );
+      harness.auth.emit(const AuthState(status: AuthStatus.signedIn, mid: '1'));
+      harness.repository.pending!.complete();
+      expect(await sending, isFalse);
+      expect(harness.session.sent, isEmpty);
+      expect(harness.repository.calls, 1);
+    },
+  );
   test(
     'writes only after explicit action and fixes target, text and milliseconds',
     () async {
@@ -49,6 +110,9 @@ void main() {
       );
       harness.repository.pending!.complete();
       expect(await sending, true);
+      expect(harness.session.sent, [
+        (id: '9007199254740993', text: '你好 & + %', mode: 5, color: 0x123456),
+      ]);
       expect(harness.state.busy, false);
       expect(harness.state.message, '弹幕已发送');
     },
@@ -101,6 +165,7 @@ void main() {
       expect(harness.state.busy, false);
       harness.repository.pending!.complete();
       expect(await sending, false);
+      expect(harness.session.sent, isEmpty);
       expect(harness.state.message, isNull);
       expect(harness.repository.calls, 1);
     },
@@ -124,22 +189,89 @@ void main() {
     expect(harness.state.message, isNull);
   });
 
-  test('unknown write outcome never retries or claims success', () async {
+  test(
+    'unknown write needs acknowledgement before the next explicit send',
+    () async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      harness.repository.failure = const PgcDanmakuWriteUncertain();
+      expect(
+        await harness.controller.send('maybe sent', mode: 1, color: 0xffffff),
+        false,
+      );
+      expect(harness.state.uncertain, true);
+      expect(harness.state.message, contains('未自动重试'));
+      expect(
+        await harness.controller.send('maybe sent', mode: 1, color: 0xffffff),
+        false,
+      );
+      expect(harness.repository.calls, 1);
+      expect(harness.session.sent, isEmpty);
+      harness.repository.failure = null;
+      harness.controller.acknowledgeUncertain();
+      expect(harness.repository.calls, 1);
+      expect(harness.state.uncertain, false);
+      expect(
+        await harness.controller.send('retry', mode: 1, color: 0xffffff),
+        true,
+      );
+      expect(harness.repository.calls, 2);
+    },
+  );
+
+  testWidgets('PGC style survives composer replacement before sending', (
+    tester,
+  ) async {
     final harness = _Harness();
     addTearDown(harness.dispose);
-    harness.repository.failure = const PgcDanmakuWriteUncertain();
-    expect(
-      await harness.controller.send('maybe sent', mode: 1, color: 0xffffff),
-      false,
+    await _pumpComposer(tester, harness);
+    await tester.tap(findMaterialTooltip('发送弹幕样式'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('底部'));
+    await tester.tap(findMaterialTooltip('蓝色'));
+    await tester.tap(find.text('完成'));
+    await tester.pumpAndSettle();
+    expect(harness.settings.value.danmakuSendStyle, (
+      mode: 4,
+      color: 0x00a1d6,
+      colorful: false,
+    ));
+    await _pumpComposer(
+      tester,
+      harness,
+      composerKey: const ValueKey('fullscreen'),
     );
-    expect(harness.state.uncertain, true);
-    expect(harness.state.message, contains('未自动重试'));
-    expect(
-      await harness.controller.send('maybe sent', mode: 1, color: 0xffffff),
-      false,
-    );
-    expect(harness.repository.calls, 1);
+    await tester.enterText(find.byType(TextField), 'blue bottom');
+    await tester.tap(find.text('发送'));
+    await tester.pumpAndSettle();
+    expect(harness.repository.mode, 4);
+    expect(harness.repository.color, 0x00a1d6);
+    expect(harness.session.sent.single.mode, 4);
+    expect(harness.session.sent.single.color, 0x00a1d6);
   });
+
+  testWidgets(
+    'PGC result check keeps the draft and sends only on a new click',
+    (tester) async {
+      final harness = _Harness();
+      addTearDown(harness.dispose);
+      await _pumpComposer(tester, harness);
+      harness.repository.failure = const PgcDanmakuWriteUncertain();
+      await tester.enterText(find.byType(TextField), '保留草稿');
+      await tester.tap(find.text('发送'));
+      await tester.pumpAndSettle();
+      expect(harness.repository.calls, 1);
+      expect(find.text('保留草稿'), findsOneWidget);
+      harness.repository.failure = null;
+      await tester.tap(find.text('已核对'));
+      await tester.pumpAndSettle();
+      expect(harness.repository.calls, 1);
+      await tester.tap(find.text('发送'));
+      await tester.pumpAndSettle();
+      expect(harness.repository.calls, 2);
+      expect(find.text('弹幕已发送'), findsOneWidget);
+    },
+  );
 
   testWidgets('guest composer requests login without writing', (tester) async {
     final harness = _Harness(signedIn: false);
@@ -203,6 +335,7 @@ Future<void> _pumpComposer(
   _Harness harness, {
   VoidCallback? onLogin,
   double textScale = 1,
+  Key? composerKey,
 }) async {
   await tester.pumpWidget(
     UncontrolledProviderScope(
@@ -214,6 +347,7 @@ Future<void> _pumpComposer(
           child: Scaffold(
             backgroundColor: Colors.black,
             body: PgcDanmakuComposer(
+              key: composerKey,
               episode: _episode,
               onLogin: onLogin ?? () {},
             ),
@@ -233,11 +367,13 @@ final class _Harness {
         authRepositoryProvider.overrideWithValue(auth),
         pgcDanmakuRepositoryProvider.overrideWithValue(repository),
         playbackSessionProvider.overrideWithValue(session),
+        settingsRepositoryProvider.overrideWithValue(settings),
       ],
     );
     container.listen(pgcDanmakuControllerProvider(_target), (_, _) {});
   }
   final repository = _Repository();
+  final settings = MemorySettingsRepository();
   final session = _Session();
   late final _Auth auth;
   late final ProviderContainer container;
@@ -262,16 +398,18 @@ final class _Repository implements PgcDanmakuRepository {
   String? text;
   Duration? position;
   int? mode, color;
+  bool? colorful;
   RequestCancellation? cancellation;
   Completer<void>? pending;
   Object? failure;
   @override
-  Future<void> send(
+  Future<String?> send(
     PgcDanmakuTarget target,
     String text,
     Duration position, {
     required int mode,
     required int color,
+    bool colorful = false,
     required RequestCancellation cancellation,
   }) async {
     calls++;
@@ -280,13 +418,42 @@ final class _Repository implements PgcDanmakuRepository {
     this.position = position;
     this.mode = mode;
     this.color = color;
+    this.colorful = colorful;
     this.cancellation = cancellation;
     if (failure case final error?) throw error;
     await pending?.future;
+    return '9007199254740993';
   }
 }
 
 final class _Session extends ChangeNotifier implements PlaybackSession {
+  @override
+  final danmakuSendStyle =
+      ValueNotifier<({int mode, int color, bool colorful})>((
+        mode: 1,
+        color: 0xffffff,
+        colorful: false,
+      ));
+  @override
+  void setDanmakuSendStyle(({int mode, int color, bool colorful}) style) =>
+      danmakuSendStyle.value = style;
+  final sentColorful = <bool>[];
+  final sent = <({String? id, String text, int mode, int color})>[];
+  @override
+  void showSentDanmaku({
+    required String cid,
+    required int generation,
+    required String text,
+    required Duration position,
+    required int mode,
+    required int color,
+    bool colorful = false,
+    String? id,
+  }) {
+    sentColorful.add(colorful);
+    sent.add((id: id, text: text, mode: mode, color: color));
+  }
+
   @override
   int sourceGeneration = 1;
   @override
@@ -327,6 +494,7 @@ final class _Session extends ChangeNotifier implements PlaybackSession {
   @override
   void dispose() {
     snapshots.dispose();
+    danmakuSendStyle.dispose();
     super.dispose();
   }
 

@@ -1,11 +1,12 @@
 #include "my_application.h"
+#include "linux_media.h"
+#include <gdk/gdkwayland.h>
 
 #include <flutter_linux/flutter_linux.h>
-#ifdef GDK_WINDOWING_X11
-#include <gdk/gdkx.h>
-#endif
 
 #include "flutter/generated_plugin_registrant.h"
+#include "window_geometry.h"
+#include "x11_interface_scale.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
@@ -14,9 +15,87 @@ struct _MyApplication {
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+static void app_icon_error(FlMethodCall* call, const gchar* message) {
+  g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+      fl_method_error_response_new("invalid_icon", message, nullptr));
+  fl_method_call_respond(call, response, nullptr);
+}
+
+static void app_icon_method_call(FlMethodChannel* channel, FlMethodCall* call,
+                                 gpointer user_data) {
+  if (g_strcmp0(fl_method_call_get_name(call), "setIcon") != 0) {
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+        fl_method_not_implemented_response_new());
+    fl_method_call_respond(call, response, nullptr);
+    return;
+  }
+  FlValue* args = fl_method_call_get_args(call);
+  FlValue* bytes = fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+      ? fl_value_lookup_string(args, "image") : nullptr;
+  if (!bytes || fl_value_get_type(bytes) != FL_VALUE_TYPE_UINT8_LIST) {
+    app_icon_error(call, "Invalid application icon.");
+    return;
+  }
+  g_autoptr(GdkPixbufLoader) loader = gdk_pixbuf_loader_new();
+  g_autoptr(GError) error = nullptr;
+  const bool written = gdk_pixbuf_loader_write(loader, fl_value_get_uint8_list(bytes),
+                                               fl_value_get_length(bytes), &error);
+  const bool closed = gdk_pixbuf_loader_close(loader, nullptr);
+  if (!written || !closed) {
+    app_icon_error(call, "Cannot decode the application icon.");
+    return;
+  }
+  GdkPixbuf* icon = gdk_pixbuf_loader_get_pixbuf(loader);
+  if (!icon) {
+    app_icon_error(call, "Empty application icon.");
+    return;
+  }
+  gtk_window_set_icon(GTK_WINDOW(user_data), icon);
+  gtk_window_set_default_icon(icon);
+  fl_method_call_respond_success(call, nullptr, nullptr);
+}
+
+static void live_network_method_call(FlMethodChannel*, FlMethodCall* call, gpointer) {
+  if (g_strcmp0(fl_method_call_get_name(call), "preferOriginal") == 0) {
+    g_autoptr(FlValue) value = fl_value_new_bool(
+        !g_network_monitor_get_network_metered(g_network_monitor_get_default()));
+    fl_method_call_respond_success(call, value, nullptr);
+  } else {
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+    fl_method_call_respond(call, response, nullptr);
+  }
+}
+
 // Called when first Flutter frame received.
 static void first_frame_cb(MyApplication* self, FlView* view) {
   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+}
+
+static void desktop_window_method_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
+  auto* window = GTK_WINDOW(data);
+  const auto* name = fl_method_call_get_name(call);
+  if (g_strcmp0(name, "getInterfaceScale") == 0) {
+    g_autoptr(FlValue) scale = fl_value_new_float(X11InterfaceScale(GTK_WIDGET(window)));
+    fl_method_call_respond_success(call, scale, nullptr);
+    return;
+  }
+  auto* args = fl_method_call_get_args(call);
+  auto* enabled = args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+      ? fl_value_lookup_string(args, "enabled") : nullptr;
+  if (g_strcmp0(name, "setMiniPlayer") != 0) {
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(fl_method_not_implemented_response_new());
+    fl_method_call_respond(call, response, nullptr);
+    return;
+  }
+  if (!enabled || fl_value_get_type(enabled) != FL_VALUE_TYPE_BOOL) {
+    g_autoptr(FlMethodResponse) response = FL_METHOD_RESPONSE(
+        fl_method_error_response_new("invalid_argument", "Expected presentation state.", nullptr));
+    fl_method_call_respond(call, response, nullptr);
+    return;
+  }
+  auto* geometry = static_cast<WindowGeometry*>(g_object_get_data(G_OBJECT(window), "bilisail-window-geometry"));
+  geometry->SetMiniPlayer(fl_value_get_bool(enabled));
+  fl_method_call_respond_success(call, nullptr, nullptr);
 }
 
 // Implements GApplication::activate.
@@ -25,36 +104,32 @@ static void my_application_activate(GApplication* application) {
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
 
-  // Use a header bar when running in GNOME as this is the common style used
-  // by applications and is the setup most users will be using (e.g. Ubuntu
-  // desktop).
-  // If running on X and not using GNOME then just use a traditional title bar
-  // in case the window manager does more exotic layout, e.g. tiling.
-  // If running on Wayland assume the header bar will work (may need changing
-  // if future cases occur).
-  gboolean use_header_bar = TRUE;
-#ifdef GDK_WINDOWING_X11
-  GdkScreen* screen = gtk_window_get_screen(window);
-  if (GDK_IS_X11_SCREEN(screen)) {
-    const gchar* wm_name = gdk_x11_screen_get_window_manager_name(screen);
-    if (g_strcmp0(wm_name, "GNOME Shell") != 0) {
-      use_header_bar = FALSE;
-    }
-  }
-#endif
-  if (use_header_bar) {
-    GtkHeaderBar* header_bar = GTK_HEADER_BAR(gtk_header_bar_new());
-    gtk_widget_show(GTK_WIDGET(header_bar));
-    gtk_header_bar_set_title(header_bar, "BiliSail");
-    gtk_header_bar_set_show_close_button(header_bar, TRUE);
-    gtk_window_set_titlebar(window, GTK_WIDGET(header_bar));
-  } else {
-    gtk_window_set_title(window, "BiliSail");
-  }
+  // A GTK header bar lets window_manager hide just the titlebar on both
+  // X11 and Wayland while GTK continues to handle the resizable frame.
+  // Keep the bar visible until Dart is ready to render the workspace caption.
+  GtkWidget* header_bar = gtk_header_bar_new();
+  gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(header_bar), TRUE);
+  gtk_window_set_titlebar(window, header_bar);
+  gtk_window_set_title(window, "BiliSail");
+  gtk_widget_show(header_bar);
 
   gtk_window_set_default_size(window, 1280, 720);
+  const bool wayland = GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(GTK_WIDGET(window)));
+  if (wayland) {
+    auto* visual = gdk_screen_get_rgba_visual(gtk_widget_get_screen(GTK_WIDGET(window)));
+    if (visual) gtk_widget_set_visual(GTK_WIDGET(window), visual);
+    gtk_widget_set_app_paintable(GTK_WIDGET(window), TRUE);
+    g_autoptr(GtkCssProvider) css = gtk_css_provider_new();
+    gtk_css_provider_load_from_data(css, "window.background { background: transparent; }",
+                                    -1, nullptr);
+    gtk_style_context_add_provider(gtk_widget_get_style_context(GTK_WIDGET(window)),
+                                   GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  }
+  // The destroy signal releases this adapter with its native window.
+  new WindowGeometry(window);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
+  fl_dart_project_set_enable_impeller(project, FALSE);
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
 
@@ -62,7 +137,7 @@ static void my_application_activate(GApplication* application) {
   GdkRGBA background_color;
   // Background defaults to black, override it here if necessary, e.g. #00000000
   // for transparent.
-  gdk_rgba_parse(&background_color, "#000000");
+  gdk_rgba_parse(&background_color, wayland ? "rgba(0,0,0,0)" : "#000000");
   fl_view_set_background_color(view, &background_color);
   gtk_widget_show(GTK_WIDGET(view));
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
@@ -74,6 +149,26 @@ static void my_application_activate(GApplication* application) {
   gtk_widget_realize(GTK_WIDGET(view));
 
   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  register_wayland_hdr(view);
+  g_autoptr(FlStandardMethodCodec) icon_codec = fl_standard_method_codec_new();
+  FlMethodChannel* icon_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "bilisail/app_icon", FL_METHOD_CODEC(icon_codec));
+  fl_method_channel_set_method_call_handler(icon_channel, app_icon_method_call,
+                                           window, nullptr);
+  g_object_set_data_full(G_OBJECT(view), "bilisail-app-icon-channel", icon_channel,
+                         g_object_unref);
+  auto* desktop_channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "bilisail/desktop_window", FL_METHOD_CODEC(icon_codec));
+  fl_method_channel_set_method_call_handler(desktop_channel, desktop_window_method_call, window, nullptr);
+  g_object_set_data_full(G_OBJECT(view), "bilisail-desktop-window-channel", desktop_channel, g_object_unref);
+
+  auto* live_network = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)),
+      "dev.bilisail/live_network", FL_METHOD_CODEC(icon_codec));
+  fl_method_channel_set_method_call_handler(live_network, live_network_method_call, nullptr, nullptr);
+  g_object_set_data_full(G_OBJECT(view), "bilisail-live-network", live_network, g_object_unref);
 
   gtk_widget_grab_focus(GTK_WIDGET(view));
 }

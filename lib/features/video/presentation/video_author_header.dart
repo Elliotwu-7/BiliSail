@@ -1,12 +1,13 @@
 import '../../../domain/user.dart';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../domain/video.dart';
 import '../../../shared/ui/network_avatar.dart';
 import '../../../shared/ui/video_card.dart';
 import '../../../shared/ui/user_follow_button.dart';
+import '../../../shared/ui/workspace_link.dart';
 import '../application/video_author_controller.dart';
 import '../domain/video_author_repository.dart';
 import 'video_staff_panel.dart';
@@ -15,10 +16,16 @@ final class VideoAuthorHeader extends ConsumerWidget {
   const VideoAuthorHeader({
     super.key,
     required this.video,
+    this.compact = false,
+    this.sidebar = false,
     this.onLogin,
     this.onOpenUser,
   });
+  static const compactInlineWidth = 280.0;
+
   final VideoDetail video;
+  final bool compact;
+  final bool sidebar;
   final VoidCallback? onLogin;
   final ValueChanged<UserId>? onOpenUser;
 
@@ -48,11 +55,20 @@ final class VideoAuthorHeader extends ConsumerWidget {
             showMessage: false,
           );
     final userId = UserId.tryParse(video.authorMid) ?? video.summary.authorId;
+    final openAuthor = userId?.isValid == true && onOpenUser != null
+        ? () => onOpenUser!(userId!)
+        : null;
+    final statistics = Text(
+      '${compactCount(author?.followerCount)}粉丝 · '
+      '${compactCount(author?.likeCount)}获赞',
+      style: theme.textTheme.bodySmall,
+    );
+    final identityFit = sidebar ? FlexFit.loose : FlexFit.tight;
     final identity = InkWell(
-      onTap: userId?.isValid == true && onOpenUser != null
-          ? () => onOpenUser!(userId!)
-          : null,
+      onTap: openAuthor,
+      onTertiaryTapUp: WorkspaceLinkScope.middleClick(context, openAuthor),
       child: Row(
+        mainAxisSize: sidebar ? MainAxisSize.min : MainAxisSize.max,
         children: [
           NetworkAvatar(
             url: video.summary.authorAvatarUrl,
@@ -60,7 +76,8 @@ final class VideoAuthorHeader extends ConsumerWidget {
             radius: 21,
           ),
           const SizedBox(width: 10),
-          Expanded(
+          Flexible(
+            fit: identityFit,
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -68,41 +85,46 @@ final class VideoAuthorHeader extends ConsumerWidget {
                   video.summary.author,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: theme.textTheme.titleSmall,
+                  style: theme.textTheme.titleSmall?.copyWith(height: 16 / 14),
                 ),
                 const SizedBox(height: 3),
-                Text(
-                  '${compactCount(author?.followerCount)}粉丝 · '
-                  '${compactCount(author?.likeCount)}获赞',
-                  style: theme.textTheme.bodySmall,
-                ),
+                if (compact)
+                  FittedBox(fit: BoxFit.scaleDown, child: statistics)
+                else
+                  statistics,
               ],
             ),
           ),
         ],
       ),
     );
+    final leadingIdentity = sidebar
+        ? Align(alignment: AlignmentDirectional.centerStart, child: identity)
+        : identity;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         LayoutBuilder(
           builder: (context, constraints) {
             // Large text keeps the statistics legible without squeezing the button.
-            if (button == null) return identity;
-            if (constraints.maxWidth < 300 ||
+            if (button == null) return leadingIdentity;
+            if ((!sidebar &&
+                    constraints.maxWidth <
+                        (compact ? compactInlineWidth : 300)) ||
                 MediaQuery.textScalerOf(context).scale(14) > 20) {
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  identity,
+                  leadingIdentity,
                   const SizedBox(height: 8),
                   Align(alignment: Alignment.centerRight, child: button),
                 ],
               );
             }
             return Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                Expanded(child: identity),
+                Flexible(fit: identityFit, child: identity),
                 const SizedBox(width: 8),
                 button,
               ],

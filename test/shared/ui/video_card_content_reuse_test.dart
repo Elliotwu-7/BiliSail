@@ -2,7 +2,7 @@ import 'package:bilisail/domain/user.dart';
 import 'package:bilisail/domain/video.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
 import 'package:bilisail/shared/ui/video_grid.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 VideoSummary _video(int index, {String? title}) => VideoSummary(
@@ -15,6 +15,78 @@ VideoSummary _video(int index, {String? title}) => VideoSummary(
 );
 
 void main() {
+  testWidgets(
+    'a reused card updates its subtitle and restores the author link',
+    (tester) async {
+      final video = _video(0);
+      final calls = <String>[];
+      Future<void> render(String? subtitle) => tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 180,
+              child: VideoCard(
+                video: video,
+                subtitle: subtitle,
+                onTap: () => calls.add('open'),
+                onOpenUser: (id) => calls.add('author $id'),
+              ),
+            ),
+          ),
+        ),
+      );
+      await render('第1话');
+      expect(find.text('第1话'), findsOneWidget);
+      await render('第2话');
+      expect(find.text('第1话'), findsNothing);
+      await tester.tap(find.text('第2话'));
+      await render(null);
+      expect(find.text('第2话'), findsNothing);
+      await tester.tap(find.text('Author 0'));
+      expect(calls, ['open', 'author 7']);
+    },
+  );
+
+  testWidgets(
+    'same-ID follow changes invalidate cached recommendation content',
+    (tester) async {
+      final followed = ValueNotifier<bool?>(null);
+      addTearDown(followed.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ValueListenableBuilder(
+              valueListenable: followed,
+              builder: (_, value, _) => SizedBox(
+                width: 300,
+                child: VideoCard(
+                  video: VideoSummary(
+                    id: const VideoId('BV1234567890'),
+                    title: '推荐视频',
+                    coverUrl: '',
+                    author: 'UP',
+                    duration: const Duration(minutes: 1),
+                    isFollowed: value,
+                  ),
+                  onTap: () {},
+                  showRecommendationReason: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('已关注'), findsNothing);
+      followed.value = true;
+      await tester.pumpAndSettle();
+      expect(find.text('已关注'), findsOneWidget);
+      followed.value = false;
+      await tester.pumpAndSettle();
+      expect(find.text('已关注'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('content changes and cached undo use current data and actions', (
     tester,
   ) async {

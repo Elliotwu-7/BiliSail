@@ -2,13 +2,44 @@ import '../../support/input_test_app.dart';
 
 import 'package:bilisail/features/settings/domain/shortcut_settings.dart';
 import 'package:bilisail/features/settings/presentation/shortcut_settings_section.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  for (final action in [ShortcutAction.nextTab, ShortcutAction.previousTab]) {
+  testWidgets('boss key is opt-in and appears only on desktop', (tester) async {
+    for (final desktop in [false, true]) {
+      var saved = ShortcutSettings.defaults(desktopShortcuts: desktop);
+      await tester.pumpWidget(
+        InputTestApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: ShortcutSettingsSection(
+                settings: saved,
+                save: (value) async => saved = value,
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(find.text('老板键'), desktop ? findsOneWidget : findsNothing);
+      if (!desktop) continue;
+      final row = find.widgetWithText(ListTile, '老板键');
+      final toggle = find.descendant(of: row, matching: find.byType(Switch));
+      expect(tester.widget<Switch>(toggle).value, isFalse);
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      expect(saved.actionFor('Ctrl+Shift+Q'), ShortcutAction.bossKey);
+    }
+  });
+
+  for (final action in [
+    ShortcutAction.nextTab,
+    ShortcutAction.previousTab,
+    ShortcutAction.toggleSidebar,
+    ShortcutAction.skipSegment,
+  ]) {
     testWidgets(
       'Apple ${action.name} can be recorded and persisted',
       (tester) async {
@@ -27,6 +58,9 @@ void main() {
           ),
         );
         expect(find.textContaining('⌘ Command+W'), findsOneWidget);
+        if (action == ShortcutAction.toggleSidebar) {
+          expect(find.text('⌘ Command+B'), findsOneWidget);
+        }
         await tester.ensureVisible(find.widgetWithText(ListTile, action.label));
         await tester.tap(find.widgetWithText(ListTile, action.label));
         await tester.pumpAndSettle();
@@ -57,9 +91,15 @@ void main() {
     );
   }
   testWidgets('shortcut-only reset preserves Apple defaults', (tester) async {
-    var saved = const ShortcutSettings.defaults(useAppleDefaults: true)
-        .withKeys(ShortcutAction.closeTab, ['Ctrl+Q'])
-        .withKeys(ShortcutAction.nextTab, []);
+    var saved =
+        const ShortcutSettings.defaults(
+              useAppleDefaults: true,
+              desktopShortcuts: true,
+            )
+            .withActionEnabled(ShortcutAction.bossKey, true)
+            .withKeys(ShortcutAction.closeTab, ['Ctrl+Q'])
+            .withKeys(ShortcutAction.toggleSidebar, [])
+            .withKeys(ShortcutAction.nextTab, []);
     await tester.pumpWidget(
       InputTestApp(
         home: Scaffold(
@@ -72,12 +112,16 @@ void main() {
         ),
       ),
     );
+    expect(find.textContaining('与 macOS 注销快捷键相同'), findsOneWidget);
     await tester.ensureVisible(find.text('恢复默认快捷键'));
     await tester.tap(find.text('恢复默认快捷键'));
     await tester.pumpAndSettle();
     expect(saved.actionFor('Meta+W'), ShortcutAction.closeTab);
+    expect(saved.actionFor('Meta+B'), ShortcutAction.toggleSidebar);
     expect(saved.actionFor('Shift+Meta+BracketRight'), ShortcutAction.nextTab);
     expect(saved.actionFor('Ctrl+Q'), isNull);
+    expect(saved.isEnabled(ShortcutAction.bossKey), isFalse);
+    expect(saved.keysFor(ShortcutAction.bossKey), ['Shift+Meta+Q']);
   });
   for (final key in [
     LogicalKeyboardKey.escape,

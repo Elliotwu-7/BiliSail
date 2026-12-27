@@ -1,13 +1,16 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../core/presentation/television_scope.dart';
 import '../../../domain/app_failure.dart';
 import '../../../domain/user.dart';
 import '../../../shared/ui/network_avatar.dart';
 import '../application/account_overview_controller.dart';
 import '../application/auth_controller.dart';
+import 'app_client_label.dart';
+import 'sign_out_confirmation.dart';
 
 class AccountMenu extends ConsumerWidget {
   const AccountMenu({
@@ -37,7 +40,8 @@ class AccountMenu extends ConsumerWidget {
     });
     final auth = ref.watch(authControllerProvider);
     final overview = ref.watch(accountOverviewProvider);
-    final data = overview.value;
+    final data = overview.asData?.value;
+    final tv = TelevisionScope.active(context);
     final unread = ref.watch(accountMessageIndicatorProvider);
     final count = unread.count;
     final id = UserId.tryParse(auth.mid);
@@ -58,6 +62,7 @@ class AccountMenu extends ConsumerWidget {
       bool profile = false,
       Widget? trailing,
     }) => ListTile(
+      autofocus: tv && !embedded && profile,
       minTileHeight: 48,
       contentPadding: const EdgeInsets.symmetric(horizontal: 20),
       leading: Icon(icon, size: 20),
@@ -91,6 +96,7 @@ class AccountMenu extends ConsumerWidget {
                 ),
                 if (!embedded)
                   IconButton(
+                    autofocus: tv && id == null,
                     tooltip: '关闭',
                     onPressed: () => Navigator.pop(context),
                     icon: const Icon(Icons.close),
@@ -136,6 +142,12 @@ class AccountMenu extends ConsumerWidget {
                                 color: theme.colorScheme.primary,
                               ),
                             ),
+                            Text(
+                              auth.clientLabel,
+                              style: theme.textTheme.bodySmall,
+                            ),
+                            if (auth.message case final message?)
+                              Text(message, style: theme.textTheme.bodySmall),
                             if (data?.vipLabel case final label?
                                 when label.isNotEmpty)
                               Padding(
@@ -213,6 +225,8 @@ class AccountMenu extends ConsumerWidget {
                       '/messages',
                       trailing: count > 0
                           ? Badge(label: Text(count > 99 ? '99+' : '$count'))
+                          : unread.dot
+                          ? const Badge()
                           : null,
                     ),
                     if (unread.failed)
@@ -237,6 +251,7 @@ class AccountMenu extends ConsumerWidget {
                       Icons.flag_outlined,
                       '/?channel=live&section=我的关注',
                     ),
+                    item('设置', Icons.settings_outlined, '/settings'),
                     const Divider(height: 12),
                     if (auth.isSignedIn)
                       ListTile(
@@ -246,10 +261,7 @@ class AccountMenu extends ConsumerWidget {
                         ),
                         leading: const Icon(Icons.logout, size: 20),
                         title: const Text('退出登录'),
-                        onTap: () {
-                          if (!embedded) Navigator.pop(context);
-                          ref.read(authControllerProvider.notifier).signOut();
-                        },
+                        onTap: () => confirmSignOut(context, ref),
                       ),
                     const SizedBox(height: 12),
                   ],

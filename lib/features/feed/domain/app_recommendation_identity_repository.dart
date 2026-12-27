@@ -1,3 +1,13 @@
+import '../../../domain/app_client_kind.dart';
+
+typedef AppRecommendationRequestIdentity = ({
+  AppClientKind? clientKind,
+  String buvid,
+  String? accessToken,
+  String? accountMid,
+  int revision,
+});
+
 final class AppRecommendationIdentity {
   const AppRecommendationIdentity({
     this.buvid = '',

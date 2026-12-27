@@ -1,11 +1,19 @@
 """Check staged Linux dependencies and retain their distro license metadata."""
 
 import json
+import hashlib
 import os
 from pathlib import Path, PurePosixPath
 import shutil
 import subprocess
 import sys
+import importlib.util
+
+_webkit_spec = importlib.util.spec_from_file_location(
+    "linux_webview", Path(__file__).with_name("linux-webview.py")
+)
+_webkit = importlib.util.module_from_spec(_webkit_spec)
+_webkit_spec.loader.exec_module(_webkit)
 
 
 def run(*arguments: str, env: dict[str, str] | None = None) -> str:
@@ -78,7 +86,8 @@ def main() -> None:
         raise RuntimeError("The package must include dlopen'ed libmpv.so.2")
     env = dict(os.environ, LC_ALL="C")
     env["LD_LIBRARY_PATH"] = f"{appdir}/usr/bin/lib:{appdir}/usr/lib"
-    for binary in [appdir / "usr/bin/bilisail", *libraries]:
+    processes = _webkit.validate_webkit(appdir)
+    for binary in [appdir / "usr/bin/bilisail", *libraries, *processes]:
         with binary.open("rb") as stream:
             magic = stream.read(4)
         if magic != b"\x7fELF":
@@ -87,7 +96,39 @@ def main() -> None:
         if "not found" in dependencies:
             raise RuntimeError(f"Unresolved dependencies: {binary}\n{dependencies}")
 
-    packages = find_distro_packages(libraries)
+    mpv_source = appdir / "usr/bin/data/licenses/mpv/native_bundles.json"
+    if not mpv_source.is_file():
+        raise RuntimeError("Missing media-kit native bundle catalog")
+    catalog = json.loads(mpv_source.read_text(encoding="utf-8"))
+    source = catalog["bundles"]["linux_x64"]
+    if (source.get("sha256") != "717d510a480baec2e939b6fc619d348a419e51e9b13b55643cff2e833bf367f3" or
+        source.get("url") != "https://github.com/Predidit/libmpv-linux-build/releases/download/20261122/libmpv_x86_64.zip"):
+        raise RuntimeError("Unexpected Linux libmpv bundle")
+    native_libraries = [
+        path for path in libraries if path.name.startswith("libmpv.so")
+    ]
+    native_records = [
+        {
+            "path": str(path.relative_to(appdir)),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }
+        for path in native_libraries
+    ]
+    native_notice = appdir / "usr/share/doc/bilisail/native-mpv.json"
+    native_notice.parent.mkdir(parents=True, exist_ok=True)
+    notices = mpv_source.parent / "linux"
+    revisions = {name: commit for commit, name in (
+        line.split() for line in (notices / "revisions").read_text().splitlines()
+    )}
+    build_hash = (notices / "build.sha256").read_text().split()[0]
+    native_notice.write_text(
+        json.dumps({"baselineArchive": source, "sourceRevisions": revisions,
+                    "buildSha256": build_hash, "libraries": native_records}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    packages = find_distro_packages(
+        [path for path in libraries if not path.name.startswith("libmpv.so")]
+    )
     write_distro_notices(packages, appdir / "usr/share/doc/bilisail/dependencies")
     # Flutter/Linux stores application version data here; reject stale bundles.
     version_file = appdir / "usr/bin/data/flutter_assets/version.json"

@@ -89,29 +89,53 @@ class DistroNoticeTests(unittest.TestCase):
 
 
 class PackageValidationTests(unittest.TestCase):
-    def validate(self, root: Path, dependencies: str = "", version: str = "1.2.1"):
+    def validate(self, root: Path, dependencies: str = "", version: str = "1.2.1",
+                 repository: str = "https://github.com/Predidit/libmpv-linux-build/releases/download/20261122/libmpv_x86_64.zip"):
         binary = root / "usr/bin/bilisail"
         binary.parent.mkdir(parents=True)
         binary.write_bytes(b"\x7fELFtest")
         library = root / "usr/lib/libmpv.so.2"
         library.parent.mkdir(parents=True)
         library.write_bytes(b"\x7fELFtest")
+        webkit = root / validation._webkit.WEBKIT_DIRECTORY
+        for name in validation._webkit.REQUIRED_FILES:
+            helper = webkit / name
+            helper.parent.mkdir(parents=True, exist_ok=True)
+            helper.write_bytes(b"\x7fELFtest")
         metadata = root / "usr/bin/data/flutter_assets/version.json"
         metadata.parent.mkdir(parents=True)
         metadata.write_text(
             json.dumps({"version": version, "build_number": "3"}), encoding="utf-8"
         )
+        source = root / "usr/bin/data/licenses/mpv/native_bundles.json"
+        source.parent.mkdir(parents=True)
+        build = source.parent / "linux"
+        build.mkdir()
+        (build / "revisions").write_text("a" * 40 + " mpv\n")
+        (build / "build.sha256").write_text("b" * 64 + "  libmpv.so.2\n")
+        source.write_text(json.dumps({"bundles": {"linux_x64": {"url": repository, "sha256": "717d510a480baec2e939b6fc619d348a419e51e9b13b55643cff2e833bf367f3"}}}), encoding="utf-8")
         with (
             patch.object(validation.sys, "argv", ["validate", str(root), "1.2.1+3"]),
             patch.object(validation, "run", return_value=dependencies),
-            patch.object(validation, "find_distro_packages", return_value=["libmpv2"]),
+            patch.object(validation, "find_distro_packages", return_value=["libavcodec60"]),
             patch.object(validation, "write_distro_notices"),
         ):
             validation.main()
 
     def test_complete_package_with_matching_version_passes(self):
         with tempfile.TemporaryDirectory() as directory:
-            self.validate(Path(directory))
+            root = Path(directory)
+            self.validate(root)
+            notice = json.loads((root / "usr/share/doc/bilisail/native-mpv.json").read_text(encoding="utf-8"))
+            self.assertEqual(notice["sourceRevisions"]["mpv"], "a" * 40)
+            self.assertEqual(notice["buildSha256"], "b" * 64)
+            self.assertEqual(notice["baselineArchive"]["url"], "https://github.com/Predidit/libmpv-linux-build/releases/download/20261122/libmpv_x86_64.zip")
+            self.assertEqual(len(notice["libraries"]), 1)
+
+    def test_unmaintained_mpv_source_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(RuntimeError, "Unexpected Linux libmpv bundle"):
+                self.validate(Path(directory), repository="https://example.test/mpv")
 
     def test_missing_runtime_dependency_still_fails(self):
         with tempfile.TemporaryDirectory() as directory:

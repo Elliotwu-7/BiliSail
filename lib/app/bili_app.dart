@@ -3,22 +3,29 @@ import 'dart:io';
 import 'dart:ui' show AppExitResponse;
 
 import 'package:bili_player/bili_player.dart';
-import 'package:flutter/material.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:path/path.dart' as path;
 
+import '../core/input/shortcut_dispatcher.dart';
+import '../core/presentation/television_scope.dart';
+import 'android_interface_host.dart';
 import '../shared/ui/app_dialog.dart';
+import '../shared/ui/full_text_tooltip.dart';
+import '../shared/ui/responsive_layout_scope.dart';
+import '../shared/ui/app_transitions.dart';
 import '../core/platform/desktop_window_chrome.dart';
 import '../core/platform/detached_playback_window.dart';
 import '../core/platform/window_service.dart';
+import '../core/platform/windows_media_controls.dart';
 import '../features/auth/application/auth_controller.dart';
 import '../features/downloads/domain/download_models.dart';
 import '../features/downloads/presentation/download_dialog.dart';
 import '../features/auth/presentation/account_button.dart';
 import '../features/feed/application/feed_controller.dart';
 import '../features/feed/application/watch_later_removal_controller.dart';
+import '../features/messages/application/messages_controller.dart';
 import '../features/search/application/search_controller.dart';
 import '../features/video/application/video_controller.dart';
 import '../features/video/application/video_card_controller.dart';
@@ -37,18 +44,26 @@ import '../features/video/application/video_extras_controller.dart';
 import '../features/library/application/library_controller.dart';
 import '../features/playback/presentation/playback_panel.dart';
 import '../features/playback/application/playback_session.dart';
+import '../features/playback/presentation/playback_snapshot_builder.dart';
 import '../features/settings/application/settings_controller.dart';
 import '../features/settings/presentation/app_update_host.dart';
 import '../features/settings/domain/app_settings.dart';
 import '../shared/ui/app_notice.dart';
 import '../shared/ui/video_card_interaction_scope.dart';
+import '../shared/ui/live_card_preview_scope.dart';
+import '../features/live/application/live_card_preview_controller.dart';
 import '../shared/ui/smooth_scroll_behavior.dart';
 import '../core/presentation/app_input_host.dart';
+import '../core/presentation/android_system_ui.dart';
 import '../core/presentation/window_orientation_host.dart';
+import '../features/feed/application/recommendation_reporter.dart';
 import 'shortcut_coordinator.dart';
 import 'image_cache_binding.dart';
+import 'interface_scale.dart';
 import 'dependencies.dart';
+import 'shell.dart' show WorkspacePageNavigation;
 import 'router.dart';
+import 'workspace_navigation.dart';
 import 'theme.dart';
 import 'workspace_playback_window.dart';
 
@@ -56,9 +71,11 @@ class BiliApp extends ConsumerStatefulWidget {
   const BiliApp({
     super.key,
     required this.dependencies,
+    this.automaticInterfaceScale = 1,
     this.videoComposition = const FlutterVideoCompositionAdapter(),
   });
   final AppDependencies dependencies;
+  final double automaticInterfaceScale;
   final VideoCompositionAdapter videoComposition;
   @override
   ConsumerState<BiliApp> createState() => _BiliAppState();
@@ -69,7 +86,7 @@ VideoDetail _episodeDetail(PgcSeason season, PgcEpisode episode) => VideoDetail(
     id: VideoId(episode.bvid ?? ''),
     title: '${season.title} · ${episode.displayTitle}',
     coverUrl: (episode.coverUrl ?? season.coverUrl)?.toString() ?? '',
-    author: season.title,
+    author: season.instructor ?? season.title,
     duration: episode.duration ?? Duration.zero,
   ),
   description: season.description,
@@ -77,6 +94,7 @@ VideoDetail _episodeDetail(PgcSeason season, PgcEpisode episode) => VideoDetail(
   parts: [
     VideoPart(
       cid: episode.cid ?? '',
+      courseEpisodeId: season.course ? episode.episodeId : null,
       page: 1,
       title: episode.displayTitle,
       duration: episode.duration ?? Duration.zero,
@@ -86,11 +104,28 @@ VideoDetail _episodeDetail(PgcSeason season, PgcEpisode episode) => VideoDetail(
 
 class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
   late final GoRouter _router;
-  final _input = ShortcutCoordinator();
+  late final _input = ShortcutCoordinator(onBossKey: _hideForBossKey);
   late final AppLifecycleListener _lifecycle;
-  (AppFontPreference, String, double)? _themeKey;
+  bool _hidingForBossKey = false;
+  (AppFontPreference, String)? _themeKey;
   ThemeData? _lightTheme;
   ThemeData? _darkTheme;
+
+  Future<CommandOutcome> _hideForBossKey() async {
+    final dependencies = widget.dependencies;
+    if (!dependencies.window.hasDesktopWindow) return CommandOutcome.noOp;
+    if (_hidingForBossKey) return CommandOutcome.busy;
+    _hidingForBossKey = true;
+    try {
+      await Future.wait([
+        dependencies.playback.pauseAll(),
+        dependencies.playbackWindow.hideForBossKey(dependencies.window),
+      ]);
+      return CommandOutcome.completed;
+    } finally {
+      _hidingForBossKey = false;
+    }
+  }
 
   @override
   void initState() {
@@ -103,14 +138,38 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
         ..maximumSize = 64
         ..maximumSizeBytes = 16 * 1024 * 1024;
     }
+    if (WindowsMediaControls.isSupported) {
+      // Wait for the saved preference before publishing even the first title.
+      ref.listenManual(
+        settingsControllerProvider.select((s) => s.value?.windowsMediaControls),
+        (_, enabled) => widget.dependencies.playback.setSystemMediaEnabled(
+          enabled ?? false,
+        ),
+        fireImmediately: true,
+      );
+    }
+    // Restore the saved scale before showing a frame at the system default.
+    final binding = WidgetsBinding.instance;
+    binding.deferFirstFrame();
+    unawaited(
+      Future.wait<Object>([
+        ref.read(settingsControllerProvider.future),
+        ref.read(quickSetupStartupProvider.future),
+      ]).then<void>(
+        (_) => binding.allowFirstFrame(),
+        onError: (Object _, StackTrace _) => binding.allowFirstFrame(),
+      ),
+    );
     _router = createBiliRouter(
       onExitRequested: widget.dependencies.close,
       onActivateBrowser: () => unawaited(widget.dependencies.window.activate()),
+      onWindowTitleChanged: widget.dependencies.window.setTitle,
       playbackWindowBuilder: DetachedPlaybackWindow.isSupported
           ? (
               context, {
               required child,
               required playback,
+              required playbackTitle,
               required keepPlaybackMounted,
               required activationToken,
               required onClose,
@@ -118,15 +177,43 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
               required onHome,
               required onError,
             }) => DesktopPlaybackWindow(
+              title: playbackTitle,
               keepPlaybackMounted: keepPlaybackMounted,
               controller: widget.dependencies.playbackWindow,
+              waitForPlaybackRelease:
+                  widget.dependencies.playback.drainReleases,
               activationToken: activationToken,
               onCloseRequested: onClose,
               onError: onError,
+              wrapPlaybackView: (child) => InterfaceScale(child: child),
               playback: playback == null
                   ? null
                   : WorkspacePlaybackWindow(
+                      title: playbackTitle,
                       theme: Theme.of(context),
+                      wheelScrollAnimation: SmoothScrollScope.animationOf(
+                        context,
+                      ),
+                      wheelDampingRatio: SmoothScrollScope.dampingRatioOf(
+                        context,
+                      ),
+                      chromiumScrollCurve:
+                          SmoothScrollScope.maybeOf(context)?.chromiumCurve ??
+                          ChromiumScrollCurve.easeInOut,
+                      wheelScrollDistanceMultiplier:
+                          SmoothScrollScope.maybeOf(context)
+                              ?.distanceMultiplier ??
+                          1,
+                      wheelScrollDurationMultiplier:
+                          SmoothScrollScope.maybeOf(context)
+                              ?.durationMultiplier ??
+                          defaultWheelScrollDurationMultiplier,
+                      responsiveLayout:
+                          (ref.read(settingsControllerProvider).value ??
+                                  ref.read<AppSettings>(
+                                    settingsDefaultsProvider,
+                                  ))
+                              .responsiveLayout,
                       shortcuts:
                           (ref.read(settingsControllerProvider).value ??
                                   ref.read<AppSettings>(
@@ -134,6 +221,7 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
                                   ))
                               .shortcuts,
                       onClose: onClose,
+                      onBossKey: _hideForBossKey,
                       onBack: onBack,
                       onHome: onHome,
                       onActivateBrowser: () =>
@@ -167,6 +255,7 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
             initialSelection: DownloadSelection(
               quality: settings.preferredQuality,
               codec: settings.preferredVideoCodec,
+              output: DownloadOutput.mp4,
             ),
           ),
         );
@@ -179,7 +268,7 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
           return PlaybackPanel(
             detail: VideoDetail(
               summary: task.item.video,
-              description: '',
+              description: task.item.work?.description ?? '',
               parts: [task.item.part],
               aid: task.item.aid,
             ),
@@ -208,11 +297,17 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
           return PlaybackPanel(
             detail: detail,
             part: detail.parts.first,
-            target: PgcPlaybackTarget(
-              episode.episodeId,
-              cid: episode.cid,
-              seasonId: season.id.value,
-            ),
+            target: season.course
+                ? CoursePlaybackTarget(
+                    episode.episodeId,
+                    detail.parts.first.cid,
+                    seasonId: season.seasonId,
+                  )
+                : PgcPlaybackTarget(
+                    episode.episodeId,
+                    cid: episode.cid,
+                    seasonId: season.id.value,
+                  ),
             title: '${season.title} · ${episode.displayTitle}',
             settings: settings,
             danmakuComposerBuilder: (context) => PgcDanmakuComposer(
@@ -233,72 +328,119 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
       ),
       pgcCommentsBuilder: (context, season, episode) => VideoCommentsPanel(
         detail: _episodeDetail(season, episode),
+        target: season.commentTarget(episode),
         onOpenUser: (user) => context.go('/user/${user.value}'),
         onLogin: () => showAppDialog<void>(
           context: context,
           builder: (_) => const AccountDialog(),
         ),
       ),
-      livePlayerBuilder: (context, room) => Consumer(
+      livePlayerBuilder: (context, playbackId, room) => Consumer(
         builder: (context, ref, _) {
+          final requestedId =
+              LiveDanmakuRoomScope.requestedIdOf(context) ?? playbackId;
           final settings =
               ref.watch(settingsControllerProvider).value ??
               ref.read<AppSettings>(settingsDefaultsProvider);
-          final requestedId =
-              LiveDanmakuRoomScope.requestedIdOf(context) ?? room.id;
-          return LivePlayerDanmaku(
-            roomId: requestedId,
-            settings: settings,
-            builder: (context, overlay) => PlaybackPanel(
-              target: LivePlaybackTarget(room.id.value),
-              title: room.title,
-              danmakuComposerBuilder: (context) => LiveDanmakuComposer(
-                roomId: requestedId,
-                playerStyle: true,
-                onLogin: () => showAppDialog<void>(
-                  context: context,
-                  builder: (_) => const AccountDialog(),
-                ),
-              ),
+          return PlaybackSnapshotBuilder(
+            snapshots: ref.watch(playbackSessionProvider).snapshots,
+            select: (snapshot) => snapshot.generation,
+            builder: (context, snapshot) => LivePlayerDanmaku(
+              streamGeneration: snapshot.generation,
+              roomId: requestedId,
               settings: settings,
-              danmakuOverlayBuilder: (_) => overlay,
-              window:
-                  WindowServiceScope.maybeOf(context) ??
-                  widget.dependencies.window,
-              onToggleComments: () => ref
-                  .read(settingsControllerProvider.notifier)
-                  .setDanmakuEnabled(!settings.danmakuEnabled),
+              builder: (context, overlay) => PlaybackPanel(
+                // Both room APIs accept short IDs. Keep the session identity stable
+                // when the independent room metadata supplies its canonical ID.
+                target: LivePlaybackTarget(playbackId.value),
+                title: room?.title ?? '直播间',
+                danmakuComposerBuilder: (context) => LiveDanmakuComposer(
+                  roomId: requestedId,
+                  playerStyle: true,
+                  onLogin: () => showAppDialog<void>(
+                    context: context,
+                    builder: (_) => const AccountDialog(),
+                  ),
+                ),
+                settings: settings,
+                danmakuOverlayBuilder: (_) => overlay,
+                window:
+                    WindowServiceScope.maybeOf(context) ??
+                    widget.dependencies.window,
+                onToggleComments: () => ref
+                    .read(settingsControllerProvider.notifier)
+                    .setDanmakuEnabled(!settings.danmakuEnabled),
+              ),
             ),
           );
         },
       ),
-      liveComposerBuilder: (context, roomId) => LiveDanmakuComposer(
-        roomId: roomId,
-        onLogin: () => showAppDialog<void>(
-          context: context,
-          builder: (_) => const AccountDialog(),
-        ),
-      ),
+      liveComposerBuilder: (context, roomId, {required compact}) =>
+          LiveDanmakuComposer(
+            compact: compact,
+            roomId: roomId,
+            onLogin: () => showAppDialog<void>(
+              context: context,
+              builder: (_) => const AccountDialog(),
+            ),
+          ),
       accountBuilder: (context) => AccountButton(
         onOpenUser: (user) => context.go('/user/${user.value}'),
-        onNavigate: (path) => context.go(path),
+        onNavigate: (path) => context.go(
+          path == '/settings'
+              ? settingsFromLocation(
+                  WorkspacePageNavigation.maybeOf(context)?.location ??
+                      GoRouterState.of(context).uri,
+                )
+              : path,
+        ),
       ),
       actionsBuilder: (context, detail, part) => VideoActionsBar(
-        detail: detail,
         onDownload: () => _downloadVideo(context, detail, part),
-        onLogin: () => showAppDialog<void>(
-          context: context,
-          builder: (_) => const AccountDialog(),
-        ),
       ),
       menuBuilder: (context, detail, part) => VideoActionsBar(
-        detail: detail,
         onDownload: () => _downloadVideo(context, detail, part),
         menuOnly: true,
-        onLogin: () => showAppDialog<void>(
-          context: context,
-          builder: (_) => const AccountDialog(),
-        ),
+        onOpenStory: detail.isInteractive
+            ? null
+            : () {
+                final session = ProviderScope.containerOf(
+                  context,
+                  listen: false,
+                ).read(playbackSessionProvider);
+                final current =
+                    session.detail?.summary.id == detail.summary.id &&
+                    session.part?.cid == part.cid;
+                final page = WorkspacePageNavigation.maybeOf(context);
+                final id = detail.summary.id.value;
+                final original = page?.location ?? Uri(path: '/video/$id');
+                final progress = current
+                    ? session.snapshots.value.position.inMilliseconds.toString()
+                    : null;
+                final origin = original.replace(
+                  queryParameters: {
+                    ...original.queryParameters,
+                    'cid': part.cid,
+                    'start_progress': ?progress,
+                  },
+                );
+                final story = Uri(
+                  path: '/story/$id',
+                  queryParameters: {
+                    'cid': part.cid,
+                    'aid': ?detail.aid,
+                    'start_progress': ?progress,
+                    'returnTo': origin.toString(),
+                    'recommendation':
+                        ?original.queryParameters['recommendation'],
+                  },
+                );
+                if (page != null) {
+                  page.navigate(story);
+                } else {
+                  context.go(story.toString());
+                }
+              },
         onReload: () {
           ref.invalidate(relatedVideosProvider(detail.summary.id));
           final pageContainer = ProviderScope.containerOf(
@@ -308,7 +450,7 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
           pageContainer.invalidate(videoTagsProvider(detail.summary.id));
           final session = pageContainer.read(playbackSessionProvider);
           if (session.detail?.summary.id == detail.summary.id &&
-              session.part?.cid == part.cid) {
+              session.part?.playbackKey == part.playbackKey) {
             unawaited(session.retry());
           }
         },
@@ -348,11 +490,9 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
     );
     _router.routeInformationProvider.addListener(_routeChanged);
     _lifecycle = AppLifecycleListener(
-      onStateChange: (state) {
-        if (state == AppLifecycleState.paused &&
-            widget.dependencies.files.pauseDownloadsInBackground) {
-          unawaited(widget.dependencies.downloads.pauseAll());
-        }
+      onResume: () {
+        unawaited(widget.dependencies.session.checkAppSession());
+        _checkHomeBadge();
       },
       onExitRequested: () async {
         await widget.dependencies.close();
@@ -378,16 +518,26 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
       showDownloadDialog(
         context,
         items: items,
+        collection: detail.collection,
         initialKey: current?.key,
         initialSelection: DownloadSelection(
           quality: settings.preferredQuality,
           codec: settings.preferredVideoCodec,
+          output: DownloadOutput.mp4,
         ),
       ),
     );
   }
 
+  void _checkHomeBadge() {
+    if (_router.routeInformationProvider.value.uri.path == '/' &&
+        ref.exists(homeMessageCountProvider)) {
+      ref.read(homeMessageCountProvider.notifier).check();
+    }
+  }
+
   void _routeChanged() {
+    _checkHomeBadge();
     if (_router.routeInformationProvider.value.uri.path == '/history') {
       ref.invalidate(historyProvider);
     }
@@ -411,6 +561,12 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final startup = ref.watch(quickSetupStartupProvider);
+    final setup = ref.watch(pendingQuickSetupProvider) != null;
+    // Keep consent and source changes observed while a card opens another tab.
+    if (!setup && !startup.isLoading) {
+      ref.listen(recommendationReporterProvider, (_, _) {});
+    }
     ref.listen(authControllerProvider, (previous, next) {
       // Session epoch may change while the visible MID and name stay the same.
       ref.invalidate(watchLaterQueueRegistryProvider);
@@ -433,59 +589,114 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
         ref.invalidate(historyProvider);
       }
     });
+    final loaded = ref.watch(settingsControllerProvider);
+    // Deferring the first frame alone still lets the router start authenticated
+    // feed requests before saved guest preferences have been restored.
+    if (startup.isLoading ||
+        (loaded.isLoading && !loaded.hasValue && !loaded.hasError)) {
+      return const SizedBox.shrink();
+    }
     final settings =
-        ref.watch(settingsControllerProvider).value ??
-        ref.watch<AppSettings>(settingsDefaultsProvider);
+        loaded.value ?? ref.watch<AppSettings>(settingsDefaultsProvider);
     final cardInteractions = ref.watch(videoCardControllerProvider);
+    final liveCardPreviews = ref.watch(liveCardPreviewControllerProvider);
     _input.configure(settings.shortcuts);
+    widget.dependencies.playbackRateMemory.configure(
+      enabled: settings.rememberPlaybackRate,
+    );
     widget.dependencies.playbackVolumeMemory.configure(
       enabled: settings.rememberVolumeGlobally,
       defaultVolume: settings.defaultVolume,
     );
-    final uiScale = Platform.isAndroid ? 1.2 : 1.0;
-    final themeKey = (settings.font, settings.systemFontFamily, uiScale);
+    final themeKey = (settings.font, settings.systemFontFamily);
     if (_themeKey != themeKey || _lightTheme == null || _darkTheme == null) {
       _themeKey = themeKey;
       _lightTheme = BiliTheme.light(
         font: settings.font,
         systemFontFamily: settings.systemFontFamily,
-        uiScale: uiScale,
       );
       _darkTheme = BiliTheme.dark(
         font: settings.font,
         systemFontFamily: settings.systemFontFamily,
-        uiScale: uiScale,
       );
     }
-    return ImageCacheBinding(
+    final app = ImageCacheBinding(
       cache: widget.dependencies.images,
       child: MaterialApp.router(
         title: 'BiliSail',
         debugShowCheckedModeBanner: false,
         scrollBehavior: const SmoothScrollBehavior(),
-        builder: (context, child) => WindowOrientationHost(
-          window: widget.dependencies.window,
-          child: VideoCompositionScope(
-            adapter: widget.videoComposition,
-            child: SmoothScrollScope(
-              dampingRatio: settings.wheelDampingRatio,
-              child: AppInputHost<Object>(
-                dispatcher: _input,
-                routes: _input.routes,
-                onEditingChanged: widget.dependencies.window.setTextInputActive,
-                child: AppUpdateHost(
-                  navigatorKey: _router.routerDelegate.navigatorKey,
-                  child: AppNoticeHost(
-                    child: VideoCardInteractionScope(
-                      interactions: cardInteractions,
-                      onNotice: showAppNotice,
-                      hoverPlaybackEnabled: settings.videoCardHoverPlayback,
-                      child: child ?? const SizedBox.shrink(),
+        builder: (context, child) => AndroidInterfaceHost(
+          device: widget.dependencies.androidDevice,
+          diagnostics: widget.dependencies.coreLog,
+          onEconomyChanged: widget.dependencies.downloads.setEconomyMode,
+          ready: loaded.hasValue && !setup,
+          settings: settings,
+          navigatorKey: _router.routerDelegate.navigatorKey,
+          isRoot: () =>
+              !_input.routes.modal &&
+              !_input.routes.presenting &&
+              _router.routeInformationProvider.value.uri.path == '/',
+          save: (value) => ref
+              .read(settingsControllerProvider.notifier)
+              .setAndroidInterfaceMode(value),
+          child: Builder(
+            builder: (context) {
+              final scope = TelevisionScope.maybeOf(context);
+              final television = scope?.enabled ?? false;
+              return WindowOrientationHost(
+                window: widget.dependencies.window,
+                orientation: settings.orientation,
+                compactPortrait:
+                    !television && scope?.televisionDisplay != true,
+                child: VideoCompositionScope(
+                  adapter: widget.videoComposition,
+                  child: SmoothScrollScope(
+                    animation: settings.wheelScrollAnimation,
+                    dampingRatio: settings.wheelDampingRatio,
+                    chromiumCurve: settings.chromiumScrollCurve,
+                    distanceMultiplier: settings.wheelScrollDistanceMultiplier,
+                    durationMultiplier: settings.wheelScrollDurationMultiplier,
+                    child: AppInputHost<Object>(
+                      dispatcher: _input,
+                      routes: _input.routes,
+                      onEditingChanged:
+                          widget.dependencies.window.setTextInputActive,
+                      child: WindowShortcutTarget(
+                        window: widget.dependencies.window,
+                        child: AppUpdateHost(
+                          enabled: !setup,
+                          activeDialog: () =>
+                              _input.routes.modal ? _input.routes.top : null,
+                          navigatorKey: _router.routerDelegate.navigatorKey,
+                          child: AppNoticeHost(
+                            child: VideoCardInteractionScope(
+                              interactions: cardInteractions,
+                              onNotice: showAppNotice,
+                              hoverPlaybackEnabled:
+                                  !television &&
+                                  settings.videoCardHoverPlayback,
+                              child: LiveCardPreviewScope(
+                                controller: liveCardPreviews,
+                                enabled:
+                                    !television &&
+                                    settings.videoCardHoverPlayback,
+                                child: ResponsiveLayoutScope(
+                                  settings: settings.responsiveLayout,
+                                  child: AndroidSystemUi(
+                                    child: child ?? const SizedBox.shrink(),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            ),
+              );
+            },
           ),
         ),
         locale: const Locale('zh', 'CN'),
@@ -499,6 +710,16 @@ class _BiliAppState extends ConsumerState<BiliApp> with WidgetsBindingObserver {
           AppThemePreference.dark => ThemeMode.dark,
         },
         routerConfig: _router,
+      ),
+    );
+    return InterfaceScale(
+      automaticFactor: widget.automaticInterfaceScale,
+      child: FullTextTooltipScope(
+        enabled: settings.fullTextTooltips,
+        child: AppTransitionScope(
+          enabled: settings.transitionAnimations,
+          child: app,
+        ),
       ),
     );
   }

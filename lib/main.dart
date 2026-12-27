@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:drift/native.dart';
 import 'package:flutter/foundation.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'app/bili_app.dart';
@@ -12,6 +12,7 @@ import 'core/presentation/bili_widgets_binding.dart';
 import 'core/presentation/window_input_focus.dart';
 import 'core/platform/macos_application_window.dart';
 import 'core/storage/app_database.dart';
+import 'core/logging/core_diagnostic_log.dart';
 
 Future<void> main(List<String> arguments) async {
   if (Platform.isMacOS && arguments.contains(ReleaseSmokeRequest.flag)) {
@@ -19,7 +20,9 @@ Future<void> main(List<String> arguments) async {
     stderr.writeln('BILISAIL_RELEASE_STAGE:dart-entry');
   }
   BiliWidgetsBinding.ensureInitialized();
-  WindowInputFocus.instance.initialize();
+  if (Platform.isAndroid) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
   ReleaseSmokeRequest? smoke;
   var smokeHadError = false;
   try {
@@ -27,15 +30,47 @@ Future<void> main(List<String> arguments) async {
   } on FormatException {
     exit(1);
   }
+  WindowInputFocus.instance.initialize(
+    nativeSnapshotTimeout: smoke == null ? null : releaseSmokeFocusTimeout,
+  );
+  final coreLog = smoke == null ? await CoreDiagnosticLog.create() : null;
+  coreLog?.record(CoreDiagnosticEvent.startup);
+  if (smoke == null) {
+    final previousFrameworkError = FlutterError.onError;
+    FlutterError.onError = (details) {
+      coreLog?.record(
+        CoreDiagnosticEvent.frameworkError,
+        error: details.exception,
+        stack: details.stack,
+      );
+      previousFrameworkError?.call(details);
+    };
+    final previousAsyncError = PlatformDispatcher.instance.onError;
+    PlatformDispatcher.instance.onError = (error, stack) {
+      coreLog?.record(
+        CoreDiagnosticEvent.unhandledError,
+        error: error,
+        stack: stack,
+      );
+      return previousAsyncError?.call(error, stack) ?? false;
+    };
+  }
   if (smoke != null) {
     // Do not log exception details, which can include plugin or network data.
-    FlutterError.onError = (_) => smokeHadError = true;
+    FlutterError.onError = (_) {
+      smokeHadError = true;
+      stderr.writeln('BILISAIL_RELEASE_SMOKE_ERROR:framework');
+    };
     PlatformDispatcher.instance.onError = (_, _) {
       smokeHadError = true;
+      stderr.writeln('BILISAIL_RELEASE_SMOKE_ERROR:asynchronous');
       return true;
     };
   }
   LicenseRegistry.addLicense(() async* {
+    yield LicenseEntryWithLineBreaks([
+      'Douyin Sans',
+    ], await rootBundle.loadString('assets/fonts/douyin_sans/OFL.txt'));
     final license = await rootBundle.loadString(
       'assets/fonts/harmonyos_sans/LICENSE.txt',
     );
@@ -43,6 +78,15 @@ Future<void> main(List<String> arguments) async {
     yield LicenseEntryWithLineBreaks([
       'HarmonyOS Sans',
     ], license.replaceAll('\u0000', ''));
+    yield LicenseEntryWithLineBreaks([
+      'Simple Icons (Bilibili)',
+    ], await rootBundle.loadString('assets/branding/bilibili_LICENSE.md'));
+    yield LicenseEntryWithLineBreaks(
+      ['scroll_animator (Chromium)'],
+      await rootBundle.loadString(
+        'assets/licenses/scroll_animator_chromium.txt',
+      ),
+    );
   });
   MacOSApplicationWindow? applicationWindow;
   void smokeStage(String stage) {
@@ -71,12 +115,18 @@ Future<void> main(List<String> arguments) async {
       await stdout.flush();
       exit(0);
     }
+    if (smoke != null) {
+      smokeStage('headless-startup');
+      await MacOSApplicationWindow.prepareHeadlessStartupProbe();
+      smokeStage('headless-hidden');
+    }
     smokeStage('window-create');
     applicationWindow = await MacOSApplicationWindow.create();
     await applicationWindow?.prepare();
     smokeStage('window-ready');
     smokeStage('dependencies');
     final dependencies = await AppDependencies.create(
+      coreLog: coreLog,
       // Smoke launches cannot restore real accounts or modify the user's DB.
       credentials: smoke?.bootstrapCredentials(),
       appRecommendationCredentials: smoke?.recommendationCredentials(),
@@ -85,9 +135,19 @@ Future<void> main(List<String> arguments) async {
           : AppDatabase(NativeDatabase.memory()),
       windowOverride: applicationWindow?.service,
     );
-    final app = dependencies.scope(BiliApp(dependencies: dependencies));
+    final app = dependencies.scope(
+      BiliApp(
+        dependencies: dependencies,
+        automaticInterfaceScale: await dependencies.window
+            .readAutomaticInterfaceScale(),
+      ),
+    );
     smokeStage('dependencies-ready');
+    // Leave the GTK caption available to the startup error screen until the
+    // workspace can supply its own window controls.
+    if (Platform.isLinux) await dependencies.window.useCustomTitleBar();
     present(app);
+    coreLog?.record(CoreDiagnosticEvent.ready);
     if (smoke != null) {
       final mainWindow = applicationWindow;
       if (mainWindow == null) {
@@ -95,7 +155,6 @@ Future<void> main(List<String> arguments) async {
       }
       smokeStage('first-frame-wait');
       await smoke.waitForFirstFrame(
-        activate: mainWindow.service.activate,
         rasterized: () => WidgetsBinding.instance.waitUntilFirstFrameRasterized,
       );
       smokeStage('first-frame');
@@ -115,8 +174,15 @@ Future<void> main(List<String> arguments) async {
       await stdout.flush();
       exit(0);
     }
-  } catch (_) {
+  } catch (error, stack) {
+    coreLog?.record(
+      CoreDiagnosticEvent.bootstrapFailure,
+      error: error,
+      stack: stack,
+    );
+    await coreLog?.flush();
     if (smoke != null) {
+      stderr.writeln(releaseSmokeErrorMarker(error));
       stderr.writeln('BILISAIL_RELEASE_SMOKE_FAILED:${smoke.phase}');
       exit(1);
     }

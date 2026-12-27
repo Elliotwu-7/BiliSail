@@ -37,6 +37,87 @@ void main() {
   });
   VideoActionsState state() =>
       container.read(videoActionsControllerProvider(target));
+  test(
+    'triple adds the acknowledged increment and keeps prior actions',
+    () async {
+      repo.value = const VideoInteraction(liked: true, coins: 1);
+      await controller.refresh();
+      repo.tripleResult = (liked: false, coinsAdded: 1, favorited: true);
+      expect(await controller.triple(limit: 2), isTrue);
+      expect(state().interaction.coins, 2);
+      expect(state().message, '三连成功');
+      expect(await controller.triple(limit: 2), isFalse);
+      expect(repo.writes, 1);
+    },
+  );
+
+  test('triple can complete like and favorite at the coin limit', () async {
+    repo.value = const VideoInteraction(coins: 2);
+    await controller.refresh();
+    repo.tripleResult = (liked: true, coinsAdded: 0, favorited: true);
+    expect(await controller.triple(limit: 2), isTrue);
+    expect(state().interaction.coins, 2);
+    expect(state().message, '三连成功');
+    expect(await controller.triple(limit: 2), isFalse);
+    expect(repo.writes, 1);
+  });
+
+  test(
+    'a partial triple keeps confirmed actions and identifies the missing one',
+    () async {
+      repo.tripleResult = (liked: true, coinsAdded: 0, favorited: true);
+      expect(await controller.triple(limit: 1), isFalse);
+      expect(state().interaction.liked, isTrue);
+      expect(state().interaction.coins, 0);
+      expect(state().interaction.favorited, isTrue);
+      expect(state().message, '投币未完成');
+      expect(state().busy, isFalse);
+      expect(repo.writes, 1);
+      repo.tripleResult = (liked: false, coinsAdded: 1, favorited: false);
+      expect(await controller.triple(limit: 1), isTrue);
+      expect(state().interaction.coins, 1);
+      expect(repo.writes, 2);
+    },
+  );
+
+  test('unknown and inconsistent triples block both coin paths until a successful read', () async {
+    for (final error in [const UnknownWriteOutcome(), null]) {
+      repo.failure = error;
+      final writes = repo.writes;
+      expect(await controller.triple(limit: 1), isFalse);
+      expect(state().uncertain, contains('coin'));
+      expect(state().interaction.hasTriple, isFalse);
+      repo.readFailure = const AppFailure(AppFailureKind.network, '离线');
+      await controller.refresh();
+      expect(await controller.triple(limit: 1), isFalse);
+      expect(await controller.coin(1, limit: 1), isFalse);
+      expect(repo.writes, writes + 1);
+      repo.readFailure = null;
+      await controller.refresh();
+      expect(state().uncertain, isEmpty);
+    }
+  });
+
+  test(
+    'triple is exclusive and a late result cannot change the next account',
+    () async {
+      repo.pending = Completer<void>();
+      final result = controller.triple(limit: 2);
+      expect(await controller.triple(limit: 2), isFalse);
+      expect(await controller.toggleLike(), isFalse);
+      expect(await controller.coin(1, limit: 2), isFalse);
+      expect(await controller.favorite(const [], {'1'}), isFalse);
+      expect(repo.writes, 1);
+      repo.scope = 'user:2';
+      auth.emit(const AuthState(status: AuthStatus.signedIn, mid: '2'));
+      await Future<void>.delayed(Duration.zero);
+      repo.pending!.complete();
+      expect(await result, isFalse);
+      expect(state().interaction.hasTriple, isFalse);
+      expect(state().message, isNull);
+    },
+  );
+
   test('account change rejects late refresh response', () async {
     repo.readPending = Completer<VideoInteraction>();
     final read = controller.refresh();
@@ -70,30 +151,73 @@ void main() {
     },
   );
   test(
-    'unknown result blocks replay until a successful read reconciles',
+    'uncertain coin write requires a successful read before another submission',
     () async {
       repo.failure = const UnknownWriteOutcome();
-      expect(await controller.toggleLike(), false);
-      expect(state().uncertain, contains('like'));
-      expect(await controller.toggleLike(), false);
+      expect(await controller.coin(1, limit: 2), false);
+      expect(state().uncertain, contains('coin'));
+      expect(await controller.triple(limit: 2), isFalse);
+      expect(await controller.coin(1, limit: 2), false);
       expect(repo.writes, 1);
       repo.failure = null;
-      repo.value = const VideoInteraction(liked: true);
+      repo.value = const VideoInteraction(coins: 1);
       await controller.refresh();
-      expect(state().interaction.liked, true);
+      expect(state().interaction.coins, 1);
       expect(state().uncertain, isEmpty);
-      expect(await controller.toggleLike(), true);
+      expect(await controller.coin(1, limit: 2), true);
       expect(repo.writes, 2);
     },
   );
-  test('sending cannot be reconciled by video interaction reads', () async {
+  test(
+    'danmaku retries need explicit acknowledgement and a new send',
+    () async {
+      repo.failure = const UnknownWriteOutcome();
+      expect(
+        await controller.send('8', '测试', Duration.zero, 1, 0xffffff),
+        false,
+      );
+      repo.failure = null;
+      await controller.refresh();
+      expect(state().uncertain, contains('send'));
+      expect(
+        await controller.send('8', '测试', Duration.zero, 1, 0xffffff),
+        false,
+      );
+      expect(repo.writes, 1);
+      controller.acknowledgeDanmaku();
+      expect(state().uncertain, isEmpty);
+      expect(repo.writes, 1);
+      expect(
+        await controller.send('8', '测试', Duration.zero, 1, 0xffffff),
+        true,
+      );
+      expect(repo.writes, 2);
+    },
+  );
+  test('unknown like and favorite writes allow a new user action', () async {
+    for (final write in [
+      controller.toggleLike,
+      () => controller.favorite(const [], {'42'}),
+    ]) {
+      repo.failure = const UnknownWriteOutcome();
+      expect(await write(), false);
+      expect(state().uncertain, isEmpty);
+      repo.failure = null;
+      expect(await write(), true);
+    }
+    expect(repo.writes, 4);
+  });
+  test('watch later allows another click after an unknown outcome', () async {
     repo.failure = const UnknownWriteOutcome();
-    expect(await controller.send('8', '测试', Duration.zero, 1, 0xffffff), false);
-    repo.failure = null;
-    await controller.refresh();
-    expect(state().uncertain, contains('send'));
-    expect(await controller.send('8', '测试', Duration.zero, 1, 0xffffff), false);
+    expect(await controller.watchLater(), false);
+    expect(state().watchLaterAdded, false);
+    expect(state().uncertain, isNot(contains('watchLater')));
     expect(repo.writes, 1);
+
+    repo.failure = null;
+    expect(await controller.watchLater(), true);
+    expect(state().watchLaterAdded, true);
+    expect(repo.writes, 2);
   });
   test('account change rejects late successful write', () async {
     repo.pending = Completer<void>();
@@ -110,6 +234,7 @@ void main() {
     auth.emit(const AuthState());
     await Future<void>.delayed(Duration.zero);
     expect(await controller.watchLater(), false);
+    expect(await controller.triple(limit: 2), false);
     expect(await controller.toggleLike(), false);
     expect(repo.writes, 0);
   });
@@ -153,6 +278,11 @@ final class _Repository implements VideoActionsRepository {
   Object? failure;
   Completer<void>? pending;
   VideoInteraction value = const VideoInteraction();
+  VideoTripleResult tripleResult = (
+    liked: true,
+    coinsAdded: 2,
+    favorited: true,
+  );
   Completer<VideoInteraction>? readPending;
   Object? readFailure;
   @override
@@ -184,11 +314,22 @@ final class _Repository implements VideoActionsRepository {
     RequestCancellation cancellation,
   ) => write();
   @override
+  Future<VideoTripleResult> triple(
+    VideoActionTarget target,
+    RequestCancellation cancellation, {
+    VideoCoinCaptchaSolver? solveCaptcha,
+  }) async {
+    await write();
+    return tripleResult;
+  }
+
+  @override
   Future<void> coin(
     VideoActionTarget target,
     int count,
-    RequestCancellation cancellation,
-  ) => write();
+    RequestCancellation cancellation, {
+    VideoCoinCaptchaSolver? solveCaptcha,
+  }) => write();
   @override
   Future<void> favorite(
     VideoActionTarget target,
@@ -202,13 +343,17 @@ final class _Repository implements VideoActionsRepository {
     RequestCancellation cancellation,
   ) => write();
   @override
-  Future<void> sendDanmaku(
+  Future<String?> sendDanmaku(
     VideoActionTarget target,
     String cid,
     String message,
     Duration position,
     int mode,
     int color,
-    RequestCancellation cancellation,
-  ) => write();
+    RequestCancellation cancellation, {
+    bool colorful = false,
+  }) async {
+    await write();
+    return '9007199254740993';
+  }
 }

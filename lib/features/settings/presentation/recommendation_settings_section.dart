@@ -1,19 +1,22 @@
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../domain/recommendation_settings.dart';
 import '../../../shared/ui/app_dialog.dart';
 import '../../../shared/ui/app_notice.dart';
-import 'app_recommendation_identity_settings.dart';
+import '../../../shared/ui/settings_group.dart';
+import '../../../shared/ui/television_form_field.dart';
 
 final class RecommendationSettingsSection extends StatefulWidget {
   const RecommendationSettingsSection({
     super.key,
     required this.settings,
+    required this.defaultSettings,
     required this.save,
   });
 
   final RecommendationSettings settings;
+  final RecommendationSettings defaultSettings;
   final Future<void> Function(
     RecommendationSettings Function(RecommendationSettings) change,
   )
@@ -60,63 +63,58 @@ final class _RecommendationSettingsSectionState
     String suffix,
     int maximum,
     RecommendationSettings Function(RecommendationSettings, int) change,
-  ) => Padding(
-    key: ValueKey('recommendation-$name'),
-    padding: const EdgeInsets.symmetric(vertical: 12),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(title),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final threshold in {...values, value}.toList()..sort())
-              ChoiceChip(
-                label: Text(threshold == 0 ? '不限' : '$threshold$suffix'),
-                selected: value == threshold,
-                onSelected: (_) =>
-                    _save((current) => change(current, threshold)),
-              ),
-            ActionChip(
-              label: const Text('自定义'),
-              onPressed: () async {
-                final result = await showAppDialog<int>(
-                  context: context,
-                  builder: (_) => _NumberDialog(
-                    title: title,
-                    value: value,
-                    suffix: suffix,
-                    maximum: maximum,
-                  ),
-                );
-                if (mounted && result != null) {
-                  await _save((current) => change(current, result));
-                }
-              },
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
-
-  Future<void> _editKeywords(bool category) async {
-    final words = category
-        ? widget.settings.categoryKeywords
-        : widget.settings.titleKeywords;
-    final result = await showAppDialog<List<String>>(
-      context: context,
-      builder: (_) => _KeywordDialog(category: category, words: words),
-    );
-    if (!mounted || result == null) return;
-    await _save(
-      (current) => category
-          ? current.copyWith(categoryKeywords: result)
-          : current.copyWith(titleKeywords: result),
+  ) {
+    // All valid thresholds are nonnegative, including zero for no limit.
+    const custom = -1;
+    return SettingChoice<int>(
+      key: ValueKey('recommendation-$name'),
+      title: title,
+      value: value,
+      menu: true,
+      choices: {
+        for (final threshold in {...values, value}.toList()..sort())
+          threshold: threshold == 0 ? '不限' : '$threshold$suffix',
+        custom: '自定义',
+      },
+      onChanged: (picked) async {
+        final result = picked == custom
+            ? await showAppDialog<int>(
+                context: context,
+                builder: (_) => _NumberDialog(
+                  title: title,
+                  value: value,
+                  suffix: suffix,
+                  maximum: maximum,
+                ),
+              )
+            : picked;
+        if (mounted && result != null) {
+          await _save((current) => change(current, result));
+        }
+      },
     );
   }
+
+  Widget _keywordFilter(
+    String label,
+    List<String> words,
+    RecommendationSettings Function(RecommendationSettings, List<String>)
+    change, {
+    String emptyText = '未设置',
+  }) => ListTile(
+    contentPadding: EdgeInsets.zero,
+    title: Text('$label过滤'),
+    subtitle: Text(words.isEmpty ? emptyText : words.join('、')),
+    trailing: const Icon(Icons.chevron_right),
+    onTap: () async {
+      final result = await showAppDialog<List<String>>(
+        context: context,
+        builder: (_) => _KeywordDialog(label: label, words: words),
+      );
+      if (!mounted || result == null) return;
+      await _save((current) => change(current, result));
+    },
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -124,120 +122,176 @@ final class _RecommendationSettingsSectionState
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Text('推荐来源'),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          children: [
-            for (final source in RecommendationSource.values)
-              ChoiceChip(
-                label: Text(
-                  source == RecommendationSource.web ? 'Web 推荐' : 'App 推荐',
-                ),
-                selected: s.source == source,
-                onSelected: (_) =>
-                    _save((current) => current.copyWith(source: source)),
-              ),
-          ],
-        ),
-        const Text(
-          'Web 推荐使用当前网页登录；App 推荐可游客浏览，正常登录后自动使用账号推荐。',
-          style: TextStyle(fontSize: 12),
-        ),
-        const AppRecommendationIdentitySettings(),
-        _toggle(
-          '保留首页推荐刷新',
-          '刷新后新内容在前，保留最多 200 条上次内容。',
-          s.keepPrevious,
-          (current, value) => current.copyWith(keepPrevious: value),
-        ),
-        _toggle(
-          '显示上次看到位置提示',
-          '在本次新推荐与保留内容之间显示提示。',
-          s.showPreviousMarker,
-          (current, value) => current.copyWith(showPreviousMarker: value),
-          enabled: s.keepPrevious,
-        ),
-        const Divider(),
-        _threshold(
-          'like-ratio',
-          '最低点赞率',
-          s.minimumLikeRatio,
-          RecommendationSettings.likeRatios,
-          '%',
-          RecommendationSettings.maximumLikeRatio,
-          (current, value) => current.copyWith(minimumLikeRatio: value),
-        ),
-        const Text(
-          '用于推荐、热门、排行、分区及启用过滤的相关视频；未提供点赞数或播放量时不按点赞率过滤。',
-          style: TextStyle(fontSize: 12),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('标题关键词过滤'),
-          subtitle: Text(
-            s.titleKeywords.isEmpty ? '未设置' : s.titleKeywords.join('、'),
+        SettingsGroup('推荐与精选', [
+          SettingChoice<RecommendationSource>(
+            title: '推荐来源',
+            value: s.source,
+            choices: const {
+              RecommendationSource.web: 'Web 推荐',
+              RecommendationSource.app: 'App 推荐',
+              RecommendationSource.desktop: '桌面端 / PC',
+            },
+            onChanged: (source) =>
+                _save((current) => current.copyWith(source: source)),
           ),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _editKeywords(false),
-        ),
-        ListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('分区关键词过滤'),
-          subtitle: Text(
-            s.categoryKeywords.isEmpty
-                ? '未设置；仅过滤提供分区名称的视频'
-                : s.categoryKeywords.join('、'),
+          SettingChoice<int>(
+            key: const ValueKey('recommendation-app-column'),
+            title: 'App 推荐请求列数',
+            value: s.appColumn,
+            choices: {
+              for (final column in appRecommendationColumns) column: '$column',
+            },
+            subtitle: s.source == RecommendationSource.app
+                ? null
+                : '仅 App 推荐可用',
+            onChanged: s.source == RecommendationSource.app
+                ? (column) =>
+                      _save((current) => current.copyWith(appColumn: column))
+                : null,
           ),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: () => _editKeywords(true),
-        ),
-        _threshold(
-          'duration',
-          '最短视频时长',
-          s.minimumDurationSeconds,
-          RecommendationSettings.durations,
-          ' 秒',
-          RecommendationSettings.maximumDurationSeconds,
-          (current, value) => current.copyWith(minimumDurationSeconds: value),
-        ),
-        const Text(
-          '仅用于推荐及启用过滤的相关视频；未知时长不参与过滤。',
-          style: TextStyle(fontSize: 12),
-        ),
-        _threshold(
-          'play-count',
-          '最低播放量',
-          s.minimumPlayCount,
-          RecommendationSettings.playCounts,
-          '',
-          RecommendationSettings.maximumPlayCount,
-          (current, value) => current.copyWith(minimumPlayCount: value),
-        ),
-        _toggle(
-          '已关注 UP 豁免推荐过滤',
-          '首页推荐明确标注已关注的 UP 主时，保留其视频；其他列表仍按规则过滤。',
-          s.exemptFollowed,
-          (current, value) => current.copyWith(exemptFollowed: value),
-        ),
-        _toggle(
-          '过滤器也应用于详情页相关视频',
-          '只影响相关视频列表；搜索、动态、历史、收藏和下载保留原内容。',
-          s.filterRelated,
-          (current, value) => current.copyWith(filterRelated: value),
-        ),
-        const Text(
-          '修改过滤条件立即筛选已加载的视频，无需重新获取。关键词按普通文本匹配，忽略大小写。',
-          style: TextStyle(fontSize: 12),
-        ),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton(
-            onPressed: () =>
-                _save((_) => const RecommendationSettings.defaults()),
-            child: const Text('恢复推荐流默认设置'),
+          SettingChoice<FeaturedSource>(
+            title: '精选视频流来源',
+            value: s.featuredSource,
+            menu: true,
+            choices: const {
+              FeaturedSource.automatic: '跟随平台',
+              FeaturedSource.desktop: '桌面端精选接口',
+              FeaturedSource.mobile: '移动端 Story 接口',
+            },
+            onChanged: (source) =>
+                _save((current) => current.copyWith(featuredSource: source)),
           ),
-        ),
+          _toggle(
+            '首页 Story 卡进入上下滑模式',
+            '在 Android 和 iOS 上，关闭后点击首页 Story 卡会打开普通视频详情。',
+            s.openStoryCardsInFeed,
+            (current, value) => current.copyWith(openStoryCardsInFeed: value),
+          ),
+          _toggle(
+            '上报推荐卡片曝光和点击',
+            '向哔哩哔哩发送首页推荐中实际看到和点击的卡片，用于推荐反馈。',
+            s.reportInteractions,
+            (current, value) => current.copyWith(reportInteractions: value),
+          ),
+        ]),
+        SettingsGroup('使用游客身份获取推荐', [
+          _toggle(
+            '首页推荐',
+            '适用于 Web、App 和桌面端推荐。开启后，已启用的卡片曝光和点击上报也使用游客身份。',
+            s.homeAsGuest,
+            (current, value) => current.copyWith(homeAsGuest: value),
+          ),
+          _toggle(
+            '综合热门',
+            '仅用于综合热门。每周必看、入站必刷和排行榜仍使用当前身份。',
+            s.popularAsGuest,
+            (current, value) => current.copyWith(popularAsGuest: value),
+          ),
+          _toggle(
+            '精选与上下滑',
+            '适用于桌面端精选和移动端 Story。播放和互动仍使用当前账号。',
+            s.featuredAsGuest,
+            (current, value) => current.copyWith(featuredAsGuest: value),
+          ),
+          _toggle(
+            '直播推荐',
+            '仅影响推荐直播，不影响直播分区、我的关注和观看记录。',
+            s.liveAsGuest,
+            (current, value) => current.copyWith(liveAsGuest: value),
+          ),
+        ]),
+        SettingsGroup('刷新', [
+          _toggle(
+            '保留首页推荐刷新',
+            '刷新后新内容在前，保留最多 200 条上次内容。',
+            s.keepPrevious,
+            (current, value) => current.copyWith(keepPrevious: value),
+          ),
+          _toggle(
+            '显示上次看到位置提示',
+            '在本次新推荐与保留内容之间显示提示。',
+            s.showPreviousMarker,
+            (current, value) => current.copyWith(showPreviousMarker: value),
+            enabled: s.keepPrevious,
+          ),
+        ]),
+        SettingsGroup('内容过滤', [
+          _threshold(
+            'like-ratio',
+            '最低点赞率',
+            s.minimumLikeRatio,
+            RecommendationSettings.likeRatios,
+            '%',
+            RecommendationSettings.maximumLikeRatio,
+            (current, value) => current.copyWith(minimumLikeRatio: value),
+          ),
+          const Text(
+            '用于推荐、热门、排行、分区及启用过滤的相关视频；未提供点赞数或播放量时不按点赞率过滤。',
+            style: TextStyle(fontSize: 12),
+          ),
+          _keywordFilter(
+            '标题关键词',
+            s.titleKeywords,
+            (current, words) => current.copyWith(titleKeywords: words),
+          ),
+          _keywordFilter(
+            'UP 主名称关键词',
+            s.uploaderKeywords,
+            (current, words) => current.copyWith(uploaderKeywords: words),
+            emptyText: '黑名单为空。UP 主名称包含任一关键词时隐藏视频。',
+          ),
+          _keywordFilter(
+            '分区关键词',
+            s.categoryKeywords,
+            (current, words) => current.copyWith(categoryKeywords: words),
+            emptyText: '未设置；仅过滤提供分区名称的视频',
+          ),
+          _threshold(
+            'duration',
+            '最短视频时长',
+            s.minimumDurationSeconds,
+            RecommendationSettings.durations,
+            ' 秒',
+            RecommendationSettings.maximumDurationSeconds,
+            (current, value) => current.copyWith(minimumDurationSeconds: value),
+          ),
+          const Text(
+            '仅用于推荐及启用过滤的相关视频；未知时长不参与过滤。',
+            style: TextStyle(fontSize: 12),
+          ),
+          _threshold(
+            'play-count',
+            '最低播放量',
+            s.minimumPlayCount,
+            RecommendationSettings.playCounts,
+            '',
+            RecommendationSettings.maximumPlayCount,
+            (current, value) => current.copyWith(minimumPlayCount: value),
+          ),
+          _toggle(
+            '已关注 UP 豁免推荐过滤',
+            '首页推荐明确标注已关注的 UP 主时，保留其视频；其他列表仍按规则过滤。',
+            s.exemptFollowed,
+            (current, value) => current.copyWith(exemptFollowed: value),
+          ),
+          _toggle(
+            '过滤器也应用于详情页相关视频',
+            '只影响相关视频列表；搜索、动态、历史、收藏和下载保留原内容。',
+            s.filterRelated,
+            (current, value) => current.copyWith(filterRelated: value),
+          ),
+          const Text(
+            '修改过滤条件立即筛选已加载的视频，无需重新获取。关键词按普通文本匹配，忽略大小写。',
+            style: TextStyle(fontSize: 12),
+          ),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              onPressed: () => _save((_) => widget.defaultSettings),
+              child: const Text('恢复推荐流默认设置'),
+            ),
+          ),
+        ]),
       ],
     );
   }
@@ -267,13 +321,16 @@ final class _NumberDialogState extends State<_NumberDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: Text('自定义${widget.title}'),
     content: SizedBox(
       width: 360,
       child: Form(
         key: _form,
-        child: TextFormField(
+        child: adaptiveTextFormField(
+          context,
           key: const ValueKey('recommendation-custom-threshold'),
+          televisionLabel: widget.title,
           controller: _controller,
           autofocus: true,
           keyboardType: TextInputType.number,
@@ -311,8 +368,8 @@ final class _NumberDialogState extends State<_NumberDialog> {
 }
 
 final class _KeywordDialog extends StatefulWidget {
-  const _KeywordDialog({required this.category, required this.words});
-  final bool category;
+  const _KeywordDialog({required this.label, required this.words});
+  final String label;
   final List<String> words;
   @override
   State<_KeywordDialog> createState() => _KeywordDialogState();
@@ -335,13 +392,16 @@ final class _KeywordDialogState extends State<_KeywordDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.category ? '分区关键词过滤' : '标题关键词过滤'),
+    scrollable: true,
+    title: Text('${widget.label}过滤'),
     content: SizedBox(
       width: 440,
       child: Form(
         key: _form,
-        child: TextFormField(
+        child: adaptiveTextFormField(
+          context,
           key: const ValueKey('recommendation-keywords'),
+          televisionLabel: widget.label,
           controller: _controller,
           autofocus: true,
           minLines: 4,

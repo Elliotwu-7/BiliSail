@@ -1,4 +1,5 @@
 import '../api_client.dart';
+import '../mappers/video_access_parser.dart';
 import '../models.dart';
 
 /// One Web history snapshot; progress and duration use seconds on the wire.
@@ -14,19 +15,33 @@ final class ApiWatchHistoryEntry {
     required this.partTitle,
     required this.position,
     required this.watchedAt,
+    this.showTitle,
     this.authorMid,
+    this.access = const ApiVideoAccess(),
     this.authorAvatarUrl,
     this.episodeId,
     this.deletionKey,
+    this.business = 'archive',
+    this.contentId,
+    this.isLive = false,
+    this.courseSeason = false,
   });
   final String bvid, title, author, cid, partTitle;
+  final String? showTitle;
+  final ApiVideoAccess access;
   final Uri? coverUrl, authorAvatarUrl;
   final String? authorMid, episodeId;
   final String? deletionKey;
+  final String business;
+  final String? contentId;
+  final bool isLive;
+  final bool courseSeason;
   final int page;
   final Duration duration, position;
   final DateTime watchedAt;
 }
+
+enum ApiHistoryType { all, archive, live, article }
 
 final class WatchHistoryClient {
   const WatchHistoryClient(this.api);
@@ -34,19 +49,26 @@ final class WatchHistoryClient {
   static const _endpoint = 'watch_history';
 
   Future<ApiPage<ApiWatchHistoryEntry>> load({
+    ApiHistoryType type = ApiHistoryType.all,
+    String keyword = '',
     String? cursor,
     ApiRequestContext? context,
   }) async {
+    final query = keyword.trim();
+    if (query.isNotEmpty) {
+      return _search(query, type: type, cursor: cursor, context: context);
+    }
     final parts = cursor?.split(':');
     if (parts != null &&
         (parts.length != 3 ||
             !_decimal.hasMatch(parts[0]) ||
             !_decimal.hasMatch(parts[1]) ||
-            !RegExp(r'^[a-z_]*$').hasMatch(parts[2]))) {
+            !RegExp(r'^[a-z_-]*$').hasMatch(parts[2]))) {
       throw ArgumentError.value(cursor, 'cursor');
     }
     final data = await api.requestJson(
       Uri.https('api.bilibili.com', '/x/web-interface/history/cursor', {
+        'type': type.name,
         'ps': '20',
         'max': parts?[0] ?? '0',
         'view_at': parts?[1] ?? '0',
@@ -57,24 +79,101 @@ final class WatchHistoryClient {
     );
     final list = data['list'];
     if (list is! List<Object?> || list.length > 20) _protocol();
+    final items = _parseItems(list);
+    if (list.isEmpty) return const ApiPage([], hasMore: false);
+    final next = _map(data['cursor']);
+    final max = _decimalId(next['max']);
+    final viewAt = _decimalId(next['view_at']);
+    final business = next['business'];
+    if (max == null ||
+        viewAt == null ||
+        business is! String ||
+        !RegExp(r'^[a-z_-]*$').hasMatch(business)) {
+      _protocol();
+    }
+    final nextCursor = '$max:$viewAt:$business';
+    final hasMore = max != '0';
+    if (hasMore && nextCursor == cursor) _protocol();
+    return ApiPage(
+      items,
+      hasMore: hasMore,
+      nextCursor: hasMore ? nextCursor : null,
+    );
+  }
+
+  Future<ApiPage<ApiWatchHistoryEntry>> _search(
+    String keyword, {
+    required ApiHistoryType type,
+    String? cursor,
+    ApiRequestContext? context,
+  }) async {
+    final page = cursor == null ? 1 : int.tryParse(cursor);
+    if (page == null || page < 1 || cursor != null && '$page' != cursor) {
+      throw ArgumentError.value(cursor, 'cursor');
+    }
+    final data = await api.requestJson(
+      Uri.https('api.bilibili.com', '/x/web-interface/history/search', {
+        'keyword': keyword,
+        'pn': '$page',
+        'business': type.name,
+      }),
+      'watch_history_search',
+      context: context,
+    );
+    final raw = data['list'];
+    // The search endpoint can return null for an empty result. Bound each
+    // response before mapping; pagination ends on the raw mixed-business list.
+    if (!data.containsKey('list') ||
+        raw != null && (raw is! List<Object?> || raw.length > 100)) {
+      _protocol();
+    }
+    final list = raw as List<Object?>? ?? const [];
+    return ApiPage(
+      _parseItems(list),
+      hasMore: list.isNotEmpty,
+      nextCursor: list.isEmpty ? null : '${page + 1}',
+    );
+  }
+
+  static List<ApiWatchHistoryEntry> _parseItems(List<Object?> list) {
     final items = <ApiWatchHistoryEntry>[];
     for (final raw in list) {
       final item = _map(raw);
       final history = _map(item['history']);
       final business = history['business'];
-      // Live/article histories have their own destinations, outside this page.
-      if (business != 'archive' && business != 'pgc') continue;
+      if (business is! String ||
+          !const {
+            'archive',
+            'pgc',
+            'live',
+            'article',
+            'article-list',
+            'cheese',
+          }.contains(business)) {
+        continue;
+      }
+      final video = business == 'archive' || business == 'pgc';
+      final course = business == 'cheese' ? _courseTarget(item['uri']) : null;
+      final courseEpisode = _id(history['epid']);
+      final contentId = switch (business) {
+        // A collection history row has the collection in oid and the read
+        // article's CV number in cid.
+        'live' || 'article' || 'article-list' => _id(history['oid']),
+        'cheese' => courseEpisode ?? course?.id,
+        _ => null,
+      };
       final bvid = history['bvid'] is String ? history['bvid'] as String : '';
       final episodeId = business == 'pgc' ? _id(history['epid']) : null;
-      if (business == 'pgc' && episodeId == null ||
+      if (!video && contentId == null ||
+          business == 'pgc' && episodeId == null ||
           business == 'archive' &&
               !RegExp(r'^BV[0-9A-Za-z]{10}$').hasMatch(bvid)) {
         _protocol();
       }
       final title = item['title'];
       final timestamp = _integer(item['view_at']);
-      final seconds = _integer(item['duration']);
-      final progress = _integer(item['progress']);
+      final seconds = video ? _integer(item['duration']) : 0;
+      final progress = video ? _integer(item['progress']) : 0;
       if (title is! String ||
           title.trim().isEmpty ||
           timestamp == null ||
@@ -92,8 +191,13 @@ final class WatchHistoryClient {
       items.add(
         ApiWatchHistoryEntry(
           bvid: bvid,
+          access: parseVideoAccess(item),
           title: title,
-          coverUrl: _uri(item['cover']),
+          showTitle: switch (item['show_title']) {
+            final String text when text.trim().isNotEmpty => text.trim(),
+            _ => null,
+          },
+          coverUrl: _uri(item['cover']) ?? _firstCover(item['covers']),
           author: item['author_name'] is String
               ? item['author_name'] as String
               : '',
@@ -112,32 +216,23 @@ final class WatchHistoryClient {
           ),
           episodeId: episodeId,
           deletionKey: kid == null ? null : '${business}_$kid',
+          business: business,
+          contentId: contentId,
+          isLive: _integer(item['live_status']) == 1,
+          courseSeason:
+              business == 'cheese' &&
+              courseEpisode == null &&
+              course?.season == true,
         ),
       );
     }
-    if (list.isEmpty) return const ApiPage([], hasMore: false);
-    final next = _map(data['cursor']);
-    final max = _decimalId(next['max']);
-    final viewAt = _decimalId(next['view_at']);
-    final business = next['business'];
-    if (max == null ||
-        viewAt == null ||
-        business is! String ||
-        !RegExp(r'^[a-z_]*$').hasMatch(business)) {
-      _protocol();
-    }
-    final nextCursor = '$max:$viewAt:$business';
-    final hasMore = max != '0';
-    if (hasMore && nextCursor == cursor) _protocol();
-    return ApiPage(
-      List.unmodifiable(items),
-      hasMore: hasMore,
-      nextCursor: hasMore ? nextCursor : null,
-    );
+    return List.unmodifiable(items);
   }
 
   Future<void> delete(String deletionKey, {ApiRequestContext? context}) async {
-    if (!RegExp(r'^(archive|pgc)_[1-9][0-9]*$').hasMatch(deletionKey)) {
+    if (!RegExp(
+      r'^(archive|pgc|live|article|article-list|cheese)_[1-9][0-9]*$',
+    ).hasMatch(deletionKey)) {
       throw ArgumentError.value(deletionKey, 'deletionKey');
     }
     await api.submitForm('/x/v2/history/delete', 'watch_history_delete', {
@@ -153,6 +248,21 @@ final class WatchHistoryClient {
   }
 
   static final _decimal = RegExp(r'^(0|[1-9][0-9]*)$');
+  static Uri? _firstCover(Object? value) =>
+      value is List<Object?> && value.isNotEmpty ? _uri(value.first) : null;
+
+  static ({String id, bool season})? _courseTarget(Object? value) {
+    if (value is! String) return null;
+    final uri = Uri.tryParse(value);
+    if (uri == null) return null;
+    // Only the content identity is retained; no remote URL or query is opened.
+    final match = RegExp(
+      r'(?:^|/)(ep|ss)([1-9][0-9]*)(?:/|$)',
+    ).firstMatch(uri.path);
+    final id = match?.group(2);
+    return id == null ? null : (id: id, season: match?.group(1) == 'ss');
+  }
+
   static String? _decimalId(Object? value) {
     final text = value is String
         ? value

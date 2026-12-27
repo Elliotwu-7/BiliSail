@@ -1,8 +1,41 @@
 import '../features/feed/domain/home_channel.dart';
+import 'workspace_tabs.dart';
+
+/// Native window and task names are independent of the short tab labels.
+String workspaceWindowTitle(WorkspaceTab tab) {
+  final label = switch (tab) {
+    _ when tab.isPlayback || tab.isFeatured =>
+      tab.mediaTitle ?? (tab.isVideo || tab.isPgc ? tab.playbackTitle : null),
+    _ when tab.isBrowse =>
+      _channels[tab.location.queryParameters['channel']]?.label ?? tab.title,
+    _ => workspacePageHeading(tab),
+  };
+  final name = label?.replaceAll(_lineBreaks, ' ').trim();
+  return name == null || name.isEmpty ? 'BiliSail' : '$name - BiliSail';
+}
+
+final _lineBreaks = RegExp(r'[\x00-\x1f\x7f\u2028\u2029]+');
+final _channels = HomeChannel.values.asNameMap();
+
+String workspacePageHeading(WorkspaceTab tab) => switch (tab) {
+  _ when tab.isProfile => '个人空间',
+  _ when tab.isTopic => '话题',
+  _ when tab.isArticle => '专栏',
+  _ when tab.isArticleCollection => '文集',
+  _ => tab.title,
+};
+
+String workspaceMediaTitle(String title, [String? part]) {
+  final name = title.trim();
+  final suffix = part?.trim() ?? '';
+  if (name.isEmpty) return suffix;
+  return suffix.isEmpty || suffix == name ? name : '$name · $suffix';
+}
 
 /// Product navigation groups are independent of the retained feed pages.
 enum WorkspaceSection {
   home('首页'),
+  featured('精选'),
   dynamic('动态'),
   live('直播'),
   mine('我的'),
@@ -15,6 +48,7 @@ enum WorkspaceSection {
 }
 
 WorkspaceSection sectionForLocation(Uri location, {required bool compact}) {
+  if (location.path == '/featured') return WorkspaceSection.featured;
   if (location.path == '/settings') return WorkspaceSection.settings;
   if (location.path == '/messages') return WorkspaceSection.messages;
   if (location.path == '/downloads') return WorkspaceSection.downloads;
@@ -45,6 +79,7 @@ List<HomeChannel> channelsForSection(
   WorkspaceSection.dynamic => [HomeChannel.dynamic, HomeChannel.videoDynamic],
   WorkspaceSection.live => [HomeChannel.live],
   WorkspaceSection.mine => [HomeChannel.watchLater, HomeChannel.favorites],
+  WorkspaceSection.featured ||
   WorkspaceSection.messages ||
   WorkspaceSection.downloads ||
   WorkspaceSection.settings => [],
@@ -73,3 +108,8 @@ bool shouldAnimateChannelSelection(
   );
   return section(from) == section(to);
 }
+
+String settingsFromLocation(Uri source) => Uri(
+  path: '/settings',
+  queryParameters: {'returnTo': source.toString()},
+).toString();

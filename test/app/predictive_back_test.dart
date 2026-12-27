@@ -7,7 +7,7 @@ import 'package:bilisail/core/presentation/predictive_back_region.dart';
 import 'package:bilisail/core/presentation/workspace_activity.dart';
 import 'package:bilisail/features/settings/domain/app_settings.dart';
 import 'package:bilisail/shared/ui/app_dialog.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -24,6 +24,81 @@ void main() {
     addTearDown(view.resetDevicePixelRatio);
     addTearDown(view.resetPhysicalSize);
   });
+
+  for (final mode in WorkspaceNavigationMode.values) {
+    for (final edge in SwipeEdge.values) {
+      testWidgets(
+        'predictive Back setting disables preview but preserves Back in $mode from $edge',
+        (tester) async {
+          final enabled = ValueNotifier(false);
+          addTearDown(enabled.dispose);
+          final router = _router(
+            mode: mode,
+            predictiveBackEnabled: enabled,
+            builder: (_, tab) => _PageProbe(tab: tab, disposed: []),
+          );
+          addTearDown(router.dispose);
+          await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+          await tester.pumpAndSettle();
+          router.go('/video/A');
+          await tester.pumpAndSettle();
+          final video = find.byKey(const ValueKey('page-surface-/video/A'));
+          final element = tester.element(video);
+          final bounds = tester.getRect(video);
+          expect(
+            await systemBackGesture(tester, 'startBackGesture', edge: edge),
+            isFalse,
+          );
+          await systemBackGesture(
+            tester,
+            'updateBackGestureProgress',
+            progress: .5,
+            edge: edge,
+          );
+          await tester.pump();
+          expect(tester.getRect(video), bounds);
+          expect(find.byKey(const ValueKey('page-surface-/')), findsNothing);
+          await systemBackGesture(tester, 'cancelBackGesture');
+          await tester.pumpAndSettle();
+          expect(router.routeInformationProvider.value.uri.path, '/video/A');
+          enabled.value = true;
+          await tester.pumpAndSettle();
+          expect(tester.element(video), same(element));
+          expect(
+            await systemBackGesture(tester, 'startBackGesture', edge: edge),
+            isTrue,
+          );
+          await systemBackGesture(
+            tester,
+            'updateBackGestureProgress',
+            progress: .5,
+            edge: edge,
+          );
+          await tester.pump();
+          expect(tester.getRect(video), isNot(bounds));
+          // Disable during a preview: discard it and any late confirmation.
+          enabled.value = false;
+          await tester.pumpAndSettle();
+          expect(tester.getRect(video), bounds);
+          await systemBackGesture(tester, 'commitBackGesture');
+          await tester.pumpAndSettle();
+          expect(router.routeInformationProvider.value.uri.path, '/video/A');
+          expect(tester.element(video), same(element));
+          // A fresh system gesture still returns through the ordinary path.
+          expect(
+            await systemBackGesture(tester, 'startBackGesture', edge: edge),
+            isFalse,
+          );
+          await systemBackGesture(tester, 'commitBackGesture');
+          await tester.pumpAndSettle();
+          expect(router.routeInformationProvider.value.uri.path, '/');
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox());
+        },
+        variant: TargetPlatformVariant.only(TargetPlatform.android),
+      );
+    }
+  }
 
   for (final mode in WorkspaceNavigationMode.values) {
     for (final target in ['/video/A', '/user/42']) {
@@ -318,17 +393,18 @@ void main() {
     ) async {
       final cleanup = Completer<void>();
       var cleanupCalls = 0;
-      var nativePops = 0;
+      var finishedTasks = 0;
+      const exitChannel = MethodChannel('bilisail/application_exit');
       tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-        SystemChannels.platform,
+        exitChannel,
         (call) async {
-          if (call.method == 'SystemNavigator.pop') nativePops++;
+          if (call.method == 'finishTask') finishedTasks++;
           return null;
         },
       );
       addTearDown(
         () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-          SystemChannels.platform,
+          exitChannel,
           null,
         ),
       );
@@ -347,7 +423,7 @@ void main() {
       await tester.tap(find.text('取消'));
       await tester.pumpAndSettle();
       expect(cleanupCalls, 0);
-      expect(nativePops, 0);
+      expect(finishedTasks, 0);
 
       if (mode == WorkspaceNavigationMode.dualTabs) {
         router.go('/video/A');
@@ -362,14 +438,14 @@ void main() {
       await tester.tap(find.text('退出'));
       await tester.pumpAndSettle();
       expect(cleanupCalls, 1);
-      expect(nativePops, 0);
+      expect(finishedTasks, 0);
       await tester.binding.handlePopRoute();
       await tester.pumpAndSettle();
       expect(find.text('退出哔帆？'), findsNothing);
       expect(cleanupCalls, 1);
       cleanup.complete();
       await tester.pumpAndSettle();
-      expect(nativePops, 1);
+      expect(finishedTasks, 1);
       expect(tester.takeException(), isNull);
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
@@ -443,10 +519,7 @@ void main() {
           await tester.pumpAndSettle();
           expect(router.routeInformationProvider.value.uri.path, '/');
           expect(find.text('page /'), findsOneWidget);
-          expect(
-            disposed,
-            mode != WorkspaceNavigationMode.multipleTabs ? ['tab-1'] : isEmpty,
-          );
+          expect(disposed, ['tab-1']);
           expect(find.text('退出哔帆？'), findsNothing);
           expect(tester.takeException(), isNull);
           await tester.pumpWidget(const SizedBox.shrink());
@@ -498,6 +571,62 @@ void main() {
     },
     variant: TargetPlatformVariant.only(TargetPlatform.android),
   );
+
+  testWidgets('multi-tab Back previews the adjacent tab after a revisit', (
+    tester,
+  ) async {
+    final router = _router(mode: WorkspaceNavigationMode.multipleTabs);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+    for (final path in ['/history', '/video/A', '/user/42', '/video/A']) {
+      router.go(path);
+      await tester.pumpAndSettle();
+    }
+    final video = tester.element(find.text('page /video/A'));
+    final profile = tester.element(
+      find.text('page /user/42', skipOffstage: false),
+    );
+    expect(await systemBackGesture(tester, 'startBackGesture'), isTrue);
+    await tester.pump();
+    final history = tester.element(find.text('page /history'));
+    expect(WorkspaceActivity.isActive(history), isFalse);
+    expect(find.text('page /user/42'), findsNothing);
+    await systemBackGesture(tester, 'commitBackGesture');
+    await tester.pumpAndSettle();
+    expect(video.mounted, isFalse);
+    expect(tester.element(find.text('page /history')), same(history));
+    expect(profile.mounted, isTrue);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('bottom root Back does not preview an earlier detail tab', (
+    tester,
+  ) async {
+    final router = _router(mode: WorkspaceNavigationMode.multipleTabs);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+    await tester.pumpAndSettle();
+    router.go('/user/42');
+    await tester.pumpAndSettle();
+    router.go('/history');
+    await tester.pumpAndSettle();
+    final history = find.text('page /history', skipOffstage: false);
+    final retained = tester.element(history);
+    await tester.tap(find.byKey(const ValueKey('workspace-bottom-mine')));
+    await tester.pumpAndSettle();
+    expect(router.routeInformationProvider.value.uri.path, '/me');
+
+    expect(await systemBackGesture(tester, 'startBackGesture'), isFalse);
+    await systemBackGesture(tester, 'commitBackGesture');
+    await tester.pumpAndSettle();
+    expect(router.routeInformationProvider.value.uri.path, '/');
+    expect(find.text('退出哔帆？'), findsNothing);
+    expect(tester.element(history), same(retained));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(find.text('退出哔帆？'), findsOneWidget);
+    expect(tester.element(history), same(retained));
+    await tester.pumpWidget(const SizedBox.shrink());
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
 
   testWidgets('root exit, page-local Back and modals retain their priority', (
     tester,
@@ -604,6 +733,100 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     }, variant: TargetPlatformVariant.only(TargetPlatform.android));
   }
+
+  for (final mode in WorkspaceNavigationMode.values) {
+    for (final path in ['/video/A', '/pgc/1', '/live/1', '/offline/1']) {
+      for (final duringCompletion in [false, true]) {
+        testWidgets('unchanged window metrics preserve $path Back in $mode '
+            'duringCompletion=$duringCompletion', (tester) async {
+          tester.view.padding = const FakeViewPadding(top: 24);
+          tester.view.viewPadding = const FakeViewPadding(top: 24);
+          addTearDown(tester.view.resetPadding);
+          addTearDown(tester.view.resetViewPadding);
+          final router = _router(mode: mode);
+          addTearDown(router.dispose);
+          await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+          await tester.pumpAndSettle();
+          final home = tester.element(find.text('page /'));
+          router.go(path);
+          await tester.pumpAndSettle();
+          final page = find.text('page $path');
+          final element = tester.element(page);
+          expect(tester.getTopLeft(page).dy, greaterThanOrEqualTo(24));
+          final edge = duringCompletion ? SwipeEdge.right : SwipeEdge.left;
+          expect(
+            await systemBackGesture(tester, 'startBackGesture', edge: edge),
+            isTrue,
+          );
+          await systemBackGesture(
+            tester,
+            'updateBackGestureProgress',
+            progress: 0.5,
+            edge: edge,
+          );
+          await tester.pump();
+          final previewBounds = tester.getRect(page);
+          if (duringCompletion) {
+            await systemBackGesture(tester, 'commitBackGesture');
+            await tester.pump(const Duration(milliseconds: 40));
+          }
+          // Android can re-publish identical metrics after applying the
+          // different system bar styles of the player and the previewed home.
+          tester.binding.handleMetricsChanged();
+          await tester.pump();
+          if (!duringCompletion) {
+            expect(tester.getRect(page), previewBounds);
+            await systemBackGesture(tester, 'cancelBackGesture');
+            await tester.pumpAndSettle();
+            expect(router.routeInformationProvider.value.uri.path, path);
+            expect(tester.element(page), same(element));
+            await systemBackGesture(tester, 'startBackGesture', edge: edge);
+            await tester.pump();
+            tester.binding.handleMetricsChanged();
+            await systemBackGesture(tester, 'commitBackGesture');
+          }
+          await tester.pumpAndSettle();
+          expect(router.routeInformationProvider.value.uri.path, '/');
+          expect(tester.element(find.text('page /')), same(home));
+          expect(tester.takeException(), isNull);
+          await tester.pumpWidget(const SizedBox.shrink());
+        }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+      }
+    }
+  }
+
+  for (final metric in ['viewport', 'density', 'padding', 'viewPadding']) {
+    testWidgets('changed $metric invalidates a playback Back gesture', (
+      tester,
+    ) async {
+      final router = _router(mode: WorkspaceNavigationMode.singlePage);
+      addTearDown(router.dispose);
+      await tester.pumpWidget(InputTestApp.router(routerConfig: router));
+      await tester.pumpAndSettle();
+      router.go('/video/A');
+      await tester.pumpAndSettle();
+      expect(await systemBackGesture(tester, 'startBackGesture'), isTrue);
+      await tester.pump();
+      switch (metric) {
+        case 'viewport':
+          tester.view.physicalSize = const Size(390, 800);
+        case 'density':
+          tester.view.devicePixelRatio = 1.25;
+        case 'padding':
+          tester.view.padding = const FakeViewPadding(top: 24);
+          addTearDown(tester.view.resetPadding);
+        case 'viewPadding':
+          tester.view.viewPadding = const FakeViewPadding(top: 24);
+          addTearDown(tester.view.resetViewPadding);
+      }
+      await tester.pumpAndSettle();
+      await systemBackGesture(tester, 'commitBackGesture');
+      await tester.pumpAndSettle();
+      expect(router.routeInformationProvider.value.uri.path, '/video/A');
+      expect(tester.takeException(), isNull);
+      await tester.pumpWidget(const SizedBox.shrink());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+  }
   testWidgets('reduced animation keeps geometry and commits Back', (
     tester,
   ) async {
@@ -650,6 +873,7 @@ void main() {
 
 GoRouter _router({
   WorkspaceNavigationMode mode = WorkspaceNavigationMode.dualTabs,
+  ValueNotifier<bool>? predictiveBackEnabled,
   WorkspacePageBuilder? builder,
   Future<void> Function()? onExitRequested,
   WidgetBuilder? accountBuilder,
@@ -658,13 +882,17 @@ GoRouter _router({
   routes: [
     ShellRoute(
       observers: [],
-      builder: (context, state, child) => BiliAppShell(
-        location: state.uri.toString(),
-        navigationMode: mode,
-        onExitRequested: onExitRequested,
-        accountBuilder: accountBuilder,
-        pageBuilder: builder ?? (_, tab) => Text('page ${tab.location.path}'),
-        child: child,
+      builder: (context, state, child) => AnimatedBuilder(
+        animation: predictiveBackEnabled ?? const AlwaysStoppedAnimation(true),
+        builder: (context, _) => BiliAppShell(
+          location: state.uri.toString(),
+          navigationMode: mode,
+          predictiveBackEnabled: predictiveBackEnabled?.value ?? true,
+          onExitRequested: onExitRequested,
+          accountBuilder: accountBuilder,
+          pageBuilder: builder ?? (_, tab) => Text('page ${tab.location.path}'),
+          child: child,
+        ),
       ),
       routes: [
         for (final path in [
@@ -673,6 +901,9 @@ GoRouter _router({
           '/history',
           '/user/:mid',
           '/video/:bvid',
+          '/pgc/:id',
+          '/live/:id',
+          '/offline/:id',
         ])
           GoRoute(path: path, builder: (_, _) => const SizedBox.shrink()),
       ],

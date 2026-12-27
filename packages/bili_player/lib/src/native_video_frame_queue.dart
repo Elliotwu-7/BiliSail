@@ -3,10 +3,9 @@ import 'dart:async';
 import 'native_readiness.dart';
 
 /// Constructor overrides take priority over the build flag and platform default.
-/// An absent or invalid build flag uses Android arm64-on / other-platforms-off.
+/// An absent or invalid build flag keeps mpv's decoder queue defaults.
 bool resolveVideoFrameQueueEnabled({
   required bool isAndroid,
-  bool isAndroidX64 = false,
   bool? enabledOverride,
   String buildOverride = const String.fromEnvironment(
     'BILISAIL_VIDEO_FRAME_QUEUE',
@@ -16,9 +15,7 @@ bool resolveVideoFrameQueueEnabled({
     switch (buildOverride) {
       'true' => true,
       'false' => false,
-      // The x86_64 vehicle path uses software decoding and gpu-next. Keep the
-      // experimental queue opt-in there until its frame timing is validated.
-      _ => isAndroid && !isAndroidX64,
+      _ => false,
     };
 
 /// Configured before loadfile creates the video decoder.

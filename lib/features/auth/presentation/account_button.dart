@@ -1,6 +1,8 @@
+import '../../../core/presentation/motion_preferences.dart';
+
 import '../../../domain/user.dart';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../shared/ui/app_dialog.dart';
@@ -27,8 +29,8 @@ class AccountButton extends ConsumerWidget {
     return IconButton(
       tooltip: auth.isSignedIn ? '我的账号' : '登录',
       icon: Badge(
-        isLabelVisible: count > 0,
-        label: Text(count > 99 ? '99+' : '$count'),
+        isLabelVisible: count > 0 || indicator.dot,
+        label: count == 0 ? null : Text(count > 99 ? '99+' : '$count'),
         child: NetworkAvatar(
           url: auth.avatarUrl,
           name: auth.userName ?? '',
@@ -44,7 +46,7 @@ class AccountButton extends ConsumerWidget {
             barrierLabel: MaterialLocalizations.of(context)
                 .modalBarrierDismissLabel,
             barrierColor: Colors.black38,
-            transitionDuration: MediaQuery.disableAnimationsOf(context)
+            transitionDuration: shouldReduceMotion(context)
                 ? Duration.zero
                 : const Duration(milliseconds: 280),
             pageBuilder: (_, _, _) =>
@@ -67,7 +69,12 @@ class AccountButton extends ConsumerWidget {
         }
         showAppDialog<void>(
           context: context,
-          builder: (_) => AccountDialog(onOpenUser: onOpenUser),
+          builder: (_) => AccountDialog(
+            onOpenUser: onOpenUser,
+            onSettings: onNavigate == null
+                ? null
+                : () => onNavigate!('/settings'),
+          ),
         );
       },
     );

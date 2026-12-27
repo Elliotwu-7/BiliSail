@@ -1,3 +1,5 @@
+import '../../support/material_tooltip_finder.dart';
+
 import 'dart:async';
 
 import 'package:bili_danmaku/bili_danmaku.dart';
@@ -17,7 +19,7 @@ import 'package:bilisail/features/playback/domain/content_playback.dart';
 import 'package:bilisail/features/playback/domain/playback_repository.dart';
 import 'package:bilisail/features/playback/presentation/playback_panel.dart';
 import 'package:bilisail/features/settings/domain/app_settings.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -49,6 +51,7 @@ void main() {
   Future<void> show(
     WidgetTester tester, {
     bool active = true,
+    int streamGeneration = 0,
     double topMargin = 0,
     AppSettings? settings,
   }) async {
@@ -66,6 +69,7 @@ void main() {
                     width: 600,
                     height: 240,
                     child: LivePlayerDanmaku(
+                      streamGeneration: streamGeneration,
                       roomId: canonical,
                       builder: (_, overlay) => overlay,
                       settings:
@@ -96,6 +100,17 @@ void main() {
     for (var i = 0; i < 8; i++) {
       await tester.pump(const Duration(milliseconds: 16));
     }
+  }
+
+  Future<void> revealControls(WidgetTester tester) async {
+    await tester.tapAt(
+      tester.getTopLeft(
+            find.byKey(const ValueKey('player-surface-tap-target')),
+          ) +
+          const Offset(130, 70),
+    );
+    await tester.pump(const Duration(milliseconds: 350));
+    await tester.pump(const Duration(milliseconds: 216));
   }
 
   Future<void> showPlayer(
@@ -157,6 +172,7 @@ void main() {
       addTearDown(session.close);
       final window = _Window();
       await showPlayer(tester, session, window);
+      await revealControls(tester);
       final live = container.read(liveControllerProvider(requested).notifier);
       live.setActive(true);
       await pumpFrames(tester);
@@ -193,7 +209,7 @@ void main() {
         if (cycle == 1) {
           await tester.sendKeyEvent(LogicalKeyboardKey.keyF);
         } else {
-          await tester.tap(find.byTooltip('全屏（F）'));
+          await tester.tap(findMaterialTooltip('全屏（F）'));
         }
         await pumpFrames(tester);
         expect(window.fullScreen, isTrue);
@@ -201,7 +217,7 @@ void main() {
         if (cycle == 1) {
           await tester.sendKeyEvent(LogicalKeyboardKey.escape);
         } else {
-          await tester.tap(find.byTooltip('退出全屏（Esc）'));
+          await tester.tap(findMaterialTooltip('退出全屏（Esc）'));
         }
         await pumpFrames(tester);
         expect(window.fullScreen, isFalse);
@@ -239,13 +255,14 @@ void main() {
       addTearDown(session.close);
       final window = _Window();
       await showPlayer(tester, session, window);
+      await revealControls(tester);
       final live = container.read(liveControllerProvider(requested).notifier);
       live.setActive(true);
       await pumpFrames(tester);
       final original = drawing(tester);
       final entering = Completer<void>();
       window.transition = entering;
-      await tester.tap(find.byTooltip('全屏（F）'));
+      await tester.tap(findMaterialTooltip('全屏（F）'));
       await pumpFrames(tester);
       expect(find.byType(LiveDanmakuOverlay), findsNothing);
       realtime.events.add(const [
@@ -262,7 +279,7 @@ void main() {
 
       final leaving = Completer<void>();
       window.transition = leaving;
-      await tester.tap(find.byTooltip('退出全屏（Esc）'));
+      await tester.tap(findMaterialTooltip('退出全屏（Esc）'));
       await pumpFrames(tester);
       expect(find.byType(LiveDanmakuOverlay), findsNothing);
       realtime.events.add(const [
@@ -454,6 +471,34 @@ void main() {
         4,
       );
       controller.setActive(false);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
+    },
+  );
+
+  testWidgets(
+    'live reconnect drops pending and visible chat without remounting',
+    (tester) async {
+      await show(tester);
+      container
+          .read(liveControllerProvider(requested).notifier)
+          .setActive(true);
+      await tester.pump();
+      realtime.events.add(const [
+        LiveChatReceived(
+          LiveChatMessage(userName: '甲', text: '旧消息', id: 'old'),
+        ),
+      ]);
+      await tester.pump();
+      await tester.pump();
+      final overlay = drawing(tester);
+      expect(overlay.frame(), isNotEmpty);
+      await show(tester, streamGeneration: 1);
+      expect(drawing(tester), same(overlay));
+      expect(overlay.frame(), isEmpty);
+      container
+          .read(liveControllerProvider(requested).notifier)
+          .setActive(false);
       await tester.pumpWidget(const SizedBox());
       await tester.pump();
     },

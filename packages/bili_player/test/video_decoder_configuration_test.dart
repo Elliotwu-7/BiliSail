@@ -3,28 +3,92 @@ import 'package:bili_player/src/video_decoder_configuration.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('Android release and profile use PiliPlus MediaCodec preference', () {
+    for (final sourceAware in [false, true]) {
+      final configuration = videoDecoderConfiguration(
+        isAndroid: true,
+        decoding: VideoDecodingMode.automatic,
+        debugMode: false,
+        usesDolbyVisionRenderer: sourceAware ? () => false : null,
+      );
+      expect(configuration.hwdec, 'mediacodec,auto-safe');
+    }
+  });
+  test(
+    'direct texture is opt-in and software and desktop retain GPU output',
+    () {
+      for (final isAndroid in [false, true]) {
+        for (final decoding in VideoDecodingMode.values) {
+          final configuration = videoDecoderConfiguration(
+            isAndroid: isAndroid,
+            decoding: decoding,
+            androidOutput: AndroidVideoOutputMode.directTexture,
+          );
+          expect(
+            configuration.vo,
+            isAndroid && decoding == VideoDecodingMode.automatic
+                ? 'mediacodec_embed'
+                : null,
+          );
+        }
+      }
+    },
+  );
+  test('direct output yields to the per-source Dolby Vision renderer', () {
+    var dolby = false;
+    final configuration = videoDecoderConfiguration(
+      isAndroid: true,
+      decoding: VideoDecodingMode.automatic,
+      androidOutput: AndroidVideoOutputMode.directTexture,
+      usesDolbyVisionRenderer: () => dolby,
+    );
+    expect(configuration.vo, 'mediacodec_embed');
+    final resolved = configuration.copyWith(vo: configuration.vo);
+    expect(resolved.enableAndroidSurfaceProducer, isFalse);
+    dolby = true;
+    expect(resolved.vo, 'gpu-next');
+    expect(configuration.vo, 'gpu-next');
+    dolby = false;
+    expect(configuration.vo, 'mediacodec_embed');
+  });
+  test(
+    'Android source color mode changes before late video parameter setup',
+    () {
+      for (final decoding in VideoDecodingMode.values) {
+        var dolby = false;
+        final configuration = videoDecoderConfiguration(
+          isAndroid: true,
+          decoding: decoding,
+          usesDolbyVisionRenderer: () => dolby,
+        );
+        expect(configuration.vo, isNull);
+        expect(
+          configuration.hwdec,
+          decoding == VideoDecodingMode.automatic ? 'auto-safe' : 'no',
+        );
+        expect(configuration.androidAttachSurfaceAfterVideoParameters, isFalse);
+        dolby = true;
+        expect(configuration.vo, 'gpu-next');
+      }
+      final nextSource = videoDecoderConfiguration(
+        isAndroid: true,
+        decoding: VideoDecodingMode.automatic,
+        usesDolbyVisionRenderer: () => false,
+      );
+      expect(nextSource.vo, isNull);
+      expect(nextSource.hwdec, 'auto-safe');
+    },
+  );
+
   test('Android automatic decoding attaches before decoder creation', () {
     final configuration = videoDecoderConfiguration(
       isAndroid: true,
       decoding: VideoDecodingMode.automatic,
-      isAndroidX64: false,
     );
-    expect(configuration.hwdec, 'mediacodec,auto-safe');
+    expect(configuration.hwdec, 'auto-safe');
     expect(configuration.androidAttachSurfaceAfterVideoParameters, isFalse);
     expect(configuration.enableHardwareAcceleration, isTrue);
     expect(configuration.vo, isNull);
-  });
-
-  test('Android x86_64 automatic decoding avoids broken GPU and OMX paths', () {
-    final configuration = videoDecoderConfiguration(
-      isAndroid: true,
-      decoding: VideoDecodingMode.automatic,
-      isAndroidX64: true,
-    );
-    expect(configuration.hwdec, 'no');
-    expect(configuration.androidAttachSurfaceAfterVideoParameters, isFalse);
-    expect(configuration.enableHardwareAcceleration, isTrue);
-    expect(configuration.vo, 'gpu-next');
   });
 
   test(
@@ -34,7 +98,6 @@ void main() {
         final configuration = videoDecoderConfiguration(
           isAndroid: isAndroid,
           decoding: VideoDecodingMode.software,
-          isAndroidX64: true,
         );
         expect(configuration.hwdec, 'no');
         expect(configuration.vo, isNull);
@@ -44,12 +107,38 @@ void main() {
     },
   );
 
+  test('Android x86_64 automatic decoding avoids broken GPU and OMX paths', () {
+    for (final sourceAware in [false, true]) {
+      for (final output in AndroidVideoOutputMode.values) {
+        final configuration = videoDecoderConfiguration(
+          isAndroid: true,
+          decoding: VideoDecodingMode.automatic,
+          androidOutput: output,
+          debugMode: false,
+          usesDolbyVisionRenderer: sourceAware ? () => false : null,
+          isAndroidX64: true,
+        );
+        expect(configuration.hwdec, 'no');
+        expect(configuration.androidAttachSurfaceAfterVideoParameters, isFalse);
+        expect(configuration.enableHardwareAcceleration, isTrue);
+        expect(configuration.enableAndroidSurfaceProducer, isFalse);
+        expect(configuration.vo, 'gpu-next');
+        if (sourceAware) {
+          final resolved = configuration.copyWith(vo: configuration.vo);
+          expect(resolved.vo, 'gpu-next');
+          expect(resolved.hwdec, 'no');
+        }
+      }
+    }
+  });
+
   test('desktop automatic decoding retains SDK defaults', () {
     final configuration = videoDecoderConfiguration(
       isAndroid: false,
       decoding: VideoDecodingMode.automatic,
     );
     expect(configuration.hwdec, isNull);
+    expect(configuration.enableHardwareAcceleration, isTrue);
     expect(configuration.vo, isNull);
     expect(configuration.androidAttachSurfaceAfterVideoParameters, isNull);
   });

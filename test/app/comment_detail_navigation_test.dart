@@ -1,4 +1,11 @@
+import '../support/material_tooltip_finder.dart';
+import '../support/playback_info_finder.dart';
+
 import 'dart:async';
+
+import 'package:bilisail/domain/content_link.dart';
+import 'package:bilisail/shared/ui/content_link_scope.dart';
+
 import 'dart:ui' show ViewFocusDirection, ViewFocusEvent, ViewFocusState;
 
 import 'package:bilisail/app/shell.dart';
@@ -13,6 +20,7 @@ import 'package:bilisail/features/auth/domain/auth_repository.dart';
 import 'package:bilisail/features/comments/application/comments_controller.dart';
 import 'package:bilisail/features/comments/domain/comments_repository.dart';
 import 'package:bilisail/features/pgc/application/pgc_controller.dart';
+import 'package:bilisail/features/pgc/application/pgc_follow_controller.dart';
 import 'package:bilisail/features/pgc/domain/pgc_repository.dart';
 import 'package:bilisail/features/pgc/presentation/pgc_screen.dart';
 import 'package:bilisail/features/settings/domain/app_settings.dart';
@@ -23,7 +31,7 @@ import 'package:bilisail/features/video/presentation/video_screen.dart';
 import 'package:bilisail/shared/ui/comments_panel.dart';
 import 'package:bilisail/shared/ui/playback_info_tabs.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -31,6 +39,7 @@ import 'package:go_router/go_router.dart';
 
 import '../support/detached_window_fake.dart';
 import '../support/input_test_app.dart';
+import '../support/pgc_follow_fake.dart';
 
 const _id = VideoId('BV1ab411c7mD');
 const _target = CommentTarget('42', CommentTargetType.video);
@@ -77,6 +86,79 @@ final _season = PgcSeason(
 );
 
 void main() {
+  for (final platform in [
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+    TargetPlatform.windows,
+  ]) {
+    testWidgets(
+      '${platform.name} Back restores collapsed video info before leaving playback',
+      (tester) async {
+        final harness = await _mount(tester, platform: platform);
+        final player = find.byKey(const ValueKey('test-player'));
+        final element = tester.element(player);
+        final location = harness.router.routeInformationProvider.value.uri;
+
+        Future<void> back() async {
+          switch (platform) {
+            case TargetPlatform.iOS:
+              await tester.dragFrom(const Offset(5, 300), const Offset(500, 0));
+            case TargetPlatform.windows:
+              await _mouseBack(tester);
+            default:
+              await tester.binding.handlePopRoute();
+          }
+          await tester.pumpAndSettle();
+        }
+
+        for (final size in const [
+          Size(390, 844),
+          Size(844, 390),
+          Size(1200, 700),
+        ]) {
+          tester.view.physicalSize = size;
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'resize $size');
+          togglePlaybackInfo(tester, findPlaybackInfo('收起视频信息'));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'collapse $size');
+          expect(find.byType(PlaybackInfoTabs), findsNothing);
+
+          await back();
+          expect(tester.takeException(), isNull, reason: 'back $size');
+          expect(findPlaybackInfo('收起视频信息'), findsOneWidget);
+          expect(find.text('共 3 条回复 ›'), findsOneWidget);
+          expect(tester.element(player), same(element));
+          expect(harness.router.routeInformationProvider.value.uri, location);
+        }
+        await back();
+        expect(player, findsNothing);
+        expect(find.text('首页内容'), findsOneWidget);
+      },
+      variant: TargetPlatformVariant.only(platform),
+    );
+  }
+
+  for (final pgc in [false, true]) {
+    testWidgets(
+      '${pgc ? 'PGC' : 'video'} content link opens comments with sidebar auto-collapse on',
+      (tester) async {
+        final harness = await _mount(
+          tester,
+          pgc: pgc,
+          autoCollapseSidebar: true,
+          link: const ContentLink(
+            comment: CommentLocation('10', replyId: '11'),
+          ),
+        );
+        expect(findPlaybackInfo(pgc ? '收起影视信息' : '收起视频信息'), findsOneWidget);
+        expect(find.text('评论详情'), findsOneWidget);
+        expect(find.text('二级回复').hitTestable(), findsOneWidget);
+        expect(harness.repo.locates, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
   for (final platform in [TargetPlatform.android, TargetPlatform.windows]) {
     for (final pgc in [false, true]) {
       testWidgets(
@@ -89,18 +171,13 @@ void main() {
           final infoTop = tester.getTopLeft(find.byType(PlaybackInfoTabs)).dy;
           final location = harness.router.routeInformationProvider.value.uri;
 
-          for (final action in [
-            'button',
-            'close',
-            'system',
-            'shortcut',
-            'mouse',
-          ]) {
+          for (final action in ['button', 'system', 'shortcut', 'mouse']) {
             await _openDetail(tester);
+            expect(findMaterialTooltip('关闭评论详情'), findsNothing);
             expect(find.text('简介'), findsNothing);
             expect(find.text('评论'), findsNothing);
             expect(
-              tester.getTopLeft(find.byTooltip('返回评论')).dy,
+              tester.getTopLeft(findMaterialTooltip('返回评论')).dy,
               closeTo(infoTop, 4),
             );
             await tester.drag(find.text('原评论'), const Offset(280, 0));
@@ -108,9 +185,7 @@ void main() {
             expect(find.text('评论详情'), findsOneWidget);
             switch (action) {
               case 'button':
-                await tester.tap(find.byTooltip('返回评论'));
-              case 'close':
-                await tester.tap(find.byTooltip('关闭评论详情'));
+                await tester.tap(findMaterialTooltip('返回评论'));
               case 'system':
                 await tester.binding.handlePopRoute();
               case 'shortcut':
@@ -145,6 +220,27 @@ void main() {
   }
 
   for (final pgc in [false, true]) {
+    testWidgets(
+      'iOS swipe Back closes ${pgc ? 'PGC' : 'video'} comment detail first',
+      (tester) async {
+        final harness = await _mount(
+          tester,
+          platform: TargetPlatform.iOS,
+          pgc: pgc,
+        );
+        final location = harness.router.routeInformationProvider.value.uri;
+        await _openDetail(tester);
+
+        await tester.dragFrom(const Offset(5, 300), const Offset(240, 0));
+        await tester.pumpAndSettle();
+
+        expect(find.text('评论详情'), findsNothing);
+        expect(find.text('共 3 条回复 ›'), findsOneWidget);
+        expect(harness.router.routeInformationProvider.value.uri, location);
+      },
+      variant: TargetPlatformVariant.only(TargetPlatform.iOS),
+    );
+
     testWidgets(
       'desktop dual ${pgc ? 'PGC' : 'video'} detail consumes side and keyboard back before closing',
       (tester) async {
@@ -226,6 +322,14 @@ void main() {
       await tester.tap(find.text('评论'));
       await tester.pumpAndSettle();
       await _openDetail(tester);
+
+      togglePlaybackInfo(tester, findPlaybackInfo('收起影视信息'));
+      await tester.pumpAndSettle();
+      expect(find.text('评论详情'), findsNothing);
+      await _mouseBack(tester, viewId: window.viewId);
+      await tester.pumpAndSettle();
+      expect(find.text('评论详情'), findsOneWidget);
+      expect(window.disposed, isFalse);
 
       await _mouseBack(tester, viewId: window.viewId);
       await tester.pumpAndSettle();
@@ -343,10 +447,12 @@ _mount(
   TargetPlatform platform = TargetPlatform.windows,
   bool pgc = false,
   bool detached = false,
+  bool autoCollapseSidebar = false,
+  ContentLink link = const ContentLink(),
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = Size(
-    platform == TargetPlatform.android ? 390 : 1200,
+    platform == TargetPlatform.windows ? 1200 : 390,
     844,
   );
   addTearDown(tester.view.resetDevicePixelRatio);
@@ -373,6 +479,7 @@ _mount(
                   context, {
                   required child,
                   required playback,
+                  required playbackTitle,
                   required keepPlaybackMounted,
                   required activationToken,
                   required onClose,
@@ -380,6 +487,7 @@ _mount(
                   required onHome,
                   required onError,
                 }) => DesktopPlaybackWindow(
+                  title: playbackTitle,
                   keepPlaybackMounted: keepPlaybackMounted,
                   windowFactory: windows.call,
                   activationToken: activationToken,
@@ -388,6 +496,7 @@ _mount(
                   playback: playback == null
                       ? null
                       : WorkspacePlaybackWindow(
+                          title: playbackTitle,
                           theme: ThemeData(),
                           shortcuts: shortcuts,
                           onClose: onClose,
@@ -399,22 +508,27 @@ _mount(
                   child: child,
                 )
               : null,
-          pageBuilder: (_, tab) => switch (tab.location.path) {
-            '/video/BV1ab411c7mD' => VideoScreen(
-              id: _id,
-              playerBuilder: (_, _, _) =>
-                  const SizedBox.expand(key: ValueKey('test-player')),
-            ),
-            '/pgc/1' => PgcScreen(
-              seasonId: '1',
-              playerBuilder: (_, _, _) =>
-                  const SizedBox.expand(key: ValueKey('test-player')),
-              commentsBuilder: (_, _, _) =>
-                  const CommentsPanel(target: _target),
-            ),
-            '/history' => const Text('历史内容'),
-            _ => const Text('首页内容'),
-          },
+          pageBuilder: (_, tab) => ContentLinkScope(
+            link: link,
+            child: switch (tab.location.path) {
+              '/video/BV1ab411c7mD' => VideoScreen(
+                id: _id,
+                autoCollapseSidebar: autoCollapseSidebar,
+                playerBuilder: (_, _, _) =>
+                    const SizedBox.expand(key: ValueKey('test-player')),
+              ),
+              '/pgc/1' => PgcScreen(
+                seasonId: '1',
+                autoCollapseSidebar: autoCollapseSidebar,
+                playerBuilder: (_, _, _) =>
+                    const SizedBox.expand(key: ValueKey('test-player')),
+                commentsBuilder: (_, _, _) =>
+                    const CommentsPanel(target: _target),
+              ),
+              '/history' => const Text('历史内容'),
+              _ => const Text('首页内容'),
+            },
+          ),
           child: child,
         ),
         routes: [
@@ -434,6 +548,7 @@ _mount(
         relatedVideosProvider(_id).overrideWith((_) async => []),
         videoTagsProvider(_id).overrideWith((_) async => []),
         pgcRepositoryProvider.overrideWithValue(_Pgc()),
+        pgcFollowRepositoryProvider.overrideWithValue(PgcFollowFake()),
       ],
       child: InputTestApp.router(routerConfig: router),
     ),
@@ -451,8 +566,10 @@ _mount(
     );
     await tester.pumpAndSettle();
   }
-  await tester.tap(find.text('评论'));
-  await tester.pumpAndSettle();
+  if (link.comment == null) {
+    await tester.tap(find.text('评论'));
+    await tester.pumpAndSettle();
+  }
   return (router: router, repo: repo, windows: windows);
 }
 
@@ -493,7 +610,23 @@ class _Guest extends AuthController {
   AuthState build() => const AuthState(status: AuthStatus.signedIn, mid: '7');
 }
 
-class _Comments extends Fake implements CommentsRepository {
+class _Comments extends Fake
+    implements CommentsRepository, CommentLocationRepository {
+  int locates = 0;
+  @override
+  Future<LocatedCommentThread> locate(
+    String oid,
+    CommentLocation location,
+    RequestCancellation cancellation,
+  ) async {
+    locates++;
+    return const LocatedCommentThread(
+      root: _root,
+      page: CommentPage(items: [_reply], hasMore: false),
+      pageNumber: 1,
+    );
+  }
+
   Completer<CommentPage>? pending;
   RequestCancellation? replyCancellation;
   @override
@@ -511,10 +644,12 @@ class _Comments extends Fake implements CommentsRepository {
   @override
   Future<CommentPage> replies(
     String oid,
-    String rootId,
+    CommentEntry thread,
     int page,
-    RequestCancellation cancellation,
-  ) async {
+    RequestCancellation cancellation, {
+    required CommentSort? sort,
+    String? cursor,
+  }) async {
     replyCancellation = cancellation;
     return pending?.future ??
         Future.value(const CommentPage(items: [_reply], hasMore: false));

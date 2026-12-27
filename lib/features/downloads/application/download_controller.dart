@@ -1,13 +1,40 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../domain/app_failure.dart';
 import '../../../domain/request_cancellation.dart';
+import '../../../domain/video.dart';
+import '../../video/application/video_controller.dart';
 import '../domain/download_repository.dart';
+import '../domain/offline_library.dart';
 import '../domain/public_download_storage.dart';
 
 final publicDownloadStorageProvider = Provider<PublicDownloadStorage?>(
+  (ref) => null,
+);
+
+final autoImportDownloadsToPhotosProvider = Provider<bool>((ref) => false);
+
+typedef DownloadDirectoryPicker = Future<String?> Function(
+  int viewId,
+  String? initialDirectory,
+);
+
+final class DownloadDirectoryChooser {
+  const DownloadDirectoryChooser({
+    required this.pick,
+    this.pickerOnly = false,
+    this.discard,
+  });
+
+  final DownloadDirectoryPicker pick;
+  final bool pickerOnly;
+  final Future<void> Function(String)? discard;
+}
+
+final downloadDirectoryPickerProvider = Provider<DownloadDirectoryChooser?>(
   (ref) => null,
 );
 
@@ -33,6 +60,23 @@ final downloadQueueIndexProvider =
       DownloadQueueIndexController,
       DownloadQueueIndex
     >(DownloadQueueIndexController.new);
+
+final offlineLibraryProvider = Provider.autoDispose
+    .family<OfflineLibrary, String>((ref, scope) {
+      final entries = ref.watch(
+        downloadQueueIndexProvider.select((index) => index.structure.completed),
+      );
+      final works = ref.watch(
+        downloadControllerProvider.select((queue) => queue.works),
+      );
+      return OfflineLibrary(
+        entries
+            .where((e) => e.scope == scope)
+            .map((entry) => entry._completedTask)
+            .nonNulls,
+        works,
+      );
+    });
 
 /// Built in O(N) per snapshot; each visible task then selects its value in O(1).
 final class DownloadQueueIndex {
@@ -69,10 +113,30 @@ final class DownloadTaskEntry {
     required this.partTitle,
     required this.searchText,
     required this.completed,
+    required this.category,
+    required this._completedTask,
   });
 
   final String id, scope, videoTitle, partTitle, searchText;
   final bool completed;
+  final DownloadCategory category;
+  final DownloadTask? _completedTask;
+
+  bool _matchesCompletedLayout(DownloadTask task) {
+    final previous = _completedTask;
+    return identical(previous, task) ||
+        previous != null &&
+            identical(previous.item, task.item) &&
+            previous.createdAt == task.createdAt &&
+            previous.video == task.video &&
+            previous.audioQuality == task.audioQuality &&
+            previous.selection.output == task.selection.output &&
+            previous.downloadedBytes == task.downloadedBytes &&
+            previous.totalBytes == task.totalBytes &&
+            previous.failure?.message == task.failure?.message &&
+            previous.photosWarning == task.photosWarning &&
+            listEquals(previous.warnings, task.warnings);
+  }
 }
 
 final class DownloadQueueIndexController extends Notifier<DownloadQueueIndex> {
@@ -84,7 +148,6 @@ final class DownloadQueueIndexController extends Notifier<DownloadQueueIndex> {
     final queue = ref.watch(downloadControllerProvider);
     final previousStructure = _previous?.structure;
     final tasksById = <String, DownloadTask>{};
-    final entriesById = <String, DownloadTaskEntry>{};
     final entries = <DownloadTaskEntry>[];
     var unchanged = previousStructure?.entries.length == queue.tasks.length;
     var transferred = 0;
@@ -104,28 +167,38 @@ final class DownloadQueueIndexController extends Notifier<DownloadQueueIndex> {
           previous.videoTitle == task.item.video.title &&
           previous.partTitle == task.item.part.title;
       final completed = task.status == DownloadStatus.completed;
+      final category = task.item.category(
+        queue.works[task.item.workKey] ?? task.item.work,
+      );
       final entry =
           sameTitle &&
               previous.scope == task.scope &&
-              previous.completed == completed
+              previous.completed == completed &&
+              previous.category == category &&
+              (!completed || previous._matchesCompletedLayout(task))
           ? previous
           : DownloadTaskEntry._(
               id: task.id,
               scope: task.scope,
               videoTitle: task.item.video.title,
               partTitle: task.item.part.title,
-              searchText: sameTitle
-                  ? previous.searchText
-                  : '${task.item.video.title} ${task.item.part.title}'
-                        .toLowerCase(),
+              searchText: [
+                task.item.video.title,
+                task.item.part.title,
+                if (completed && task.item.episodeId != null)
+                  task.item.displayPartTitle
+                else if (completed)
+                  'P${task.item.part.page}',
+              ].join(' ').toLowerCase(),
               completed: completed,
+              category: category,
+              completedTask: completed ? task : null,
             );
       if (unchanged &&
           !identical(previousStructure?.entries[entries.length], entry)) {
         unchanged = false;
       }
       entries.add(entry);
-      entriesById[task.id] = entry;
     }
     final structure =
         previousStructure != null &&
@@ -138,7 +211,9 @@ final class DownloadQueueIndexController extends Notifier<DownloadQueueIndex> {
             activeCount: active,
             resumableCount: resumable,
           );
-    _entriesById = entriesById;
+    if (!unchanged) {
+      _entriesById = {for (final entry in entries) entry.id: entry};
+    }
     return _previous = DownloadQueueIndex._(
       tasksById: tasksById,
       structure: structure,
@@ -176,12 +251,23 @@ final class DownloadController extends Notifier<DownloadQueueState> {
     return repository.current;
   }
 
-  Future<List<int>> qualities(
+  Future<DownloadOptions> options(
     DownloadItem item, {
     required RequestCancellation cancellation,
   }) => ref
       .read(downloadSourceRepositoryProvider)
-      .qualities(item, cancellation: cancellation);
+      .options(item, cancellation: cancellation);
+
+  Future<DownloadVideoGroup> loadCollectionParts(
+    VideoCollection collection,
+    DownloadVideoGroup group, {
+    required RequestCancellation cancellation,
+  }) async {
+    final detail = await ref
+        .read(videoRepositoryProvider)
+        .loadDetail(group.id, cancellation: cancellation);
+    return group.withDetail(collection, detail);
+  }
 
   Future<bool> hasDestination() async =>
       await ref.read(publicDownloadStorageProvider)?.hasDestination() ?? true;
@@ -192,13 +278,35 @@ final class DownloadController extends Notifier<DownloadQueueState> {
 
   Future<bool> requestDirectoryAccess() =>
       _publicStorage.requestDirectoryAccess();
-  Future<DownloadFolderListing> listDirectories(String? directory) =>
-      _publicStorage.listDirectories(directory);
+  Future<DownloadFolderListing> listDirectories(
+    String? directory, {
+    int offset = 0,
+    int limit = 2000,
+  }) {
+    final storage = _publicStorage;
+    if (storage is PagedDownloadDirectories) {
+      return storage.listDirectoryPage(directory, offset: offset, limit: limit);
+    }
+    return storage.listDirectories(directory);
+  }
+
+  Future<String> destinationLabel() async {
+    final storage = ref.read(publicDownloadStorageProvider);
+    if (storage == null) return state.preferences.directory ?? '应用离线目录';
+    final uri = Uri.tryParse(await storage.destination());
+    if (uri == null || uri.scheme != 'file') return '已选公共下载目录';
+    return uri.toFilePath(windows: false);
+  }
+
   Future<void> chooseDestination(String directory) =>
       _publicStorage.chooseDestination(directory);
 
-  Future<void> enqueue(List<DownloadItem> items, DownloadSelection selection) =>
-      _repository.enqueue(items, selection);
+  Future<void> enqueue(
+    List<DownloadItem> items,
+    DownloadSelection selection, {
+    required String? optionsItemKey,
+  }) => _repository.enqueue(items, selection, optionsItemKey: optionsItemKey);
+  Future<DownloadTask> openOffline(String id) => _repository.offlineTask(id);
   Future<void> pause(String id) => _repository.pause(id);
   Future<void> resume(String id) => _repository.resume(id);
   Future<void> pauseAll() => _repository.pauseAll();
@@ -223,8 +331,9 @@ final class _UnavailableDownloadRepository implements DownloadRepository {
   @override
   Future<void> enqueue(
     List<DownloadItem> items,
-    DownloadSelection selection,
-  ) async {
+    DownloadSelection selection, {
+    String? optionsItemKey,
+  }) async {
     throw const AppFailure(AppFailureKind.storage, '下载服务尚未初始化');
   }
 

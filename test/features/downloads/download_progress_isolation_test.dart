@@ -1,24 +1,37 @@
 import 'dart:async';
 
+import 'package:bilisail/core/presentation/workspace_activity.dart';
+import 'package:bilisail/domain/app_failure.dart';
 import 'package:bilisail/domain/request_cancellation.dart';
 import 'package:bilisail/domain/video.dart';
+import 'package:bilisail/shared/ui/playback_page_commands.dart';
+import 'package:bilisail/features/playback/application/playback_session.dart';
 import 'package:bilisail/features/downloads/application/download_controller.dart';
 import 'package:bilisail/features/downloads/domain/download_repository.dart';
 import 'package:bilisail/features/downloads/presentation/downloads_screen.dart';
 import 'package:bilisail/features/downloads/presentation/offline_screen.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/playback_layout_session_fake.dart';
 
 DownloadTask _task(
   int index, {
   DownloadStatus status = DownloadStatus.paused,
   String scope = 'user:1',
   String? title,
+  String? seasonId,
+  int? seasonType,
 }) => DownloadTask(
   id: '$index',
   scope: scope,
   item: DownloadItem(
+    seasonId: seasonId,
+    episodeId: seasonId == null ? null : '$index',
+    work: seasonType == null
+        ? null
+        : DownloadWork(seasonType: seasonType, description: '作品简介 $index'),
     video: VideoSummary(
       id: const VideoId('BV1234567890'),
       title: title ?? 'Video $index',
@@ -85,6 +98,180 @@ Future<void> _pump(
 }
 
 void main() {
+  testWidgets(
+    'offline episode picker verifies the selected part of the current work',
+    (tester) async {
+      final repo = _Repository([
+        for (final i in [1, 2]) _task(i, status: DownloadStatus.completed),
+      ]);
+      addTearDown(repo.close);
+      String? selected;
+      await _pump(
+        tester,
+        repo,
+        OfflineScreen(
+          taskId: '1',
+          onTaskChanged: (id) => selected = id,
+          playerBuilder: (context, task) => Builder(
+            builder: (context) =>
+                PlaybackPageCommands.maybeOf(context)!.episodePicker!(() {}),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('P3 Episode 2'));
+      await tester.pumpAndSettle();
+      expect(selected, '2');
+      expect(repo.verifications, 2);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a missing file leaves the player and other local entries usable at large text',
+    (tester) async {
+      final first = _task(
+        1,
+        status: DownloadStatus.completed,
+        seasonId: '77',
+        seasonType: 4,
+      );
+      final second = _task(
+        2,
+        status: DownloadStatus.completed,
+        seasonId: '77',
+        seasonType: 4,
+      );
+      final repository = _Repository([first, second]);
+      addTearDown(repository.close);
+      final failed = Completer<DownloadTask>();
+      repository.pending['2'] = failed.future;
+      await _pump(
+        tester,
+        repository,
+        Theme(
+          data: ThemeData.dark(),
+          child: OfflineScreen(
+            taskId: '1',
+            playerBuilder: (_, task) => Text('播放文件 ${task.id}'),
+          ),
+        ),
+        size: const Size(320, 760),
+        textScale: 2,
+      );
+      await tester.pumpAndSettle();
+      final target = find.text('Episode 2');
+      await tester.dragUntilVisible(
+        target,
+        find.byType(CustomScrollView).last,
+        const Offset(0, -120),
+      );
+      await tester.tap(target);
+      await tester.pump();
+      repository.setTasks([
+        first,
+        second.copyWith(status: DownloadStatus.failed),
+      ]);
+      failed.completeError(const AppFailure(AppFailureKind.storage, '本地文件已移走'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('本地文件已移走'), findsOneWidget);
+      expect(find.text('播放文件 1'), findsOneWidget);
+      expect(find.text('Episode 2'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+  testWidgets(
+    'completed categories combine the query with reliable season types',
+    (tester) async {
+      final tasks = [
+        _task(1, status: DownloadStatus.completed),
+        for (final (index, type) in [(2, 1), (3, 4), (4, 2), (5, null)])
+          _task(
+            index,
+            status: DownloadStatus.completed,
+            seasonId: '$index',
+            seasonType: type,
+          ),
+        _task(6, seasonId: '6', seasonType: 1),
+      ];
+      final repository = _Repository(tasks);
+      addTearDown(repository.close);
+      await _pump(tester, repository, const DownloadsScreen());
+      await tester.tap(find.text('已完成'));
+      await tester.pumpAndSettle();
+      for (final (label, ids) in [
+        ('视频', [1]),
+        ('番剧', [2]),
+        ('国创', [3]),
+        ('影视', [4, 5]),
+      ]) {
+        await tester.tap(find.widgetWithText(TextButton, label));
+        await tester.pumpAndSettle();
+        for (var i = 1; i <= 6; i++) {
+          expect(
+            find.text('Video $i'),
+            ids.contains(i) ? findsOneWidget : findsNothing,
+          );
+        }
+      }
+      await tester.enterText(find.byType(TextField), 'Episode 5');
+      await tester.pump();
+      expect(find.text('Video 5'), findsOneWidget);
+      expect(find.text('Video 4'), findsNothing);
+      await tester.tap(find.text('全部'));
+      await tester.pumpAndSettle();
+      expect(find.text('Video 5'), findsOneWidget);
+      expect(find.text('Video 1'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'browsing the library preserves playback and a late verification cannot replace a later pick',
+    (tester) async {
+      final tasks = [
+        _task(1, status: DownloadStatus.completed),
+        _task(2, status: DownloadStatus.completed),
+        _task(
+          3,
+          status: DownloadStatus.completed,
+          seasonId: '9',
+          seasonType: 4,
+        ),
+      ];
+      final repository = _Repository(tasks);
+      addTearDown(repository.close);
+      final selected = <String>[];
+      await _pump(
+        tester,
+        repository,
+        OfflineScreen(
+          taskId: '1',
+          onTaskChanged: selected.add,
+          playerBuilder: (_, t) => Text('播放文件 ${t.id}'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final delayed = Completer<DownloadTask>();
+      repository.pending['2'] = delayed.future;
+      await tester.tap(find.text('P3 · Episode 2'));
+      await tester.pump();
+      await tester.tap(find.text('全部下载'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Video 3'));
+      await tester.pumpAndSettle();
+      expect(selected, isEmpty);
+      expect(find.text('播放文件 1'), findsOneWidget);
+      await tester.tap(find.text('Episode 3'));
+      await tester.pumpAndSettle();
+      expect(find.text('本季剧集'), findsOneWidget);
+      expect(find.text('作品简介 3'), findsOneWidget);
+      delayed.complete(tasks[1]);
+      await tester.pumpAndSettle();
+      expect(selected, ['3']);
+      expect(find.text('播放文件 3'), findsOneWidget);
+    },
+  );
   test(
     'derived queue index is released after its last UI subscription',
     () async {
@@ -108,19 +295,63 @@ void main() {
     },
   );
 
+  test('completed row layout changes invalidate the queue structure', () async {
+    final completed = _task(0, status: DownloadStatus.completed);
+    final repository = _Repository([completed, _task(1)]);
+    addTearDown(repository.close);
+    final container = ProviderContainer(
+      overrides: [downloadRepositoryProvider.overrideWithValue(repository)],
+    );
+    addTearDown(container.dispose);
+    final subscription = container.listen(
+      downloadQueueIndexProvider,
+      (_, _) {},
+    );
+    final original = subscription.read().structure;
+
+    repository.progress('1', 4096);
+    await container.pump();
+    expect(subscription.read().structure, same(original));
+
+    repository.setTasks([
+      completed.copyWith(warnings: ['需要重新下载离线字幕']),
+      repository.current.tasks.last,
+    ]);
+    await container.pump();
+    expect(subscription.read().structure, isNot(same(original)));
+    subscription.close();
+  });
+
   testWidgets('large queue builds lazily and isolates byte progress', (
     tester,
   ) async {
     final repository = _Repository(List.generate(500, _task));
     addTearDown(repository.close);
-    await _pump(tester, repository, const DownloadsScreen());
+    final activity = ValueNotifier((active: true, previewing: false));
+    addTearDown(activity.dispose);
+    await _pump(
+      tester,
+      repository,
+      ValueListenableBuilder(
+        valueListenable: activity,
+        child: const DownloadsScreen(),
+        builder: (context, value, child) => Offstage(
+          offstage: !value.active && !value.previewing,
+          child: WorkspaceActivity(
+            active: value.active,
+            previewing: value.previewing,
+            child: child!,
+          ),
+        ),
+      ),
+    );
 
     final cardFinder = find.byWidgetPredicate(
       (widget) => widget.runtimeType.toString() == '_DownloadTaskCard',
     );
     final mountedCards = cardFinder.evaluate().length;
     final delegate = tester
-        .widget<ListView>(find.byType(ListView))
+        .widget<ListView>(find.bySubtype<ListView>())
         .childrenDelegate;
     final eagerCards = delegate is SliverChildListDelegate
         ? delegate.children
@@ -139,27 +370,46 @@ void main() {
     };
     addTearDown(() => debugOnRebuildDirtyWidget = previousHook);
 
-    for (var tick = 1; tick <= 10; tick++) {
+    for (var tick = 2; tick <= 11; tick++) {
       repository.progress('0', tick * 1024);
       await tester.pump();
       await tester.pump();
     }
     debugPrint(
       'download progress probe: eager=$eagerCards '
-      'mounted=$mountedCards screenBuilds=${builds['DownloadsScreen'] ?? 0} '
-      'cardBuilds=${builds['_DownloadTaskCard'] ?? 0}',
+      'mounted=$mountedCards screenBuilds=${builds['_DownloadsContent'] ?? 0} '
+      'cardBuilds=${builds['_DownloadTaskCard'] ?? 0} '
+      'transferBuilds=${builds['_DownloadTransferDetails'] ?? 0}',
     );
-    expect(find.text('已传输 1018 KB'), findsOneWidget);
+    expect(find.text('已传输 1020 KB'), findsOneWidget);
     expect(eagerCards, 0);
     expect(mountedCards, lessThan(20));
-    expect(builds['DownloadsScreen'] ?? 0, 0);
-    expect(builds['_DownloadTaskCard'] ?? 0, 10);
+    expect(builds['_DownloadsContent'] ?? 0, 0);
+    expect(builds['_DownloadTaskCard'] ?? 0, 0);
+    expect(builds['_DownloadTransferDetails'], 10);
+    expect(builds['_DownloadProgressIndicator'], 10);
     builds.clear();
     repository.progress('499', 10000);
     await tester.pump();
     await tester.pump();
-    expect(builds['DownloadsScreen'] ?? 0, 0);
+    expect(builds['_DownloadsContent'] ?? 0, 0);
     expect(builds['_DownloadTaskCard'] ?? 0, 0);
+    expect(builds['_DownloadTransferDetails'] ?? 0, 0);
+
+    activity.value = (active: false, previewing: false);
+    await tester.pump();
+    builds.clear();
+    repository.progress('0', 20 * 1024);
+    await tester.pump();
+    await tester.pump();
+    expect(builds['_DownloadTransferredLabel'] ?? 0, 0);
+    expect(builds['_DownloadTransferDetails'] ?? 0, 0);
+    expect(builds['_DownloadProgressIndicator'] ?? 0, 0);
+
+    activity.value = (active: false, previewing: true);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('40 KB / 195 KB'), findsOneWidget);
   });
 
   testWidgets(
@@ -283,7 +533,7 @@ void main() {
       await tester.pump();
       final scrollable = find
           .descendant(
-            of: find.byType(ListView),
+            of: find.bySubtype<ListView>(),
             matching: find.byType(Scrollable),
           )
           .first;
@@ -316,6 +566,49 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('offline listening uses half the page and retains its player', (
+    tester,
+  ) async {
+    final repository = _Repository([
+      _task(1, status: DownloadStatus.completed),
+    ]);
+    final session = PlaybackLayoutSessionFake();
+    addTearDown(repository.close);
+    addTearDown(session.dispose);
+    const player = ColoredBox(
+      key: ValueKey('offline-listening-player'),
+      color: Colors.black,
+    );
+    await _pump(
+      tester,
+      repository,
+      ProviderScope(
+        overrides: [playbackSessionProvider.overrideWithValue(session)],
+        child: OfflineScreen(
+          taskId: '1',
+          playerBuilder: (context, _) {
+            ProviderScope.containerOf(context).read(playbackSessionProvider);
+            return player;
+          },
+        ),
+      ),
+      size: const Size(390, 800),
+    );
+    await tester.pumpAndSettle();
+    final finder = find.byKey(const ValueKey('offline-listening-player'));
+    final element = tester.element(finder);
+    expect(tester.getSize(finder).height, 390 * 9 / 16);
+    await session.setAudioOnly(true);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(finder).height, 400);
+    expect(tester.element(finder), same(element));
+    await session.setAudioOnly(false);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(finder).height, 390 * 9 / 16);
+    expect(tester.element(finder), same(element));
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('unrelated queue progress leaves the offline player intact', (
     tester,
@@ -432,13 +725,17 @@ final class _Repository implements DownloadRepository {
   @override
   Future<void> enqueue(
     List<DownloadItem> items,
-    DownloadSelection selection,
-  ) async {}
+    DownloadSelection selection, {
+    String? optionsItemKey,
+  }) async {}
   @override
   Future<DownloadTask> offlineTask(String id) async {
     verifications++;
+    if (pending[id] case final future?) return future;
     return _state.tasks.firstWhere((task) => task.id == id);
   }
+
+  final pending = <String, Future<DownloadTask>>{};
 
   @override
   Future<void> pause(String id) async {}
@@ -466,7 +763,7 @@ final class _Source implements DownloadSourceRepository {
   @override
   int get sessionEpoch => 1;
   @override
-  Future<List<int>> qualities(
+  Future<DownloadOptions> options(
     DownloadItem item, {
     required RequestCancellation cancellation,
   }) => throw UnimplementedError();

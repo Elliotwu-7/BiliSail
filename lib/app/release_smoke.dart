@@ -13,6 +13,23 @@ import '../core/presentation/app_input_host.dart';
 import '../core/presentation/window_input_focus.dart';
 import '../core/storage/credential_store.dart';
 
+// Bound each focus query. A virtual Mac's platform queue can
+// take longer than the interactive two-second focus RPC limit even when its
+// eventual key-window snapshot is correct. The supervisor separately caps the
+// complete GUI probe at 180 seconds; queries cannot renew that total budget.
+const releaseSmokeFocusTimeout = Duration(seconds: 60);
+
+String releaseSmokeErrorMarker(Object error) {
+  final kind = switch (error) {
+    TimeoutException() => 'timeout',
+    PlatformException() => 'platform',
+    StateError() => 'state',
+    FormatException() => 'format',
+    _ => 'other',
+  };
+  return 'BILISAIL_RELEASE_SMOKE_ERROR:$kind';
+}
+
 enum ReleaseCredentialStep {
   empty('empty'),
   writeFirst('write-first'),
@@ -27,6 +44,34 @@ enum ReleaseCredentialStep {
 
   const ReleaseCredentialStep(this.marker);
   final String marker;
+}
+
+Future<void> waitForReleaseSmokeWindowFocus(
+  int viewId, {
+  WindowInputFocus? focus,
+}) async {
+  final nativeFocus = focus ?? WindowInputFocus.instance;
+  // The first rasterized frame and its AppKit focus notification arrive on
+  // different queues. Observe the real transition without activating again.
+  final focused = Completer<void>();
+  void observe() {
+    if (nativeFocus.observed &&
+        nativeFocus.viewId == viewId &&
+        !focused.isCompleted) {
+      focused.complete();
+    }
+  }
+
+  nativeFocus.addListener(observe);
+  try {
+    await (() async {
+      await nativeFocus.synchronizeNativeFocus();
+      observe();
+      await focused.future;
+    })().timeout(releaseSmokeFocusTimeout);
+  } finally {
+    nativeFocus.removeListener(observe);
+  }
 }
 
 // Run only in the explicit startup smoke of the exact bundle being packaged.
@@ -47,6 +92,7 @@ Future<void> verifyMacOSPlaybackWindows(
   // never reactivate playback to hide its missing initial focus event.
   stderr.writeln('BILISAIL_FOCUS_STAGE:foreground');
   await mainWindow.service.activate();
+  stderr.writeln('BILISAIL_FOCUS_STAGE:foreground-focus');
   final foregroundWait = Stopwatch()..start();
   final nativeFocus = WindowInputFocus.instance;
   do {
@@ -57,6 +103,7 @@ Future<void> verifyMacOSPlaybackWindows(
   if (nativeFocus.viewId != mainWindow.window.viewId) {
     throw StateError('Smoke requires a foreground main window');
   }
+  stderr.writeln('BILISAIL_FOCUS_STAGE:foreground-ready');
   final baseline = dispatcher.views.length;
   final explicitViews = dispatcher.views.where(
     (view) => view.viewId != dispatcher.implicitView?.viewId,
@@ -89,12 +136,8 @@ Future<void> verifyMacOSPlaybackWindows(
     try {
       stderr.writeln('BILISAIL_FOCUS_STAGE:prepare');
       await playback.prepare();
-      // Check before any second activation: the SDK installs its window
-      // delegate after makeKeyAndOrderFront, losing the initial focus event.
-      final focus = WindowInputFocus.instance;
-      if (!focus.observed || focus.viewId != playback.viewId) {
-        throw StateError('Initial native playback focus was not synchronized');
-      }
+      // Flutter 3.50 shows a regular macOS window from onFirstFrame. Mount its
+      // content before checking initial focus, without a second activation.
       stderr.writeln('BILISAIL_FOCUS_STAGE:present');
       mainWindow.present(
         app,
@@ -110,7 +153,9 @@ Future<void> verifyMacOSPlaybackWindows(
         ),
       );
       await binding.endOfFrame.timeout(const Duration(seconds: 5));
-      await Future<void>.delayed(const Duration(milliseconds: 200));
+      await waitForReleaseSmokeWindowFocus(playback.viewId);
+      // Let AppInputHost commit the observed native focus on the next frame.
+      await binding.endOfFrame.timeout(const Duration(seconds: 5));
       final view = dispatcher.views.singleWhere(
         (view) => view.viewId == playback.viewId,
       );
@@ -142,24 +187,32 @@ Future<void> verifyMacOSPlaybackWindows(
         throw StateError('Playback Space sequence was not handled');
       }
       stderr.writeln('BILISAIL_FOCUS_STAGE:passed');
+      stderr.writeln('BILISAIL_FOCUS_STAGE:bind');
       await playback.windowService.bindTitleBarBack(
         owner: owner,
         onBack: () {},
       );
+      stderr.writeln('BILISAIL_FOCUS_STAGE:reactivate');
       await playback.windowService.activate();
+      stderr.writeln('BILISAIL_FOCUS_STAGE:reactivated');
     } finally {
       try {
+        stderr.writeln('BILISAIL_FOCUS_STAGE:unbind');
         await playback.windowService.unbindTitleBarBack(owner);
+        stderr.writeln('BILISAIL_FOCUS_STAGE:geometry');
         await playback.saveGeometry();
       } finally {
+        stderr.writeln('BILISAIL_FOCUS_STAGE:detach');
         mainWindow.present(app);
         try {
           await binding.endOfFrame.timeout(const Duration(seconds: 5));
         } finally {
           // Native removal can pump frames. Leave the frame stack first.
           await Future<void>.delayed(Duration.zero);
+          stderr.writeln('BILISAIL_FOCUS_STAGE:retire');
           playback.dispose();
           input.dispose();
+          stderr.writeln('BILISAIL_FOCUS_STAGE:retired');
         }
       }
     }
@@ -198,14 +251,35 @@ class ReleaseSmokeRequest {
         keyPrefix: '$prefix.recommendation',
       );
 
-  // Direct binary launches on CI can remain in the background. Establish the
-  // foreground precondition before waiting for the compositor's first frame.
+  // The headless probe establishes hidden before window creation. Do not
+  // activate here: that would mask a missing main-window lifecycle recovery.
   Future<void> waitForFirstFrame({
-    required Future<void> Function() activate,
     required Future<void> Function() rasterized,
   }) async {
-    await activate();
     await rasterized();
+    final binding = WidgetsBinding.instance;
+    if (!binding.framesEnabled) {
+      // macOS presents the native window from its first-frame callback. The
+      // raster timing can reach Dart before AppKit shows it and the engine's
+      // visibility message arrives. Wait for that real transition, without
+      // activating the app or changing the lifecycle ourselves.
+      final enabled = Completer<void>();
+      final listener = AppLifecycleListener(
+        onStateChange: (_) {
+          if (binding.framesEnabled && !enabled.isCompleted) {
+            enabled.complete();
+          }
+        },
+      );
+      try {
+        await enabled.future.timeout(const Duration(seconds: 5));
+      } finally {
+        listener.dispose();
+      }
+    }
+    // The warm-up frame can render even when lifecycle disables later frames.
+    // Require another normally scheduled frame before accepting startup.
+    await binding.endOfFrame.timeout(releaseSmokeFocusTimeout);
   }
 
   static ReleaseSmokeRequest? parse(List<String> arguments) {

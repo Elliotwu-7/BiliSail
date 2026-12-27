@@ -1,11 +1,18 @@
+import '../../core/presentation/motion_preferences.dart';
+
 import 'dart:async';
 
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:flutter/rendering.dart' show OverflowBoxFit;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'app_dialog.dart';
-import '../../core/platform/external_links.dart';
+import '../../core/presentation/television_scope.dart';
+import 'television_send_confirmation.dart';
+import 'television_text_field.dart';
+import 'workspace_link.dart';
+import 'content_link_scope.dart';
+import '../../domain/content_link.dart';
 import '../../core/presentation/workspace_activity.dart';
 import '../../core/presentation/page_back_scope.dart';
 import '../../domain/app_failure.dart';
@@ -14,13 +21,18 @@ import '../../domain/user.dart';
 import '../../domain/comment_target.dart';
 import 'app_network_image.dart';
 import 'app_notice.dart';
+import 'app_transitions.dart';
 import 'emoticon_picker_dialog.dart';
-import 'network_avatar.dart';
+import 'scroll_collapsing_header.dart';
+import 'measured_list_view.dart';
 import 'bili_icons.dart';
 import 'comment_rich_content.dart';
 import 'comment_text_styles.dart';
+import 'comment_actions.dart';
+import 'comment_more_menu.dart';
+import 'comment_mention_dialog.dart';
+import '../../features/comments/domain/comment_composer.dart';
 import '../../features/comments/application/comments_controller.dart';
-import '../../features/comments/application/comment_link_resolver.dart';
 import '../../features/comments/domain/comments_repository.dart';
 
 class CommentsPanel extends ConsumerStatefulWidget {
@@ -31,12 +43,20 @@ class CommentsPanel extends ConsumerStatefulWidget {
     this.onSeek,
     this.onLogin,
     this.onOpenUser,
+    this.playbackPosition,
+    this.composerOnly = false,
+    this.scrollToTopRequest = 0,
+    this.onSent,
   });
   final CommentTarget target;
   final int? replyCount;
   final ValueChanged<Duration>? onSeek;
   final VoidCallback? onLogin;
   final ValueChanged<UserId>? onOpenUser;
+  final Duration? Function()? playbackPosition;
+  final bool composerOnly;
+  final int scrollToTopRequest;
+  final VoidCallback? onSent;
   @override
   ConsumerState<CommentsPanel> createState() => _CommentsPanelState();
 }
@@ -47,28 +67,58 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
   final _text = TextEditingController();
   final _focus = FocusNode();
   final _composerFocus = FocusNode(skipTraversal: true);
+  FocusNode? _replyOrigin;
   final _emotePickerOpen = ValueNotifier(false);
-  final _topScroll = ScrollController();
-  final _replyScroll = ScrollController();
+  final _draftVersion = ValueNotifier(0);
+  final _images = <CommentLocalImage>[];
+  final _mentions = <String, UserId>{};
+  bool _syncToDynamic = false, _pickingImages = false;
+  int _draftGeneration = 0;
+  final _topScroll = HeaderScrollController();
+  final _topHeights = MeasuredRowHeights();
+  // Detail always opens at the top; do not retain a PageStorage entry per root.
+  final _replyScroll = HeaderScrollController(
+    keepScrollOffset: false,
+    coordinateWithHeader: true,
+  );
+  var _replyStorage = PageStorageBucket();
   double _topOffset = 0;
   String? _shownRoot;
+  String? _returningRoot;
+  String? _shownFocus;
+  CommentSort? _shownReplySort;
+  bool _loadMoreScheduled = false;
   RequestCancellation? _linkCancellation;
+  ContentLink? _consumedLink;
   @override
   void initState() {
     super.initState();
     _topScroll.addListener(() => _topOffset = _topScroll.offset);
+    // The main list is unmounted while a reply thread is open.
+    PaintingBinding.instance.systemFonts.addListener(_topHeights.clear);
   }
 
   @override
   void didUpdateWidget(covariant CommentsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.scrollToTopRequest != oldWidget.scrollToTopRequest) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final scroll = _shownRoot == null ? _topScroll : _replyScroll;
+        if (scroll.hasClients && scroll.offset != 0) scroll.jumpTo(0);
+      });
+    }
     if (oldWidget.target != widget.target) {
+      _topHeights.clear();
       _linkCancellation?.cancel();
-      _text.clear();
+      _resetDraft();
       _topOffset = 0;
       _shownRoot = null;
+      final target = widget.target;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _topScroll.hasClients) _topScroll.jumpTo(0);
+        if (mounted && widget.target == target && _topScroll.hasClients) {
+          _topScroll.jumpTo(0);
+        }
       });
     }
   }
@@ -77,6 +127,17 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!WorkspaceActivity.isActive(context)) _linkCancellation?.cancel();
+    final link = ContentLinkScope.of(context);
+    final location = link.comment;
+    if (!widget.composerOnly && location != null && link != _consumedLink) {
+      _consumedLink = link;
+      final target = widget.target;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.target == target && _consumedLink == link) {
+          unawaited(ref.read(_provider.notifier).locate(location));
+        }
+      });
+    }
   }
 
   @override
@@ -86,6 +147,8 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
     _focus.dispose();
     _composerFocus.dispose();
     _emotePickerOpen.dispose();
+    _draftVersion.dispose();
+    PaintingBinding.instance.systemFonts.removeListener(_topHeights.clear);
     _topScroll.dispose();
     _replyScroll.dispose();
     super.dispose();
@@ -107,41 +170,204 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
     final target = widget.target;
     final controller = ref.read(_provider.notifier);
     final state = ref.read(_provider);
-    bool isCurrent() =>
-        mounted &&
-        !cancellation.isCancelled &&
-        widget.target == target &&
-        WorkspaceActivity.isActive(context) &&
-        (ModalRoute.of(context)?.isCurrent ?? true) &&
-        controller.isCurrentAccount(state.accountScope, state.sessionEpoch);
-    var opened = false;
     try {
-      final navigate = ref.read(commentVideoNavigatorProvider);
-      if (navigate != null) {
-        final video = await ref
-            .read(commentLinkResolverProvider)
-            .resolve(uri, cancellation);
-        if (!mounted || !isCurrent()) return;
-        if (video != null) {
-          if (ModalRoute.of(context) is PopupRoute) Navigator.of(context).pop();
-          navigate(video);
-          return;
-        }
-      }
-      if (!isCurrent()) return;
-      opened = await ref.read(webLinkOpenerProvider)(uri);
-    } on AppFailure catch (error) {
-      if (mounted && isCurrent() && error.kind != AppFailureKind.cancelled) {
-        showAppNotice(context, error.message);
-      }
-      return;
-    } on PlatformException {
-      opened = false;
+      await context.openBilibiliLink(
+        uri,
+        cancellation: cancellation,
+        dismissPopup: true,
+        isCurrent: () =>
+            widget.target == target &&
+            controller.isCurrentAccount(state.accountScope, state.sessionEpoch),
+        failureMessage: '无法打开浏览器，请稍后重试',
+      );
     } finally {
       if (identical(_linkCancellation, cancellation)) _linkCancellation = null;
     }
-    if (mounted && isCurrent() && !opened) {
-      showAppNotice(context, '无法打开浏览器，请稍后重试');
+  }
+
+  void _handleOpenLink(Uri uri) => unawaited(_openLink(uri));
+
+  void _resetDraft() {
+    _replyOrigin = null;
+    ++_draftGeneration;
+    _text.clear();
+    _images.clear();
+    _mentions.clear();
+    _syncToDynamic = false;
+    _pickingImages = false;
+    _emotePickerOpen.value = false;
+    _draftVersion.value++;
+  }
+
+  Future<void> _pickImages() async {
+    if (_pickingImages) return;
+    final generation = _draftGeneration;
+    final target = widget.target;
+    final provider = _provider;
+    final controller = ref.read(provider.notifier);
+    final state = ref.read(provider);
+    _pickingImages = true;
+    _emotePickerOpen.value = true;
+    _draftVersion.value++;
+    try {
+      final images = await ref.read(commentImagePickerProvider)(
+        CommentLocalImage.maxCount - _images.length,
+        viewId: View.of(context).viewId,
+      );
+      if (!mounted ||
+          generation != _draftGeneration ||
+          widget.target != target ||
+          !controller.isCurrentAccount(
+            state.accountScope,
+            state.sessionEpoch,
+          )) {
+        return;
+      }
+      _images.addAll(images.take(CommentLocalImage.maxCount - _images.length));
+      _draftVersion.value++;
+    } catch (error) {
+      if (mounted &&
+          generation == _draftGeneration &&
+          controller.isCurrentAccount(state.accountScope, state.sessionEpoch)) {
+        showAppNotice(
+          context,
+          error is AppFailure ? error.message : '无法读取图片，请重新选择 JPG、PNG 或 GIF 图片',
+        );
+      }
+    } finally {
+      if (mounted && generation == _draftGeneration) {
+        _pickingImages = false;
+        _emotePickerOpen.value = false;
+        _draftVersion.value++;
+        _focus.requestFocus();
+      }
+    }
+  }
+
+  Future<void> _mention() async {
+    final generation = _draftGeneration;
+    final target = widget.target;
+    final controller = ref.read(_provider.notifier);
+    final state = ref.read(_provider);
+    _emotePickerOpen.value = true;
+    CommentMention? user;
+    try {
+      user = await showAppDialog<CommentMention>(
+        context: context,
+        builder: (_) => CommentMentionDialog(search: controller.searchMentions),
+      );
+    } finally {
+      if (mounted) _emotePickerOpen.value = false;
+    }
+    if (!mounted ||
+        generation != _draftGeneration ||
+        target != widget.target ||
+        !controller.isCurrentAccount(state.accountScope, state.sessionEpoch)) {
+      return;
+    }
+    if (user != null) {
+      _mentions[user.name] = user.id;
+      _text.value = insertCommentEmote(_text.value, '@${user.name} ');
+    }
+    _focus.requestFocus();
+  }
+
+  void _insertPosition() {
+    final position = widget.playbackPosition?.call();
+    if (position == null) {
+      showAppNotice(context, '播放器尚未就绪');
+      return;
+    }
+    final seconds = position.inSeconds;
+    final time = seconds >= 3600
+        ? '${seconds ~/ 3600}:${(seconds ~/ 60 % 60).toString().padLeft(2, '0')}:${(seconds % 60).toString().padLeft(2, '0')}'
+        : '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+    _text.value = insertCommentEmote(_text.value, '$time ');
+    _focus.requestFocus();
+  }
+
+  void _focusReply() {
+    if (TelevisionScope.active(context)) {
+      _replyOrigin = FocusManager.instance.primaryFocus;
+    }
+    _focus.requestFocus();
+  }
+
+  void _restoreReplyOrigin() {
+    final origin = _replyOrigin;
+    _replyOrigin = null;
+    if (origin != null &&
+        origin.context?.mounted == true &&
+        origin.canRequestFocus) {
+      origin.requestFocus();
+    }
+  }
+
+  void _cancelReply() {
+    ref.read(_provider.notifier).cancelTarget();
+    _restoreReplyOrigin();
+  }
+
+  Future<void> _send() async {
+    final state = ref.read(_provider);
+    if (widget.composerOnly && state.replyTarget == null) return;
+    if (!state.signedIn) {
+      _login();
+      return;
+    }
+    final text = _text.text, target = widget.target;
+    final root = state.openRoot?.id;
+    final version = _draftVersion.value;
+    final generation = _draftGeneration;
+    if (TelevisionScope.active(context)) {
+      final recipient = state.replyTarget?.author;
+      final summary = [
+        if (recipient != null) '回复 @$recipient' else '将公开发布这条评论。',
+        if (_images.isNotEmpty) '将上传 ${_images.length} 张图片。',
+        if (_syncToDynamic) '同时分享到动态。',
+      ];
+      if (!await confirmTelevisionSend(
+            context,
+            title: recipient == null ? '发送评论？' : '发送回复？',
+            summary: summary.join('\n'),
+          ) ||
+          !mounted ||
+          target != widget.target ||
+          generation != _draftGeneration ||
+          version != _draftVersion.value ||
+          text != _text.text) {
+        return;
+      }
+      final current = ref.read(_provider);
+      if (current.busy ||
+          current.openRoot?.id != root ||
+          current.replyTarget?.id != state.replyTarget?.id ||
+          !ref
+              .read(_provider.notifier)
+              .isCurrentAccount(state.accountScope, state.sessionEpoch)) {
+        return;
+      }
+    }
+    final ok = await ref
+        .read(_provider.notifier)
+        .send(
+          text,
+          images: List.of(_images),
+          mentions: Map.of(_mentions),
+          syncToDynamic: _syncToDynamic,
+        );
+    if (ok &&
+        mounted &&
+        target == widget.target &&
+        generation == _draftGeneration &&
+        version == _draftVersion.value &&
+        text == _text.text) {
+      final current = ref.read(_provider);
+      if (current.openRoot?.id == root && current.replyTarget == null) {
+        _restoreReplyOrigin();
+        _resetDraft();
+      }
+      widget.onSent?.call();
     }
   }
 
@@ -196,30 +422,109 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
     ref.listen(
       _provider.select((value) => (value.accountScope, value.sessionEpoch)),
       (_, _) {
-        _text.clear();
+        _topHeights.clear();
+        _linkCancellation?.cancel();
+        _resetDraft();
         _topOffset = 0;
         _shownRoot = null;
       },
     );
-    if (_shownRoot != rootId) {
+    if (widget.composerOnly) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Consumer(
+            builder: (context, ref, _) {
+              final message = ref.watch(
+                _provider.select((state) => state.message),
+              );
+              return message == null
+                  ? const SizedBox.shrink()
+                  : Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(message),
+                    );
+            },
+          ),
+          Flexible(child: _composer()),
+        ],
+      );
+    }
+    final focusId = ref.watch(
+      _provider.select((state) => state.focusedCommentId),
+    );
+    final replySort = ref.watch(_provider.select((state) => state.replySort));
+    if (_shownRoot != rootId ||
+        _shownFocus != focusId ||
+        _shownReplySort != replySort) {
+      _returningRoot = rootId == null ? _shownRoot : null;
       _shownRoot = rootId;
+      _shownFocus = focusId;
+      _shownReplySort = replySort;
+      _replyStorage = PageStorageBucket();
       final offset = rootId == null ? _topOffset : 0.0;
       final scroll = rootId == null ? _topScroll : _replyScroll;
+      final target = widget.target;
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && scroll.hasClients) {
-          scroll.jumpTo(offset.clamp(0, scroll.position.maxScrollExtent));
+        // Only flash a row laid out on return, never when recycled later.
+        if (mounted && _shownRoot == rootId) _returningRoot = null;
+        if (mounted &&
+            widget.target == target &&
+            _shownRoot == rootId &&
+            scroll.hasClients) {
+          final targetOffset = offset.clamp(
+            0.0,
+            scroll.position.maxScrollExtent,
+          );
+          // A nested jump also moves the player. A newly opened reply list is
+          // already at zero, so leave the current player height alone.
+          if (scroll.offset != targetOffset) scroll.jumpTo(targetOffset);
         }
       });
     }
+    final replying =
+        TelevisionScope.active(context) &&
+        ref.watch(_provider.select((state) => state.replyTarget != null));
     return PageBackHandler(
-      enabled: rootId != null,
-      onBack: _closeDetail,
+      enabled: rootId != null || replying,
+      onBack: () {
+        if (!replying) return _closeDetail();
+        if (!ref.read(_provider).busy) _cancelReply();
+        return true;
+      },
       child: CustomMultiChildLayout(
         delegate: _CommentsLayoutDelegate(),
         children: [
-          LayoutId(id: _CommentsSlot.header, child: _header()),
-          LayoutId(id: _CommentsSlot.list, child: _list()),
-          LayoutId(id: _CommentsSlot.composer, child: _composer()),
+          LayoutId(
+            id: _CommentsSlot.header,
+            child: ClipRect(
+              child: OverflowBox(
+                minHeight: 0,
+                maxHeight: double.infinity,
+                fit: OverflowBoxFit.deferToChild,
+                alignment: Alignment.topCenter,
+                child: ContentTransition(
+                  identity: rootId,
+                  motion: ContentMotion.label,
+                  child: _header(),
+                ),
+              ),
+            ),
+          ),
+          LayoutId(
+            id: _CommentsSlot.list,
+            child: ContentTransition(
+              identity: rootId,
+              motion: rootId == null
+                  ? ContentMotion.back
+                  : ContentMotion.forward,
+              child: _list(),
+            ),
+          ),
+          LayoutId(
+            id: _CommentsSlot.composer,
+            child: SafeArea(top: false, child: _composer()),
+          ),
         ],
       ),
     );
@@ -230,7 +535,7 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
       ref.watch(
         _provider.select(
           (state) => (
-            state.sort,
+            state.activeSort,
             state.totalCount,
             state.busy,
             state.message,
@@ -243,50 +548,68 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
       final theme = Theme.of(context);
       final styles = CommentTextStyles(theme);
       final root = state.openRoot;
+      Future<void> selectSort(CommentSort sort) {
+        if (root == null) return controller.load(sort: sort);
+        if (sort == CommentSort.hot) return controller.sortReplies(sort);
+        return controller.toggleReplyTimeSort();
+      }
+
+      Widget sortButton(CommentSort sort, String label) => Semantics(
+        selected: state.activeSort == sort,
+        child: TextButton(
+          onPressed: state.busy ? null : () => selectSort(sort),
+          child: Text(
+            label,
+            style: styles.sort.copyWith(
+              color: state.activeSort == sort
+                  ? styles.sort.color
+                  : styles.metadata.color,
+            ),
+          ),
+        ),
+      );
+      final sortButtons = Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Flexible(child: sortButton(CommentSort.hot, '最热')),
+          Text('|', style: theme.textTheme.bodySmall),
+          Flexible(
+            child: root == null || state.replySort == CommentSort.latest
+                ? sortButton(CommentSort.latest, '最新')
+                : sortButton(CommentSort.earliest, '最早'),
+          ),
+        ],
+      );
+
       return Column(
         mainAxisSize: MainAxisSize.min,
         children: [
           if (root == null)
             Padding(
               padding: const EdgeInsets.fromLTRB(14, 4, 8, 2),
-              child: Row(
+              child: OverflowBar(
+                alignment: MainAxisAlignment.spaceBetween,
+                overflowAlignment: OverflowBarAlignment.end,
                 children: [
-                  TextButton(
-                    onPressed: state.busy
-                        ? null
-                        : () => controller.load(sort: CommentSort.hot),
-                    child: Text(
-                      '最热',
-                      style: styles.sort.copyWith(
-                        color: state.sort == CommentSort.hot
-                            ? styles.sort.color
-                            : styles.metadata.color,
+                  sortButtons,
+                  Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (state.totalCount != null)
+                        Flexible(
+                          child: Text(
+                            '${state.totalCount} 条',
+                            style: styles.metadata,
+                          ),
+                        ),
+                      IconButton(
+                        tooltip: '刷新评论',
+                        onPressed: state.busy
+                            ? null
+                            : () => controller.load(refresh: true),
+                        icon: const Icon(Icons.refresh, size: 18),
                       ),
-                    ),
-                  ),
-                  Text('|', style: theme.textTheme.bodySmall),
-                  TextButton(
-                    onPressed: state.busy
-                        ? null
-                        : () => controller.load(sort: CommentSort.latest),
-                    child: Text(
-                      '最新',
-                      style: styles.sort.copyWith(
-                        color: state.sort == CommentSort.latest
-                            ? styles.sort.color
-                            : styles.metadata.color,
-                      ),
-                    ),
-                  ),
-                  const Spacer(),
-                  if (state.totalCount != null)
-                    Text('${state.totalCount} 条', style: styles.metadata),
-                  IconButton(
-                    tooltip: '刷新评论',
-                    onPressed: state.busy
-                        ? null
-                        : () => controller.load(refresh: true),
-                    icon: const Icon(Icons.refresh, size: 18),
+                    ],
                   ),
                 ],
               ),
@@ -295,22 +618,28 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
             Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                Row(
-                  children: [
-                    IconButton(
-                      tooltip: '返回评论',
-                      onPressed: _closeDetail,
-                      icon: const Icon(Icons.arrow_back),
-                    ),
-                    Expanded(
-                      child: Text('评论详情', style: theme.textTheme.titleSmall),
-                    ),
-                    IconButton(
-                      tooltip: '关闭评论详情',
-                      onPressed: _closeDetail,
-                      icon: const Icon(Icons.close),
-                    ),
-                  ],
+                Padding(
+                  padding: const EdgeInsets.only(right: 8),
+                  child: OverflowBar(
+                    alignment: MainAxisAlignment.spaceBetween,
+                    overflowAlignment: OverflowBarAlignment.end,
+                    children: [
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: '返回评论',
+                            onPressed: _closeDetail,
+                            icon: const Icon(Icons.arrow_back),
+                          ),
+                          Flexible(
+                            child: Text('评论详情', style: styles.detailTitle),
+                          ),
+                        ],
+                      ),
+                      sortButtons,
+                    ],
+                  ),
                 ),
                 const Divider(height: 1),
               ],
@@ -329,10 +658,19 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
     focusNode: _composerFocus,
     child: TextFieldTapRegion(
       child: ListenableBuilder(
-        listenable: Listenable.merge([_composerFocus, _emotePickerOpen]),
+        listenable: Listenable.merge([
+          _composerFocus,
+          _emotePickerOpen,
+          _draftVersion,
+          _text,
+        ]),
         builder: (context, _) => _composerContent(
-          expanded: _composerFocus.hasFocus || _emotePickerOpen.value,
-          duration: MediaQuery.disableAnimationsOf(context)
+          expanded:
+              widget.composerOnly ||
+              TelevisionScope.active(context) ||
+              _composerFocus.hasFocus ||
+              _emotePickerOpen.value,
+          duration: shouldReduceMotion(context)
               ? Duration.zero
               : const Duration(milliseconds: 200),
         ),
@@ -362,10 +700,8 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
       final controller = ref.read(_provider.notifier);
       final theme = Theme.of(context);
       final root = state.openRoot;
-      final inputStyle = theme.textTheme.bodyMedium?.copyWith(
-        fontSize: 13,
-        height: 1.4,
-      );
+      final target = widget.target;
+      final styles = CommentTextStyles(theme);
       final iconStyle = IconButton.styleFrom(
         minimumSize: const Size.square(32),
         padding: const EdgeInsets.all(6),
@@ -401,56 +737,141 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
                         Expanded(
                           child: Text(
                             '回复 @${state.replyTarget!.author}',
-                            style: theme.textTheme.bodySmall,
+                            style: styles.metadata,
                           ),
                         ),
-                        IconButton(
-                          tooltip: '取消回复',
-                          style: iconStyle,
-                          onPressed: state.busy
-                              ? null
-                              : controller.cancelTarget,
-                          icon: const Icon(Icons.close, size: 16),
-                        ),
+                        if (!widget.composerOnly)
+                          IconButton(
+                            tooltip: '取消回复',
+                            style: iconStyle,
+                            onPressed: state.busy ? null : _cancelReply,
+                            icon: const Icon(Icons.close, size: 16),
+                          ),
                       ],
                     ),
                   AnimatedSize(
                     duration: duration,
                     curve: Curves.easeOutCubic,
                     alignment: Alignment.topCenter,
-                    child: TextField(
-                      controller: _text,
-                      focusNode: _focus,
-                      // Keep native Enter behavior stable while collapsed.
-                      keyboardType: TextInputType.multiline,
-                      textInputAction: TextInputAction.newline,
-                      style: inputStyle,
-                      readOnly: !state.signedIn,
-                      onTap: state.signedIn ? null : _login,
-                      onTapOutside: (_) => _composerFocus.unfocus(),
-                      minLines: 1,
-                      maxLines: expanded ? 4 : 1,
-                      maxLength: 1000,
-                      decoration: InputDecoration(
-                        hintText: state.signedIn
-                            ? root == null
-                                  ? '发一条友善的评论'
-                                  : '发一条友善的回复'
-                            : '登录后参与评论',
-                        counterText: '',
-                        isDense: true,
-                        filled: true,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 6,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(6),
-                          borderSide: BorderSide.none,
+                    child: TelevisionScope.active(context)
+                        ? state.signedIn
+                              ? TelevisionTextField(
+                                  controller: _text,
+                                  focusNode: _focus,
+                                  autofocus: widget.composerOnly,
+                                  label:
+                                      root == null && state.replyTarget == null
+                                      ? '发一条友善的评论'
+                                      : '发一条友善的回复',
+                                  maxLength: 1000,
+                                  multiline: true,
+                                  enabled: !state.busy && !_pickingImages,
+                                  stillCurrent: () {
+                                    if (!mounted || widget.target != target) {
+                                      return false;
+                                    }
+                                    final current = ref.read(_provider);
+                                    return current.openRoot?.id == root?.id &&
+                                        current.replyTarget?.id ==
+                                            state.replyTarget?.id &&
+                                        controller.isCurrentAccount(
+                                          state.accountScope,
+                                          state.sessionEpoch,
+                                        );
+                                  },
+                                )
+                              : OutlinedButton(
+                                  focusNode: _focus,
+                                  onPressed: _login,
+                                  child: const Text('登录后参与评论'),
+                                )
+                        : TextField(
+                            controller: _text,
+                            focusNode: _focus,
+                            // Keep native Enter behavior stable while collapsed.
+                            keyboardType: TextInputType.multiline,
+                            textInputAction: TextInputAction.newline,
+                            style: styles.input,
+                            readOnly: !state.signedIn,
+                            onTap: state.signedIn ? null : _login,
+                            onTapOutside: (_) => _composerFocus.unfocus(),
+                            minLines: 1,
+                            maxLines: expanded ? 4 : 1,
+                            maxLength: 1000,
+                            decoration: InputDecoration(
+                              hintStyle: state.signedIn
+                                  ? styles.inputHint
+                                  : styles.disabledInput,
+                              hintText: state.signedIn
+                                  ? root == null
+                                        ? '发一条友善的评论'
+                                        : '发一条友善的回复'
+                                  : '登录后参与评论',
+                              counterText: '',
+                              isDense: true,
+                              filled: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 10,
+                                vertical: 6,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(6),
+                                borderSide: BorderSide.none,
+                              ),
+                            ),
+                          ),
+                  ),
+                  if (_images.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      height: 76,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: _images.length,
+                        separatorBuilder: (_, _) => const SizedBox(width: 8),
+                        itemBuilder: (context, index) => SizedBox.square(
+                          dimension: 76,
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Image.memory(
+                                  _images[index].bytes,
+                                  fit: BoxFit.cover,
+                                  cacheWidth: 160,
+                                  errorBuilder: (_, _, _) =>
+                                      const Icon(Icons.broken_image_outlined),
+                                ),
+                              ),
+                              Positioned(
+                                top: 0,
+                                right: 0,
+                                child: IconButton.filledTonal(
+                                  tooltip: '移除图片 ${index + 1}',
+                                  style: iconStyle,
+                                  onPressed: state.busy
+                                      ? null
+                                      : () {
+                                          _images.removeAt(index);
+                                          _draftVersion.value++;
+                                        },
+                                  icon: const Icon(Icons.close, size: 16),
+                                ),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                  ),
+                    if (state.openRoot != null || state.replyTarget != null)
+                      Text(
+                        '图片仅支持主评论，请取消回复后发布',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.error,
+                        ),
+                      ),
+                  ],
                   ExcludeFocus(
                     excluding: !expanded,
                     child: IgnorePointer(
@@ -468,76 +889,7 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
                           ),
                         ),
                         child: expanded
-                            ? Padding(
-                                padding: const EdgeInsets.only(top: 4),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.end,
-                                  children: [
-                                    IconButton(
-                                      tooltip: '选择表情',
-                                      style: iconStyle,
-                                      iconSize: 18,
-                                      onPressed: state.busy ? null : _emotes,
-                                      icon: const Icon(BiliIcons.emoji),
-                                    ),
-                                    const Spacer(),
-                                    FilledButton(
-                                      style: FilledButton.styleFrom(
-                                        minimumSize: const Size(56, 32),
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 12,
-                                          vertical: 6,
-                                        ),
-                                        textStyle: theme.textTheme.labelMedium,
-                                        tapTargetSize:
-                                            MaterialTapTargetSize.shrinkWrap,
-                                      ),
-                                      onPressed:
-                                          state.busy ||
-                                              state.loading ||
-                                              state.replyLoading ||
-                                              state.uncertain.contains('send')
-                                          ? null
-                                          : () async {
-                                              if (!state.signedIn) {
-                                                _login();
-                                                return;
-                                              }
-                                              final submitted = _text.text;
-                                              final submittedTarget =
-                                                  widget.target;
-                                              final submittedRoot =
-                                                  state.openRoot?.id;
-                                              if (await controller.send(
-                                                    submitted,
-                                                  ) &&
-                                                  mounted &&
-                                                  widget.target ==
-                                                      submittedTarget &&
-                                                  _text.text == submitted) {
-                                                final current = ref.read(
-                                                  _provider,
-                                                );
-                                                if (current.openRoot?.id ==
-                                                        submittedRoot &&
-                                                    current.replyTarget ==
-                                                        null) {
-                                                  _text.clear();
-                                                }
-                                              }
-                                            },
-                                      child: state.busy
-                                          ? const SizedBox.square(
-                                              dimension: 16,
-                                              child: CircularProgressIndicator(
-                                                strokeWidth: 2,
-                                              ),
-                                            )
-                                          : const Text('发布'),
-                                    ),
-                                  ],
-                                ),
-                              )
+                            ? _composerToolbar(state, iconStyle)
                             : const SizedBox.shrink(),
                       ),
                     ),
@@ -551,72 +903,297 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
     },
   );
 
+  Widget _composerToolbar(CommentsState state, ButtonStyle iconStyle) {
+    final theme = Theme.of(context);
+    final styles = CommentTextStyles(theme);
+    final toolStyle = iconStyle.copyWith(
+      minimumSize: const WidgetStatePropertyAll(Size.square(40)),
+    );
+    final canEdit = state.signedIn && !state.busy && !_pickingImages;
+    final replying = state.openRoot != null || state.replyTarget != null;
+    final length = _text.text.runes.length;
+    final canSend =
+        canEdit &&
+        (!widget.composerOnly || state.replyTarget != null) &&
+        !state.loading &&
+        !state.replyLoading &&
+        !state.uncertain.contains('send') &&
+        length <= 1000 &&
+        (_text.text.trim().isNotEmpty || _images.isNotEmpty) &&
+        !(replying && _images.isNotEmpty);
+    final tools = Wrap(
+      spacing: 2,
+      children: [
+        IconButton(
+          tooltip: '选择表情',
+          style: toolStyle,
+          iconSize: 18,
+          onPressed: canEdit ? _emotes : null,
+          icon: const Icon(BiliIcons.emoji),
+        ),
+        if (!replying)
+          IconButton(
+            tooltip: '添加图片（最多9张，每张10MB）',
+            style: toolStyle,
+            iconSize: 18,
+            onPressed: canEdit && _images.length < CommentLocalImage.maxCount
+                ? _pickImages
+                : null,
+            icon: const Icon(Icons.add_photo_alternate_outlined),
+          ),
+        IconButton(
+          tooltip: '@用户',
+          style: toolStyle,
+          iconSize: 18,
+          onPressed: canEdit ? _mention : null,
+          icon: const Icon(Icons.alternate_email),
+        ),
+        if (widget.playbackPosition != null)
+          IconButton(
+            tooltip: '插入当前播放时间',
+            style: toolStyle,
+            iconSize: 18,
+            onPressed: canEdit ? _insertPosition : null,
+            icon: const Icon(Icons.schedule_outlined),
+          ),
+        IconButton(
+          tooltip: '同步到动态',
+          style: toolStyle,
+          iconSize: 18,
+          isSelected: _syncToDynamic,
+          onPressed: canEdit
+              ? () {
+                  _syncToDynamic = !_syncToDynamic;
+                  _draftVersion.value++;
+                }
+              : null,
+          icon: const Icon(Icons.repeat),
+          selectedIcon: Icon(Icons.repeat, color: theme.colorScheme.primary),
+        ),
+      ],
+    );
+    final submit = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Flexible(
+          child: Text(
+            '$length/1000',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: styles.counter.copyWith(
+              color: length > 1000
+                  ? theme.colorScheme.error
+                  : styles.counter.color,
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(56, 32),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            textStyle: styles.submit,
+            foregroundColor: Colors.white,
+            disabledForegroundColor: styles.metadata.color,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          onPressed: canSend ? _send : null,
+          child: state.busy
+              ? const SizedBox.square(
+                  dimension: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Text('发布'),
+        ),
+      ],
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_syncToDynamic)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Text(
+                '发布时同步到动态',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.primary,
+                ),
+              ),
+            ),
+          // Measure the current tools and scaled text before deciding to wrap.
+          OverflowBar(
+            alignment: MainAxisAlignment.spaceBetween,
+            spacing: 8,
+            overflowAlignment: OverflowBarAlignment.end,
+            overflowSpacing: 4,
+            children: [tools, submit],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _more(BuildContext anchor, CommentEntry comment) {
+    final target = widget.target;
+    unawaited(
+      showCommentMoreMenu(
+        context: context,
+        anchor: anchor,
+        ref: ref,
+        provider: _provider,
+        id: comment.id,
+        isCurrent: () =>
+            mounted &&
+            widget.target == target &&
+            WorkspaceActivity.isActive(context),
+      ),
+    );
+  }
+
   Widget _entry(
     CommentEntry comment, {
     required bool preview,
     bool root = false,
-  }) => Consumer(
-    key: ValueKey((root ? 'comment-root' : 'comment', comment.id)),
-    builder: (context, ref, _) {
-      final busy = ref.watch(
-        _provider.select(
-          (state) =>
-              state.busy ||
-              state.loading ||
-              state.replyLoading ||
-              state.uncertain.contains('like:${comment.id}'),
-        ),
-      );
-      final controller = ref.read(_provider.notifier);
-      void reply() {
-        if (!ref.read(_provider).signedIn) {
-          _login();
-          return;
-        }
-        controller.target(comment);
-        _focus.requestFocus();
-      }
+    bool layoutOnly = false,
+  }) {
+    final tile = _CommentTile(
+      provider: _provider,
+      comment: comment,
+      preview: preview,
+      layoutOnly: layoutOnly,
+      onOpenUser: widget.onOpenUser,
+      onOpenLink: _handleOpenLink,
+      onSeek: widget.onSeek,
+      onLogin: _login,
+      onReplyFocus: _focusReply,
+      onMore: _more,
+    );
+    final returning = preview && !layoutOnly && _returningRoot == comment.id;
+    return DecoratedBox(
+      key: ValueKey((root ? 'comment-root' : 'comment', comment.id)),
+      decoration: BoxDecoration(
+        color:
+            ref.watch(_provider.select((state) => state.focusedCommentId)) ==
+                comment.id
+            ? Theme.of(context).colorScheme.primaryContainer
+                  .withValues(alpha: 0.4)
+            : null,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: returning && AppTransitionScope.enabledOf(context)
+          ? TweenAnimationBuilder<double>(
+              duration: const Duration(milliseconds: 270),
+              tween: Tween(begin: .35, end: 0),
+              child: tile,
+              builder: (context, alpha, child) => ColoredBox(
+                color: Theme.of(context).colorScheme.primaryContainer
+                    .withValues(alpha: alpha),
+                child: child,
+              ),
+            )
+          : tile,
+    );
+  }
 
-      return _CommentTile(
-        comment: comment,
-        preview: preview,
-        busy: busy,
-        onOpenUser: widget.onOpenUser,
-        onOpenLink: (uri) => unawaited(_openLink(uri)),
-        onSeek: widget.onSeek,
-        onLike: () => ref.read(_provider).signedIn
-            ? controller.toggleLike(comment)
-            : _login(),
-        onReply: reply,
-        onOpen: () => controller.openReplies(comment),
-      );
-    },
-  );
+  static const _loadMoreExtent = 240.0;
+
+  void _scheduleLoadMore(BuildContext context, {ScrollMetrics? metrics}) {
+    if (_loadMoreScheduled ||
+        (metrics != null && metrics.extentAfter > _loadMoreExtent) ||
+        widget.composerOnly ||
+        widget.target.oid.isEmpty ||
+        !WorkspaceActivity.isActive(context)) {
+      return;
+    }
+    final current = ref.read(_provider);
+    final inReplies = current.openRoot != null;
+    if (current.busy ||
+        (inReplies ? current.replyLoading : current.loading) ||
+        (inReplies ? current.replyLoadFailed : current.loadFailed) ||
+        !(inReplies ? current.replyHasMore : current.hasMore) ||
+        (inReplies ? current.replyPage : current.page) == 0) {
+      return;
+    }
+    _loadMoreScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _loadMoreScheduled = false;
+      if (!mounted ||
+          !context.mounted ||
+          widget.composerOnly ||
+          widget.target.oid.isEmpty ||
+          !WorkspaceActivity.isActive(context)) {
+        return;
+      }
+      // Read the current branch after layout: a target/account/detail switch
+      // may have replaced the list since the notification was dispatched.
+      final state = ref.read(_provider);
+      final replies = state.openRoot != null;
+      if (state.busy ||
+          (replies ? state.replyLoading : state.loading) ||
+          (replies ? state.replyLoadFailed : state.loadFailed) ||
+          !(replies ? state.replyHasMore : state.hasMore) ||
+          (replies ? state.replyPage : state.page) == 0) {
+        return;
+      }
+      final scroll = replies ? _replyScroll : _topScroll;
+      if (!scroll.hasClients ||
+          !scroll.position.hasContentDimensions ||
+          scroll.position.extentAfter > _loadMoreExtent) {
+        return;
+      }
+      final controller = ref.read(_provider.notifier);
+      unawaited(replies ? controller.loadReplies() : controller.load());
+    }, debugLabel: 'CommentsPanel.loadMore');
+    // Metrics can arrive after layout. Request one check, without polling.
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
 
   Widget _list() => Consumer(
     builder: (context, ref, _) {
       ref.watch(
         _provider.select(
           (state) => (
-            state.items,
-            state.replyItems,
+            state.openRoot == null ? state.items : state.replyItems,
             state.openRoot,
-            state.sort,
-            state.loading,
-            state.replyLoading,
-            state.hasMore,
-            state.replyHasMore,
+            state.activeSort,
+            state.openRoot == null ? state.loading : state.replyLoading,
+            state.openRoot == null ? state.hasMore : state.replyHasMore,
+            state.openRoot == null ? state.loadFailed : state.replyLoadFailed,
             state.message,
-            state.totalCount,
+            state.openRoot == null ? state.totalCount : null,
+            state.focusedCommentId,
           ),
         ),
       );
       final state = ref.read(_provider);
       final root = state.openRoot;
-      final comments = root == null ? state.items : state.replyItems;
+      ref.listen(_provider.select((state) => state.busy), (previous, busy) {
+        if (previous == true && !busy) _scheduleLoadMore(context);
+      });
+      final active = WorkspaceActivity.isActive(context);
+      _topScroll.configure(context, active: active && root == null);
+      _replyScroll.configure(context, active: active && root != null);
+      _scheduleLoadMore(context);
+      final focused = root == null || root.id == state.focusedCommentId
+          ? null
+          : state.replyItems
+                .where((entry) => entry.id == state.focusedCommentId)
+                .firstOrNull;
+      final comments = root == null
+          ? state.items
+          : focused == null
+          ? state.replyItems
+          : state.replyItems.where((entry) => entry.id != focused.id).toList();
       final loading = root == null ? state.loading : state.replyLoading;
       final more = root == null ? state.hasMore : state.replyHasMore;
-      final prefix = root == null ? 0 : 2;
+      // Put the addressed reply first, so even a long root cannot hide it.
+      final prefix = root == null
+          ? 0
+          : focused == null
+          ? 2
+          : 4;
       if (!identical(_indexedComments, comments)) {
         _indexedComments = comments;
         _commentIndices = {
@@ -624,77 +1201,161 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
             comments[index].id: index,
         };
       }
-      return ListView.builder(
-        controller: root == null ? _topScroll : _replyScroll,
-        key: PageStorageKey(
-          'comments:${widget.target.type.name}:${widget.target.oid}:${root?.id ?? state.sort.name}',
-        ),
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-        itemCount: prefix + comments.length + 1,
-        findChildIndexCallback: (key) {
-          if (key is! ValueKey<(String, String)>) return null;
-          if (key.value.$1 == 'comment-root') {
-            return root?.id == key.value.$2 ? 0 : null;
-          }
-          final index = _commentIndices[key.value.$2];
-          return index == null ? null : prefix + index;
-        },
-        itemBuilder: (context, index) {
-          if (root != null && index < prefix) {
-            return index == 0
-                ? _entry(root, preview: false, root: true)
-                : Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                    child: Text(
-                      '全部回复 ${root.replyCount}',
-                      style: Theme.of(context).textTheme.titleSmall,
-                    ),
-                  );
-          }
-          final commentIndex = index - prefix;
-          if (commentIndex < comments.length) {
-            return _entry(comments[commentIndex], preview: root == null);
-          }
-          if (loading) {
-            return const Padding(
-              padding: EdgeInsets.all(20),
-              child: Center(
-                child: SizedBox.square(
-                  dimension: 22,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              ),
-            );
-          }
-          if (comments.isEmpty) {
-            return Padding(
-              padding: const EdgeInsets.symmetric(vertical: 24),
-              child: Column(
-                children: [
-                  Text(
-                    state.message != null
-                        ? '暂时无法加载评论'
-                        : (root?.replyCount ?? state.totalCount ?? 0) > 0 ||
-                              (root == null && (widget.replyCount ?? 0) > 0)
-                        ? '当前会话未返回可展示的评论'
-                        : '还没有评论，来聊聊吧',
-                  ),
-                  if (more) _loadMore(root),
-                ],
-              ),
-            );
-          }
-          if (more) return _loadMore(root);
-          return Center(
-            child: Padding(
-              padding: const EdgeInsets.all(12),
-              child: Text(
-                comments.length >= 500 ? '已显示 500 条评论' : '没有更多了',
-                style: Theme.of(context).textTheme.bodySmall,
+      Widget footer(BuildContext context) {
+        if (loading) {
+          return const Padding(
+            padding: EdgeInsets.all(20),
+            child: Center(
+              child: SizedBox.square(
+                dimension: 22,
+                child: CircularProgressIndicator(strokeWidth: 2),
               ),
             ),
           );
+        }
+        if (comments.isEmpty) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 24),
+            child: Column(
+              children: [
+                Text(
+                  state.message != null
+                      ? '暂时无法加载评论'
+                      : (root?.replyCount ?? state.totalCount ?? 0) > 0 ||
+                            (root == null && (widget.replyCount ?? 0) > 0)
+                      ? '当前会话未返回可展示的评论'
+                      : '还没有评论，来聊聊吧',
+                  style: CommentTextStyles(Theme.of(context)).empty,
+                ),
+                if (more) _loadMore(root),
+              ],
+            ),
+          );
+        }
+        if (more) return _loadMore(root);
+        return Center(
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Text(
+              comments.length >= 500 ? '已显示 500 条评论' : '没有更多了',
+              style: CommentTextStyles(Theme.of(context)).footer,
+            ),
+          ),
+        );
+      }
+
+      Widget row(BuildContext context, int index, {bool layoutOnly = false}) {
+        if (root != null && index < prefix) {
+          if (focused != null && index < 2) {
+            return index == 0
+                ? _entry(focused, preview: false, layoutOnly: layoutOnly)
+                : Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    child: Text(
+                      '原评论',
+                      style: CommentTextStyles(Theme.of(context)).sectionTitle,
+                    ),
+                  );
+          }
+          return index == (focused == null ? 0 : 2)
+              ? _entry(root, preview: false, root: true, layoutOnly: layoutOnly)
+              : Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Text(
+                    '全部回复 ${root.replyCount}',
+                    style: CommentTextStyles(Theme.of(context)).sectionTitle,
+                  ),
+                );
+        }
+        final commentIndex = index - prefix;
+        if (commentIndex < comments.length) {
+          return _entry(
+            comments[commentIndex],
+            preview: root == null,
+            layoutOnly: layoutOnly,
+          );
+        }
+        return footer(context);
+      }
+
+      final list = MeasuredListView(
+        key: ValueKey((widget.target, root?.id, state.activeSort)),
+        heights: root == null ? _topHeights : null,
+        controller: root == null ? _topScroll : _replyScroll,
+        storageKey: PageStorageKey(
+          'comments:${widget.target.type.name}:${widget.target.oid}:${root?.id ?? state.sort.name}',
+        ),
+        // The first comment already has 12px above its author header.
+        padding: EdgeInsets.fromLTRB(
+          16,
+          root == null && comments.isNotEmpty ? 0 : 8,
+          16,
+          12,
+        ),
+        identities: [
+          if (root != null) ...[
+            if (focused != null) ...[(focused, false), ('original',)],
+            (root, false),
+            ('replies', root.replyCount),
+          ],
+          for (final comment in comments) (comment, root == null),
+          (
+            'footer',
+            loading,
+            more,
+            comments.length,
+            state.message,
+            state.totalCount,
+            root?.replyCount,
+            widget.replyCount,
+          ),
+        ],
+        findChildIndexCallback: (key) {
+          if (key is! ValueKey<(String, String)>) return null;
+          if (key.value.$1 == 'comment-root') {
+            return root?.id == key.value.$2 ? (focused == null ? 0 : 2) : null;
+          }
+          if (focused?.id == key.value.$2) return 0;
+          final index = _commentIndices[key.value.$2];
+          return index == null ? null : prefix + index;
         },
+        itemBuilder: (context, index) => row(context, index),
+        layoutBuilder: (context, index) => UncontrolledProviderScope(
+          container: ProviderScope.containerOf(context, listen: false),
+          child: Material(
+            type: MaterialType.transparency,
+            child: row(context, index, layoutOnly: true),
+          ),
+        ),
+      );
+      // NestedScrollView creates positions with persistence enabled itself.
+      // Bound reply storage to this one detail visit despite that default.
+      return NotificationListener<ScrollMetricsNotification>(
+        onNotification: (notification) {
+          if (notification.depth == 0 &&
+              notification.metrics.axis == Axis.vertical) {
+            _scheduleLoadMore(context, metrics: notification.metrics);
+          }
+          return false;
+        },
+        child: NotificationListener<ScrollNotification>(
+          onNotification: (notification) {
+            if (notification.depth == 0 &&
+                notification.metrics.axis == Axis.vertical &&
+                switch (notification) {
+                  ScrollUpdateNotification(:final scrollDelta) =>
+                    (scrollDelta ?? 0) > 0,
+                  OverscrollNotification(:final overscroll) => overscroll > 0,
+                  _ => false,
+                }) {
+              _scheduleLoadMore(context, metrics: notification.metrics);
+            }
+            return false;
+          },
+          child: root == null
+              ? list
+              : PageStorage(bucket: _replyStorage, child: list),
+        ),
       );
     },
   );
@@ -710,7 +1371,12 @@ class _CommentsPanelState extends ConsumerState<CommentsPanel> {
               ? null
               : () =>
                     root == null ? controller.load() : controller.loadReplies(),
-          child: Text(state.message == null ? '加载更多' : '重试加载'),
+          child: Text(
+            (root == null ? state.loadFailed : state.replyLoadFailed)
+                ? '重试加载'
+                : '加载更多',
+            style: CommentTextStyles(Theme.of(context)).footer,
+          ),
         ),
       );
     },
@@ -779,86 +1445,160 @@ final class _CommentEmoteDialog extends ConsumerWidget {
   }
 }
 
-class _CommentTile extends StatelessWidget {
+class _CommentTile extends ConsumerStatefulWidget {
   const _CommentTile({
+    required this.provider,
     required this.comment,
-    required this.busy,
-    required this.onLike,
-    required this.onReply,
-    required this.onOpen,
+    required this.onLogin,
+    required this.onReplyFocus,
+    required this.onMore,
     this.preview = true,
+    this.layoutOnly = false,
     this.onOpenUser,
     required this.onOpenLink,
     this.onSeek,
   });
+  final NotifierProvider<CommentsController, CommentsState> provider;
   final CommentEntry comment;
   final ValueChanged<UserId>? onOpenUser;
   final ValueChanged<Uri> onOpenLink;
   final ValueChanged<Duration>? onSeek;
-  final bool busy, preview;
-  final VoidCallback onLike, onReply, onOpen;
+  final bool preview;
+  final bool layoutOnly;
+  final VoidCallback onLogin, onReplyFocus;
+  final void Function(BuildContext, CommentEntry) onMore;
+
   @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context), c = comment;
+  ConsumerState<_CommentTile> createState() => _CommentTileState();
+}
+
+class _CommentTileState extends ConsumerState<_CommentTile> {
+  Widget? _content;
+
+  @override
+  void didUpdateWidget(covariant _CommentTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.provider != widget.provider ||
+        !identical(oldWidget.comment, widget.comment) ||
+        oldWidget.preview != widget.preview ||
+        oldWidget.layoutOnly != widget.layoutOnly ||
+        oldWidget.onOpenUser != widget.onOpenUser ||
+        oldWidget.onOpenLink != widget.onOpenLink ||
+        oldWidget.onSeek != widget.onSeek) {
+      _content = null;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _content = null;
+  }
+
+  bool _busy(WidgetRef ref) => ref.watch(
+    widget.provider.select(
+      (state) => state.busy || state.loading || state.replyLoading,
+    ),
+  );
+
+  void _like() {
+    if (ref.read(widget.provider).signedIn) {
+      unawaited(ref.read(widget.provider.notifier).toggleLike(widget.comment));
+    } else {
+      widget.onLogin();
+    }
+  }
+
+  void _reply() {
+    if (!ref.read(widget.provider).signedIn) {
+      widget.onLogin();
+      return;
+    }
+    ref.read(widget.provider.notifier).target(widget.comment);
+    widget.onReplyFocus();
+  }
+
+  void _open() =>
+      unawaited(ref.read(widget.provider.notifier).openReplies(widget.comment));
+
+  @override
+  Widget build(BuildContext context) => _content ??= _buildContent(context);
+
+  Widget _preview({
+    required Widget Function(BuildContext, WidgetRef, Widget?) builder,
+    required Widget child,
+  }) => widget.layoutOnly ? child : Consumer(builder: builder, child: child);
+
+  // Only mounted rows retain content. Busy/loading changes rebuild controls,
+  // while pagination can reuse the rich text, images and author header.
+  Widget _buildContent(BuildContext context) {
+    final theme = Theme.of(context), c = widget.comment;
+    final hasReplyPreview =
+        widget.preview && (c.replyCount > 0 || c.replies.isNotEmpty);
+    final onOpenUser = widget.onOpenUser;
+    final onOpenLink = widget.onOpenLink;
+    final onSeek = widget.onSeek;
     final styles = CommentTextStyles(theme);
     return Padding(
       padding: const EdgeInsets.only(top: 12),
-      child: Row(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          InkWell(
-            onTap: c.authorId?.isValid == true && onOpenUser != null
-                ? () => onOpenUser!(c.authorId!)
-                : null,
-            child: NetworkAvatar(url: c.avatarUrl, name: c.author, radius: 15),
+          CommentAuthorHeader(
+            comment: c,
+            onOpenUser: onOpenUser,
+            layoutOnly: widget.layoutOnly,
           ),
-          const SizedBox(width: 12),
-          Expanded(
+          Padding(
+            padding: const EdgeInsets.only(
+              left: CommentAuthorHeader.contentIndent,
+            ),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                CommentAuthorHeader(comment: c, onOpenUser: onOpenUser),
                 const SizedBox(height: 8),
                 CommentRichContent(
                   comment: c,
                   onOpenUser: onOpenUser,
                   onOpenLink: onOpenLink,
                   onSeek: onSeek,
+                  layoutOnly: widget.layoutOnly,
                 ),
                 if (c.visibility == CommentVisibility.restricted)
                   Padding(
                     padding: const EdgeInsets.only(top: 4),
                     child: Text('暂未公开', style: styles.metadata),
                   ),
-                Row(
-                  children: [
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      onPressed: busy ? null : onLike,
-                      iconSize: 16,
-                      color: c.liked
-                          ? theme.colorScheme.primary
-                          : theme.colorScheme.outline,
-                      icon: Icon(
-                        BiliIcons.like,
-                        semanticLabel: c.liked ? '取消点赞评论' : '点赞评论',
-                      ),
+                if (widget.layoutOnly)
+                  CommentActions(
+                    comment: c,
+                    busy: true,
+                    hasReplyPreview: hasReplyPreview,
+                    onLike: _like,
+                    onReply: _reply,
+                    onMore: null,
+                  )
+                else
+                  Consumer(
+                    builder: (context, ref, _) {
+                      final busy = _busy(ref);
+                      return CommentActions(
+                        comment: c,
+                        busy: busy,
+                        hasReplyPreview: hasReplyPreview,
+                        onLike: _like,
+                        onReply: _reply,
+                        onMore: (anchor) => widget.onMore(anchor, c),
+                      );
+                    },
+                  ),
+                if (hasReplyPreview)
+                  _preview(
+                    builder: (context, ref, child) => InkWell(
+                      onTap: _busy(ref) ? null : _open,
+                      borderRadius: BorderRadius.circular(5),
+                      child: child,
                     ),
-                    Text('${c.likeCount}', style: styles.action),
-                    const SizedBox(width: 12),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      onPressed: busy ? null : onReply,
-                      iconSize: 17,
-                      color: theme.colorScheme.outline,
-                      icon: const Icon(BiliIcons.reply, semanticLabel: '回复评论'),
-                    ),
-                  ],
-                ),
-                if (preview && (c.replyCount > 0 || c.replies.isNotEmpty))
-                  InkWell(
-                    onTap: busy ? null : onOpen,
-                    borderRadius: BorderRadius.circular(5),
                     child: Container(
                       width: double.infinity,
                       padding: const EdgeInsets.all(10),
@@ -875,38 +1615,46 @@ class _CommentTile extends StatelessWidget {
                               .map(
                                 (r) => Padding(
                                   padding: const EdgeInsets.only(bottom: 4),
-                                  child: Column(
+                                  child: Row(
                                     crossAxisAlignment:
                                         CrossAxisAlignment.start,
                                     children: [
-                                      InkWell(
-                                        onTap:
-                                            r.authorId?.isValid == true &&
-                                                onOpenUser != null
-                                            ? () => onOpenUser!(r.authorId!)
-                                            : null,
-                                        child: Text(
-                                          '${r.author}：',
-                                          style: styles.previewAuthor,
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            CommentRichContent(
+                                              comment: r,
+                                              onOpenUser: onOpenUser,
+                                              compact: true,
+                                              onOpenLink: onOpenLink,
+                                              onSeek: onSeek,
+                                              layoutOnly: widget.layoutOnly,
+                                            ),
+                                            if (r.visibility ==
+                                                CommentVisibility.restricted)
+                                              Text(
+                                                '暂未公开',
+                                                style: styles.metadata,
+                                              ),
+                                          ],
                                         ),
                                       ),
-                                      CommentRichContent(
-                                        comment: r,
-                                        onOpenUser: onOpenUser,
+                                      CommentMoreButton(
                                         compact: true,
-                                        onOpenLink: onOpenLink,
-                                        onSeek: onSeek,
+                                        onMore: widget.layoutOnly
+                                            ? null
+                                            : (anchor) =>
+                                                  widget.onMore(anchor, r),
                                       ),
-                                      if (r.visibility ==
-                                          CommentVisibility.restricted)
-                                        Text('暂未公开', style: styles.metadata),
                                     ],
                                   ),
                                 ),
                               ),
                           Text(
                             '共 ${c.replyCount} 条回复 ›',
-                            style: styles.metadata.copyWith(
+                            style: styles.link.copyWith(
                               color: theme.colorScheme.primary,
                             ),
                           ),
@@ -914,7 +1662,7 @@ class _CommentTile extends StatelessWidget {
                       ),
                     ),
                   ),
-                const SizedBox(height: 14),
+                SizedBox(height: widget.preview ? 14 : 4),
                 Divider(
                   height: 1,
                   color: theme.dividerColor.withValues(alpha: .35),
@@ -930,23 +1678,23 @@ class _CommentTile extends StatelessWidget {
 
 enum _CommentsSlot { header, list, composer }
 
-/// Measure controls and the draft first. When a keyboard leaves too little
-/// height, the composer scrolls within the real remaining space.
+/// Reserve the draft before the header/list. A landscape keyboard may leave
+/// room only for editing; the reading controls must yield that space first.
 class _CommentsLayoutDelegate extends MultiChildLayoutDelegate {
   @override
   void performLayout(Size size) {
-    final header = layoutChild(
-      _CommentsSlot.header,
+    final composer = layoutChild(
+      _CommentsSlot.composer,
       BoxConstraints.tightFor(width: size.width)
           .copyWith(maxHeight: size.height),
     );
-    positionChild(_CommentsSlot.header, Offset.zero);
-    final available = (size.height - header.height).clamp(0.0, size.height);
-    final composer = layoutChild(
-      _CommentsSlot.composer,
+    final available = (size.height - composer.height).clamp(0.0, size.height);
+    final header = layoutChild(
+      _CommentsSlot.header,
       BoxConstraints.tightFor(width: size.width).copyWith(maxHeight: available),
     );
-    final listHeight = (available - composer.height).clamp(0.0, available);
+    positionChild(_CommentsSlot.header, Offset.zero);
+    final listHeight = (available - header.height).clamp(0.0, available);
     layoutChild(
       _CommentsSlot.list,
       BoxConstraints.tight(Size(size.width, listHeight)),

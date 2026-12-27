@@ -1,11 +1,19 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../domain/video.dart';
+import '../../../core/network/api_requests.dart';
+import '../../../core/presentation/television_scope.dart';
+import '../../../shared/ui/television_danmaku_input.dart';
 import '../../../shared/ui/app_notice.dart';
+import '../../../shared/ui/danmaku_composer_draft.dart';
+import '../../../shared/ui/danmaku_send_style_button.dart';
+import '../../playback/application/playback_session.dart';
+import '../../settings/application/settings_controller.dart';
 import '../application/pgc_danmaku_controller.dart';
 import '../domain/pgc_danmaku_repository.dart';
 import '../domain/pgc_repository.dart';
+import '../../auth/application/auth_controller.dart';
 
 final class PgcDanmakuComposer extends ConsumerStatefulWidget {
   const PgcDanmakuComposer({
@@ -21,8 +29,14 @@ final class PgcDanmakuComposer extends ConsumerStatefulWidget {
 }
 
 final class _PgcDanmakuComposerState extends ConsumerState<PgcDanmakuComposer> {
-  final _text = TextEditingController();
-  int _mode = 1, _color = 0xffffff;
+  final _localText = TextEditingController();
+  late TextEditingController _text;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _text = DanmakuComposerDraft.maybeOf(context) ?? _localText;
+  }
 
   PgcDanmakuTarget get _target => (
     episodeId: widget.episode.episodeId,
@@ -32,16 +46,17 @@ final class _PgcDanmakuComposerState extends ConsumerState<PgcDanmakuComposer> {
 
   @override
   void dispose() {
-    _text.dispose();
+    _localText.dispose();
     super.dispose();
   }
 
   @override
   void didUpdateWidget(covariant PgcDanmakuComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.episode.id != widget.episode.id ||
-        oldWidget.episode.cid != widget.episode.cid ||
-        oldWidget.episode.bvid != widget.episode.bvid) {
+    if (identical(_text, _localText) &&
+        (oldWidget.episode.id != widget.episode.id ||
+            oldWidget.episode.cid != widget.episode.cid ||
+            oldWidget.episode.bvid != widget.episode.bvid)) {
       _text.clear();
     }
   }
@@ -55,9 +70,21 @@ final class _PgcDanmakuComposerState extends ConsumerState<PgcDanmakuComposer> {
     }
     final text = _text.text.trim();
     if (text.isEmpty) return;
+    if (TelevisionScope.active(context) && text.runes.length > 100) {
+      showAppNotice(context, '弹幕最多 100 字，请缩短后发送');
+      return;
+    }
+    final style = ref.read(playbackSessionProvider).danmakuSendStyle.value;
+    final clearSentDraft = DanmakuComposerDraft.clearSentOf(context);
     final success = await ref
         .read(provider.notifier)
-        .send(text, mode: _mode, color: _color);
+        .send(
+          text,
+          mode: style.mode,
+          color: style.color,
+          colorful: style.colorful,
+        );
+    if (success) clearSentDraft?.call(text);
     if (!mounted || _target != target) return;
     if (success && _text.text.trim() == text) _text.clear();
     final message = ref.read(provider).message;
@@ -67,10 +94,16 @@ final class _PgcDanmakuComposerState extends ConsumerState<PgcDanmakuComposer> {
   @override
   Widget build(BuildContext context) {
     if (!widget.episode.playable) return const SizedBox.shrink();
-    final state = ref.watch(pgcDanmakuControllerProvider(_target));
+    final provider = pgcDanmakuControllerProvider(_target);
+    final state = ref.watch(provider);
+    final session = ref.watch(playbackSessionProvider);
+    final tv = TelevisionScope.active(context);
+    final epoch = tv ? ref.read(sessionEpochProvider)() : null;
+    final generation = tv ? session.sourceGeneration : null;
+    final source = tv ? _target : null;
     return Container(
       height: (MediaQuery.textScalerOf(context).scale(12) + 20).clamp(
-        36,
+        tv ? 56 : 44,
         double.infinity,
       ),
       decoration: BoxDecoration(
@@ -79,59 +112,74 @@ final class _PgcDanmakuComposerState extends ConsumerState<PgcDanmakuComposer> {
       ),
       child: Row(
         children: [
-          PopupMenuButton<(int, int)>(
-            tooltip: '发送弹幕样式',
-            icon: const Icon(Icons.text_fields, size: 18),
-            onSelected: (value) => setState(() {
-              _mode = value.$1;
-              _color = value.$2;
-            }),
-            itemBuilder: (_) => [
-              for (final (mode, label) in const [
-                (1, '滚动'),
-                (5, '顶部'),
-                (4, '底部'),
-              ])
-                PopupMenuItem(
-                  value: (mode, _color),
-                  child: Text('${_mode == mode ? '✓ ' : ''}$label'),
-                ),
-              for (final (color, label) in const [
-                (0xffffff, '白色'),
-                (0xff6699, '粉色'),
-                (0xffd700, '金色'),
-                (0x00a1d6, '蓝色'),
-              ])
-                PopupMenuItem(
-                  value: (_mode, color),
-                  child: Text('${_color == color ? '✓ ' : ''}$label'),
-                ),
-            ],
+          DanmakuSendStyleButton(
+            canSendColorful: ref.watch(authControllerProvider).isVip,
+            style: session.danmakuSendStyle,
+            onChanged: (style) async {
+              await ref
+                  .read(settingsControllerProvider.notifier)
+                  .setDanmakuSendStyle(style);
+              if (mounted) {
+                session.setDanmakuSendStyle(
+                  ref
+                      .read(settingsControllerProvider)
+                      .requireValue
+                      .danmakuSendStyle,
+                );
+              }
+            },
+            enabled: !state.busy,
           ),
           Expanded(
-            child: TextField(
-              controller: _text,
-              maxLength: 100,
-              enabled: !state.busy,
-              style: const TextStyle(fontSize: 12, color: Colors.white),
-              onSubmitted: (_) => _send(),
-              decoration: InputDecoration(
-                hintText: state.signedIn ? '发个友善的弹幕见证当下' : '登录后发送弹幕',
-                hintStyle: const TextStyle(fontSize: 12, color: Colors.white60),
-                counterText: '',
-                isDense: true,
-                border: InputBorder.none,
-                contentPadding: const EdgeInsets.symmetric(vertical: 10),
+            child: tv
+                ? TelevisionDanmakuInput(
+                    controller: _text,
+                    signedIn: state.signedIn,
+                    busy: state.busy,
+                    stillCurrent: () =>
+                        mounted &&
+                        _target == source &&
+                        session.sourceGeneration == generation &&
+                        ref.read(sessionEpochProvider)() == epoch,
+                  )
+                : TextField(
+                    autofocus: DanmakuComposerDraft.autofocusOf(context),
+                    controller: _text,
+                    maxLength: 100,
+                    enabled: !state.busy,
+                    style: const TextStyle(fontSize: 12, color: Colors.white),
+                    onSubmitted: (_) => _send(),
+                    decoration: InputDecoration(
+                      hintText: state.signedIn ? '发个友善的弹幕见证当下' : '登录后发送弹幕',
+                      hintStyle: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.white60,
+                      ),
+                      counterText: '',
+                      isDense: true,
+                      border: InputBorder.none,
+                      contentPadding: const EdgeInsets.symmetric(vertical: 10),
+                    ),
+                  ),
+          ),
+          if (state.uncertain)
+            Tooltip(
+              message: '核对上一条弹幕的发送结果后恢复发送',
+              child: TextButton(
+                onPressed: state.busy
+                    ? null
+                    : ref.read(provider.notifier).acknowledgeUncertain,
+                child: const Text('已核对', style: TextStyle(fontSize: 12)),
+              ),
+            )
+          else
+            TextButton(
+              onPressed: state.busy ? null : _send,
+              child: Text(
+                state.busy ? '发送中' : '发送',
+                style: const TextStyle(fontSize: 12),
               ),
             ),
-          ),
-          TextButton(
-            onPressed: state.busy || state.uncertain ? null : _send,
-            child: Text(
-              state.busy ? '发送中' : '发送',
-              style: const TextStyle(fontSize: 12),
-            ),
-          ),
         ],
       ),
     );

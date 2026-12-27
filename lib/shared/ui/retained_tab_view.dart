@@ -1,10 +1,13 @@
+import '../../core/presentation/motion_preferences.dart';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/rendering.dart' show ScrollDirection;
 
 import '../../core/presentation/workspace_activity.dart';
+import '../../core/presentation/television_scope.dart';
 import 'app_network_image.dart';
 import 'state_view.dart';
 import 'tab_paging_motion.dart';
@@ -84,6 +87,7 @@ final class RetainedTabView<T extends Object> extends StatefulWidget {
     required this.tabs,
     required this.onChanged,
     required this.pageBuilder,
+    this.pageConfiguration,
     this.viewKey,
     this.progress,
     this.preloadPages = false,
@@ -104,6 +108,12 @@ final class RetainedTabView<T extends Object> extends StatefulWidget {
   final ValueChanged<T> onChanged;
   final RetainedTabPageBuilder<T> pageBuilder;
 
+  /// An immutable value covering the builder's inputs other than tab and
+  /// selection. When omitted, every parent update refreshes all pages: even
+  /// an equal method tear-off can read changed state. Inherited dependencies
+  /// are tracked by each page independently in either case.
+  final Object? pageConfiguration;
+
   @override
   State<RetainedTabView<T>> createState() => _RetainedTabViewState<T>();
 }
@@ -115,17 +125,16 @@ final class _RetainedTabViewState<T extends Object>
   TabPagingProgress? _progress;
   final _pagerStorage = PageStorageBucket();
   bool _publishPending = false;
-  late final _selection = ValueNotifier<T>(widget.value);
+  final _selections = <T, ValueNotifier<bool>>{};
   bool _dragging = false;
   bool _active = true;
   int _generation = 0;
-  (RetainedTabView<T>, ScrollBehavior, PageStorageBucket, Object)?
+  (Object, ScrollBehavior, PageStorageBucket, Object, bool)?
   _pagesConfiguration;
   List<Widget> _pages = const [];
 
-  Duration get _duration => MediaQuery.disableAnimationsOf(context)
-      ? Duration.zero
-      : TabPagingMotion.duration;
+  Duration get _duration =>
+      shouldReduceMotion(context) ? Duration.zero : TabPagingMotion.duration;
 
   void _replaceController() {
     _generation++;
@@ -199,12 +208,20 @@ final class _RetainedTabViewState<T extends Object>
     if (_connectProgress()) {
       _progress?._attach(this, _tabs?.animation?.value ?? 0);
     }
+    if (oldWidget.value != widget.value) {
+      _selections[oldWidget.value]?.value = false;
+      _selections[widget.value]?.value = true;
+    }
     if (!listEquals(oldWidget.tabs, widget.tabs)) {
-      _selection.value = widget.value;
+      _pagesConfiguration = null;
+      _selections.removeWhere((tab, selected) {
+        if (widget.tabs.contains(tab)) return false;
+        selected.dispose();
+        return true;
+      });
       _replaceController();
     } else if (oldWidget.value != widget.value) {
       _generation++;
-      _selection.value = widget.value;
       if (_dragging ||
           widget.animateSelection?.call(oldWidget.value, widget.value) ==
               false) {
@@ -274,6 +291,11 @@ final class _RetainedTabViewState<T extends Object>
     setState(_replaceController);
   }
 
+  // A retained page may next build because of inherited data or a later
+  // selection. Always use the latest callback, including during a tab warp.
+  Widget _buildPage(BuildContext context, T tab, bool active) =>
+      widget.pageBuilder(context, tab, active);
+
   @override
   Widget build(BuildContext context) {
     final pageStorage = PageStorage.maybeOf(context) ?? _pagerStorage;
@@ -287,13 +309,20 @@ final class _RetainedTabViewState<T extends Object>
       return element.widget is! PageStorage;
     });
     final scrollBehavior = ScrollConfiguration.of(context);
-    final configuration = (widget, scrollBehavior, pageStorage, storageScope);
+    final preload =
+        widget.preloadPages &&
+        TelevisionScope.maybeOf(context)?.economy != true;
+    final configuration = (
+      widget.pageConfiguration ?? widget,
+      scrollBehavior,
+      pageStorage,
+      storageScope,
+      preload,
+    );
     if (_pagesConfiguration != configuration) {
       _pagesConfiguration = configuration;
       // Activity changes only gate input and visibility. Reuse the children so
       // returning to another primary section does not rebuild hidden content.
-      // Include the whole widget: an unchanged builder tear-off can still read
-      // new configuration from its parent's State on a normal parent update.
       _pages = [
         for (final tab in widget.tabs)
           PageStorage(
@@ -302,9 +331,12 @@ final class _RetainedTabViewState<T extends Object>
             child: _RetainedTabPage<T>(
               key: ValueKey(tab),
               tab: tab,
-              selection: _selection,
-              pageBuilder: widget.pageBuilder,
-              preload: widget.preloadPages,
+              selection: _selections.putIfAbsent(
+                tab,
+                () => ValueNotifier(widget.value == tab),
+              ),
+              pageBuilder: _buildPage,
+              preload: preload,
               scrollBehavior: scrollBehavior,
             ),
           ),
@@ -354,7 +386,9 @@ final class _RetainedTabViewState<T extends Object>
     _progress?._detach(this);
     _tabs?.animation?.removeListener(_publishProgress);
     _tabs?.dispose();
-    _selection.dispose();
+    for (final selected in _selections.values) {
+      selected.dispose();
+    }
     super.dispose();
   }
 }
@@ -370,7 +404,7 @@ final class _RetainedTabPage<T extends Object> extends StatefulWidget {
   });
 
   final T tab;
-  final ValueNotifier<T> selection;
+  final ValueListenable<bool> selection;
   final RetainedTabPageBuilder<T> pageBuilder;
   final bool preload;
   final ScrollBehavior scrollBehavior;
@@ -398,8 +432,7 @@ final class _RetainedTabPageState<T extends Object>
       behavior: widget.scrollBehavior,
       child: ValueListenableBuilder(
         valueListenable: widget.selection,
-        builder: (context, selected, _) {
-          final active = selected == widget.tab;
+        builder: (context, active, _) {
           if ((active || widget.preload) && !_visited) {
             _visited = true;
             updateKeepAlive();

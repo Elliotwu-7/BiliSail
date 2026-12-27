@@ -7,11 +7,12 @@
   "finish-args": [
     "--share=network",
     "--share=ipc",
-    "--socket=x11",
+    "--socket=wayland",
+    "--socket=fallback-x11",
     "--socket=pulseaudio",
     "--device=dri",
     "--talk-name=org.freedesktop.secrets",
-    "--env=GDK_BACKEND=x11"
+    "--own-name=org.mpris.MediaPlayer2.bilisail.*"
   ],
   "modules": [
     {
@@ -19,6 +20,8 @@
       "buildsystem": "simple",
       "build-commands": [
         "cp -a . /app/",
+        "find /app/usr -regextype posix-extended ! -type d -regex '.*/libva(-drm|-wayland|-x11)?\\.so(\\.[0-9]+)*' -delete",
+        "sed -i '/\\tlibva\\t/d' /app/usr/share/doc/bilisail/dependencies/packages.tsv",
         "install -Dm755 flatpak-launcher /app/bin/bilisail",
         "mkdir -p /app/share",
         "cp -a usr/share/applications usr/share/icons /app/share/",

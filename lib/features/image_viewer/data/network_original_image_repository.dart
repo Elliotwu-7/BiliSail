@@ -5,28 +5,56 @@ import '../../../core/storage/image_byte_cache.dart';
 import '../../../domain/request_cancellation.dart';
 import '../domain/original_image.dart';
 
-/// Originals are fetched only on explicit preview, without CDN resizing,
-/// credentials or disk persistence. The viewer owns cancellation and memory.
-final class NetworkOriginalImageRepository implements OriginalImageRepository {
+/// Loads the preview or original URL selected by the viewer, without credentials
+/// or disk persistence. The viewer owns cancellation and memory.
+final class NetworkOriginalImageRepository
+    implements AutomaticOriginalImageRepository {
   NetworkOriginalImageRepository({this.loader = loadPublicImage});
   final ImageByteLoader loader;
   static const maxBytes = 32 * 1024 * 1024;
-  static const maxPixels = 64 * 1024 * 1024;
-  static const maxDimension = 262144;
+  static const automaticMaxBytes = 8 * 1024 * 1024;
   static const timeout = Duration(seconds: 30);
 
   @override
   Future<OriginalImage> load(
     Uri source,
     RequestCancellation cancellation,
+  ) async => _load(_publicSource(source), cancellation);
+
+  @override
+  Future<OriginalImage?> loadAutomatically(
+    Uri source,
+    RequestCancellation cancellation,
   ) async {
+    try {
+      return await _load(_publicSource(source), cancellation, automatic: true);
+    } on ImageResponseTooLarge {
+      return null;
+    } on OriginalImageLimit {
+      return null;
+    }
+  }
+
+  Uri _publicSource(Uri source) {
     final uri = source.scheme == 'http'
         ? source.replace(scheme: 'https')
         : source;
     if (!ImageByteCache.isPublicImageUri(uri)) {
       throw const FormatException('Unsupported original image');
     }
-    final request = ImageLoadRequest(maxBytes: maxBytes, timeout: timeout);
+    return uri;
+  }
+
+  Future<OriginalImage> _load(
+    Uri uri,
+    RequestCancellation cancellation, {
+    bool automatic = false,
+  }) async {
+    final request = ImageLoadRequest(
+      maxBytes: automatic ? automaticMaxBytes : maxBytes,
+      timeout: timeout,
+      requireKnownLength: automatic,
+    );
     cancellation.onCancel(request.cancel);
     request.check();
     final bytes = await loader(uri, request).timeout(
@@ -37,7 +65,7 @@ final class NetworkOriginalImageRepository implements OriginalImageRepository {
       },
     );
     request.check();
-    if (bytes.isEmpty || bytes.length > maxBytes) {
+    if (bytes.isEmpty || bytes.length > request.maxBytes) {
       throw const OriginalImageLimit();
     }
     final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
@@ -45,9 +73,10 @@ final class NetworkOriginalImageRepository implements OriginalImageRepository {
     try {
       descriptor = await ui.ImageDescriptor.encoded(buffer);
       request.check();
-      if (descriptor.width > maxDimension ||
-          descriptor.height > maxDimension ||
-          descriptor.width * descriptor.height > maxPixels) {
+      if (!OriginalImage.acceptsDimensions(
+        descriptor.width,
+        descriptor.height,
+      )) {
         throw const OriginalImageLimit();
       }
       return OriginalImage(

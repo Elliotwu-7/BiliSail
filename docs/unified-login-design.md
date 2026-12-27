@@ -1,8 +1,30 @@
 # 统一 Web / App 登录
 
+全平台（含 Android TV）已移除“官网登录”和从网页登录页导入 Cookie 的流程。保留扫码、密码和短信登录，极验仍使用独立 WebView，绑定手机号二次验证继续可用。已有仅含 Cookie 的安全快照仍可恢复，不自动兑换 App token。下文按日期保留历次方案。
+
+## 2026-12-26 登录时选择 Android 手机或平板
+
+[登录弹窗](../lib/features/auth/presentation/account_dialog.dart)每次打开默认选择 Android 手机。开始扫码、密码或短信登录时固定本次身份，刷新二维码、极验、绑定手机验证和授权码交换沿用该选择。返回选择页可改选，旧尝试由取消信号和登录代次隔离。账号页和菜单显示当前身份。更换已登录的身份需要退出后重登，设备标识沿用已有值。
+
+[SessionRepository](../lib/features/auth/data/session_repository.dart) 校验 Web 和 App 的账号一致后，将 Web Cookie 和一套 App 凭据提交到同一安全快照。新登录使用 v3，`app.clientKind` 为 `androidPhone` 或 `androidHd`。授权检查、时间查询、刷新及旧授权确认使用同一配置，替换令牌和标记失效时都保留身份。正常续期不改变账号代次。
+
+- v1／v2 没有 App 授权时保留原有 Web 登录。旧 App 凭据没有签发类型，显示“旧版 App 登录”，按升级前的手机请求策略继续使用，维护写入仍为 v2。升级不主动换发或清除凭据。
+- v3 的 App 凭据若缺少类型或类型未知，禁止使用及续期，保留通过校验的 Web 会话并提示重登。降级到仅读取 v1／v2 的客户端可能需要重新登录。
+- [协议配置](../packages/bili_api/lib/src/app_profile.dart)独立于宿主平台、电视模式和推荐来源。仅切换推荐来源或游客推荐不会改变登录身份。
+
+HD 扫码申请带 `mobi_app=android_hd`，轮询使用 HD 签名以及 `auth_code`、`local_id`。密码和短信表单沿用 [PiliPlus 2.2.1 的 HD Passport 字段](https://github.com/bggRGjQaUbCoE/PiliPlus/blob/217fb54f51f6764176319bbdedab2a7522d75401/lib/http/login.dart#L207)，包括 `device=phone`。只参考协议，独立实现。HD 推荐和带设备类型的续期请求使用 `device=pad`。极验 Web 注册保持隔离。离线用例检查请求与保存行为，服务端设备归类、会员使用限制、真实登录及续期仍需实机验证。
+
+## 既有登录流程与历史记录
+
+2026-12-12 起，有刷新凭据的统一会话在启动恢复、定时或鉴权失败时检查 Passport 授权。服务端要求刷新时，先在隔离客户端校验新 Cookie 和账号，成对安全保存后再确认旧授权。详见 [App 登录凭据自动续期](validation/app-session-refresh-2026-12-12.md)。
+
 日期：2026-10-28。取代 App 推荐的独立扫码授权，由既有 SessionRepository 统一拥有 Cookie、App token 和登录提交。
 
-## 协议与职责
+2026-11-28 普通扫码的申请和轮询都发送 `platform=android`、`mobi_app=android` 和同一 buvid，使用手机版扫码 appkey。确认后取得的 token 可用于手机版推荐签名。SessionRepository 核对 Cookie 和 token 的账号后继续成对保存。密码和短信仍使用各自的 Passport 流程。[扫码端点与 appkey 配对说明](https://github.com/Goooler/bilibili-API-collect/blob/c8bb8c9df0992e0db9e2ba2f26b3ec45e96795db/docs/login/login_action/QR.md#appkey-可用列表)
+
+2026-11-15：按用户后续要求，密码／短信入口已改为 App Passport 流程，与扫码一样取得并校验双凭据，包含极验和绑定手机号验证。当时的“官网登录”入口支持仅 Cookie 会话；不自动转换已有会话。推荐设置的来源说明和身份摘要已移除。当前实现及验证见[密码／短信 App 登录](validation/password-sms-app-login-2026-11-15.md)。以下 2026-10-28 的“密码／短信继续使用官网”等内容保留当时事实。
+
+## 2026-10-28 的协议与职责
 
 - 只读参考 PiliPlus `936072449e82e3d90c28c728c0087bf5136fa441` 的 `http/login.dart`、`pages/login/controller.dart` 和账号拦截器，独立实现。HD 扫码成功结果是顶层 token 字段与 `cookie_info.cookies`，兼容有明确 token_info 的响应；不能仅使用之前测试虚构的嵌套结构。
 - 普通扫码使用 HD auth_code / poll，一次扫码同时取得 Cookie 和 App token。密码/短信继续复用内嵌官网，在隔离 Cookie/nav 校验后保存 Web 会话，不发起 App 授权、确认或轮询请求。2026-10-28 经真实旧会话探测失败后，按用户要求删除 Cookie 换取 App token 的实现。
@@ -20,7 +42,7 @@
 - [扫码客户端](../packages/bili_api/lib/src/clients/app_passport_client.dart)同时解析顶层/嵌套 token，返回有界且校验过的 Cookie 模型；只保留用户扫码所需的生成和轮询接口，移除 `exchangeWebSession` 及 API 客户端的 `confirmAppLogin`。
 - [统一会话仓储](../lib/features/auth/data/session_repository.dart)继续拥有唯一登录 generation、Cookie jar、凭据队列和账号提交。两种登录在 nav 验证、安全快照保存及旧账号任务清理后才进入 signedIn；仅扫码回传 token 时校验 UID 一致性和 token 有效期。App token/refresh token、过期时间、buvid 和失效标记只进入系统安全存储。
 - [纯 Dart 凭据端口](../lib/features/auth/domain/app_session_credentials.dart)只供数据层使用。[推荐身份仓储](../lib/features/feed/data/app_recommendation_identity_store.dart)继续保存设备标识并按当前账号隔离旧槽；冷启动期间读到的旧 token 在 Web 账号恢复确认前不可用，避免丢失有效旧授权，也不跨账号暴露。统一 token 优先，过期/失效时不回退旧槽或游客。
-- [推荐设置](../lib/features/settings/presentation/app_recommendation_identity_settings.dart)显示“当前使用游客推荐。”或“当前使用账号推荐。”；App 凭据失效时提示重新扫码登录，读取失败提供重试。2026-10-28 按用户要求移除设备标识显示、手工编辑和随机生成入口；内部继续自动生成并持久化设备标识，保留已有值。独立授权控制器、attempt 端口和扫码模态已删除；不存在“更新登录”入口。
+- [推荐设置](../lib/features/settings/presentation/recommendation_settings_section.dart)显示“当前使用游客推荐。”或“当前使用账号推荐。”；App 凭据失效时提示重新扫码登录，读取失败提供重试。2026-10-28 按用户要求移除设备标识显示、手工编辑和随机生成入口；内部继续自动生成并持久化设备标识，保留已有值。独立授权控制器、attempt 端口和扫码模态已删除；不存在“更新登录”入口。
 - [API 回归](../packages/bili_api/test/unified_login_test.dart)保留扫码的 token/Cookie 解析与边界测试，删除兑换相关用例；[统一登录回归](../test/features/auth/unified_login_test.dart)覆盖扫码与仅 Web 登录、持久化恢复及 Web 登录后的游客 App 推荐，[旧槽与设备测试](../test/features/feed/app_recommendation_identity_test.dart)覆盖冷启动恢复、账号隔离、统一凭据优先、设备变更及旧槽删除失败。设置 Widget 验证游客/账号/失效三种提示以及设备入口不外显。
 
 真实账号 HD 扫码、官网密码/短信提交和设备构建/运行验收仍未完成。公开源码和 fixture 证明实现与离线契约；真实旧版 Cookie 交换失败记录见下文，相关实现已删除。

@@ -400,9 +400,17 @@ void main() {
     final episode = {
       'bvid': 'BV1234567890',
       'title': 'Episode',
-      'arc': {'duration': 30},
+      'aid': '9007199254740995',
+      'arc': {
+        'duration': 30,
+        'author': {'name': '作者'},
+        'desc': '本期简介',
+        'pic': '//i0.hdslb.com/episode.jpg',
+      },
       'pages': [
         {'cid': '9007199254740993', 'page': 1, 'part': 'Part', 'duration': 30},
+        for (var page = 2; page <= 120; page++)
+          {'cid': '$page', 'page': page, 'part': 'Part $page', 'duration': 30},
       ],
     };
     final api = BiliApiClient(
@@ -441,12 +449,82 @@ void main() {
       const Duration(seconds: 30),
     );
     expect(detail.collection?.entries.last.duration, isNull);
+    final first = detail.collection!.entries.first;
+    expect(first.aid, '9007199254740995');
+    expect(first.ownerName, '作者');
+    expect(first.description, '本期简介');
+    expect(first.coverUrl, Uri.parse('https://i0.hdslb.com/episode.jpg'));
+    expect(detail.collection?.entries.last.aid, isNull);
     expect(
-      detail.collection?.entries.first.pages.single.cid,
+      detail.collection?.entries.first.pages.first.cid,
       '9007199254740993',
     );
+    expect(detail.collection?.entries.first.pages, hasLength(120));
+    expect(detail.collection?.entries.first.pages.last.cid, '120');
     expect(detail.collection?.entries.last.pages, isEmpty);
   });
+
+  for (final sectionSize in [978, 300, 10]) {
+    test(
+      'collection keeps all 978 videos in sections of $sectionSize',
+      () async {
+        const current = 'BV1Sc411U7m6';
+        final episodes = List.generate(
+          978,
+          (index) => {
+            'bvid': index == 605
+                ? current
+                : 'BV${index.toString().padLeft(10, '0')}',
+            'title': 'Episode $index',
+            'pages': [
+              {'cid': '${index + 1}', 'page': 1, 'part': 'P1', 'duration': 225},
+            ],
+          },
+        );
+        final sections = [
+          for (var start = 0; start < episodes.length; start += sectionSize)
+            {
+              'episodes': [
+                // Repeated entries must not displace later unique videos.
+                if (start > 0) episodes.first,
+                ...episodes.skip(start).take(sectionSize),
+              ],
+            },
+        ];
+        final transport = _Transport(
+          (_) => {
+            'code': 0,
+            'data': {
+              'aid': '279607392',
+              'bvid': current,
+              'title': 'Current video',
+              'pages': episodes[605]['pages'],
+              'ugc_season': {
+                'id': '8762233',
+                'title': 'Collection',
+                'ep_count': 978,
+                'sections': sections,
+              },
+            },
+          },
+        );
+        final api = BiliApiClient(transport: transport);
+        addTearDown(api.close);
+        final detail = await api.getVideoDetail(current);
+        final entries = detail.collection!.entries;
+        expect(entries, hasLength(978));
+        expect(entries.map((entry) => entry.bvid), [
+          for (final episode in episodes) episode['bvid'],
+        ]);
+        expect(entries[605].bvid, detail.bvid);
+        expect(entries[605].pages.single.cid, detail.pages.single.cid);
+        expect(entries.last.title, 'Episode 977');
+        expect(() => entries.clear(), throwsUnsupportedError);
+        expect(transport.requests, hasLength(1));
+        expect(transport.requests.single.path, '/x/web-interface/view');
+      },
+    );
+  }
 
   test('related endpoint parses list payload and immutable results', () async {
     final transport = _Transport(
@@ -455,6 +533,8 @@ void main() {
         'data': [
           {
             'bvid': 'BV1234567890',
+            'aid': '9007199254740997',
+            'videos': 3,
             'title': 'Related',
             'duration': 72,
             'owner': {'name': 'Creator', 'mid': 456},
@@ -468,6 +548,8 @@ void main() {
     ).getRelatedVideos('BV0987654321');
     expect(transport.requests.single.path, '/x/web-interface/archive/related');
     expect(transport.requests.single.queryParameters, {'bvid': 'BV0987654321'});
+    expect(entries.single.aid, '9007199254740997');
+    expect(entries.single.partCount, 3);
     expect(entries.single.ownerMid, '456');
     expect(entries.single.duration, const Duration(seconds: 72));
     expect(() => entries.clear(), throwsUnsupportedError);

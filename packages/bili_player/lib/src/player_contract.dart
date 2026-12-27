@@ -1,5 +1,8 @@
 import 'dart:async';
 
+import '../android_audio_output.dart';
+import '../playback_cache_limits.dart';
+
 /// Headers are held only for the active source. Do not log or serialize this.
 final class MediaRequestPolicy {
   MediaRequestPolicy({Map<String, String> headers = const {}})
@@ -13,13 +16,26 @@ final class MediaTrack {
     required this.uri,
     required this.requestPolicy,
     this.codec,
+    this.embeddedAudioCodec,
     this.bandwidth,
-  });
+    bool isHdr = false,
+    this.isDolbyVision = false,
+  }) : isHdr = isHdr || isDolbyVision;
 
   final Uri uri;
   final MediaRequestPolicy requestPolicy;
   final String? codec;
+
+  /// Audio stream in a combined local container, when known by the resolver.
+  final String? embeddedAudioCodec;
   final int? bandwidth;
+
+  /// Resolver hint available before decoding. HDR requires GPU tone mapping
+  /// when presented through an SDR Flutter texture rather than HDR passthrough.
+  final bool isHdr;
+
+  /// Hint to probe the platform Dolby decoder. The selected stream must confirm it.
+  final bool isDolbyVision;
 }
 
 sealed class ResolvedMediaSource {
@@ -27,8 +43,17 @@ sealed class ResolvedMediaSource {
 }
 
 final class ProgressiveSource extends ResolvedMediaSource {
-  const ProgressiveSource(this.media);
+  const ProgressiveSource(
+    this.media, {
+    this.isAudioOnly = false,
+    this.isLive = false,
+  });
   final MediaTrack media;
+  final bool isLive;
+
+  /// The resolver confirmed an independent audio resource. Opening this source
+  /// must not attach a video output or depend on Flutter producing a frame.
+  final bool isAudioOnly;
 }
 
 /// Video and audio are separate resources. Null audio is only valid when the
@@ -38,11 +63,15 @@ final class DashPairSource extends ResolvedMediaSource {
     required this.video,
     required this.audio,
     this.isIntentionallySilent = false,
+    this.duration,
   });
 
   final MediaTrack video;
   final MediaTrack? audio;
   final bool isIntentionallySilent;
+
+  /// Resolver duration for backends that synthesize an in-memory DASH manifest.
+  final Duration? duration;
 }
 
 /// A video representation with audio deliberately omitted for a muted preview.
@@ -62,8 +91,11 @@ final class ManifestSource extends ResolvedMediaSource {
 /// Automatic uses the platform decoder preference with a safe fallback.
 enum VideoDecodingMode { automatic, software }
 
+/// Android decoder output; foreground widgets keep using Flutter composition.
+enum AndroidVideoOutputMode { renderedTexture, directTexture }
+
 final class OpenOptions {
-  static const maximumBufferAhead = Duration(minutes: 5);
+  static const maximumBufferAhead = Duration(minutes: 2);
 
   const OpenOptions({
     this.startPosition = Duration.zero,
@@ -72,9 +104,15 @@ final class OpenOptions {
     this.volume = 100,
     this.audioGainDb = 0,
     this.videoDecoding = VideoDecodingMode.automatic,
+    this.androidVideoOutput = AndroidVideoOutputMode.renderedTexture,
     this.openTimeout = const Duration(seconds: 35),
-    this.maxBufferAhead = maximumBufferAhead,
-  });
+    this.hasNetworkAlternative = false,
+    Duration? maxBufferAhead,
+    this.androidAudioOutput = defaultAndroidAudioOutput,
+    this.cacheLimits,
+    this.retainPresentation = false,
+    this.preload = false,
+  }) : requestedBufferAhead = maxBufferAhead;
   final Duration startPosition;
   final bool play;
   final double rate;
@@ -83,12 +121,32 @@ final class OpenOptions {
   /// Source normalization gain, independent of the user's volume percentage.
   final double audioGainDb;
   final VideoDecodingMode videoDecoding;
+  final AndroidVideoOutputMode androidVideoOutput;
   final Duration openTimeout;
 
-  /// Rolling forward demuxer window in media time, at most five minutes.
-  /// Must be positive. Memory capacity may stop buffering earlier, and
-  /// packet/I/O boundaries may slightly overshoot the time window.
-  final Duration maxBufferAhead;
+  /// The caller can switch to an alternate URI if this network input
+  /// cannot start or repeatedly fails to supply playable media.
+  final bool hasNetworkAlternative;
+
+  /// Explicit media-time windows are limited to two minutes. With no override,
+  /// VOD uses 16 seconds scaled by the initial rate and live uses mpv's default.
+  /// The packet byte limit can stop prefetching before the time limit.
+  Duration get maxBufferAhead =>
+      requestedBufferAhead ?? const Duration(seconds: 16);
+
+  /// An unset live window leaves the time policy to mpv.
+  final Duration? requestedBufferAhead;
+  final PlaybackCacheLimits? cacheLimits;
+  final AndroidAudioOutput androidAudioOutput;
+
+  /// Reopening the same content after interruption keeps its last frame and
+  /// timeline until both replacement tracks are ready. Never use for new media.
+  final bool retainPresentation;
+
+  /// For paused on-demand sources, confirm both decoded tracks and defer
+  /// confirming the first presented video frame until the surface is visible.
+  /// Network video can use a shorter readahead window until presentation.
+  final bool preload;
 }
 
 enum PlaybackPhase {
@@ -139,6 +197,11 @@ final class PlaybackSnapshot {
   final int generation;
   final Duration position;
   final Duration duration;
+
+  /// The native demuxer's absolute media-time buffer endpoint.
+  ///
+  /// Bounded by [position] and known [duration]. Decoding and presentation
+  /// readiness are confirmed separately.
   final Duration buffered;
   final bool desiredPlaying;
   final bool isBuffering;
@@ -211,7 +274,16 @@ final class PlaybackSnapshot {
 enum PlayerFailureKind {
   invalidSource,
   unsupportedHeaders,
+  unsupportedVideoColor,
+  audioOutput,
   nativePlayback,
+  networkOpen,
+  networkRead,
+
+  /// The media server denied a request (HTTP 403 or 410).
+  networkRejected,
+  cacheUnderrun,
+  liveReadTerminated,
   videoInterrupted,
   disposed,
 }
@@ -232,9 +304,14 @@ final class PlayerCapabilities {
   const PlayerCapabilities({
     required this.externalAudio,
     required this.externalAudioHeaders,
+    this.canReuseBackend = false,
   });
   final bool externalAudio;
   final bool externalAudioHeaders;
+
+  /// A paused source can be replaced directly by open(). The engine checks
+  /// compatibility with the new tracks before retaining any native resources.
+  final bool canReuseBackend;
 }
 
 abstract interface class PlayerEngine {
@@ -255,4 +332,23 @@ abstract interface class PlayerEngine {
 /// Optional native gain control; changing gain must not reopen media.
 abstract interface class AudioGainControl {
   Future<void> setAudioGain(double gainDb);
+}
+
+/// Allows a paused preloaded source to become a foreground presentation.
+abstract interface class PlaybackPresentationControl {
+  Future<void> confirmPreparedPresentation(Duration timeout);
+}
+
+abstract interface class AndroidAudioOutputControl {
+  Future<void> setAndroidAudioOutput(AndroidAudioOutput output);
+}
+
+abstract interface class PlaybackCacheControl {
+  Future<void> setCacheLimits(PlaybackCacheLimits limits);
+}
+
+/// Update route recovery for the current source without reloading it.
+abstract interface class PlaybackRouteControl {
+  void confirmNetworkRecovery({required bool hasNetworkAlternative});
+  void disableCacheUnderrunRecovery();
 }

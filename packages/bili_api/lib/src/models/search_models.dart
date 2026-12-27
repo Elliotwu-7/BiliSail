@@ -2,6 +2,12 @@ import '../models.dart';
 
 enum ApiSearchType { all, video, bangumi, film, live, article, user }
 
+final class ApiSearchTrend {
+  const ApiSearchTrend({required this.keyword, required this.label});
+  final String keyword;
+  final String label;
+}
+
 final class ApiSearchPage {
   ApiSearchPage({
     required List<ApiSearchItem> items,
@@ -85,6 +91,7 @@ final class ApiSearchArticle extends ApiSearchItem {
   const ApiSearchArticle({
     required this.id,
     required this.title,
+    this.url,
     this.author = '',
     this.authorMid,
     this.coverUrl,
@@ -97,7 +104,7 @@ final class ApiSearchArticle extends ApiSearchItem {
   });
   final String id, title, author, description, category;
   final String? authorMid;
-  final Uri? coverUrl;
+  final Uri? url, coverUrl;
   final int? views, likes, replies;
   final DateTime? publishedAt;
 }

@@ -2,8 +2,13 @@ import 'dart:io';
 
 final class ApiCookieJar {
   final List<_StoredCookie> _cookies = [];
+  int _generation = 0;
+  int get generation => _generation;
 
-  void clear() => _cookies.clear();
+  void clear() {
+    _generation++;
+    _cookies.clear();
+  }
 
   /// Serialize only into a platform credential store, never ordinary settings.
   Map<String, Object?> exportForSecureStorage() => {
@@ -73,6 +78,7 @@ final class ApiCookieJar {
         ),
       );
     }
+    _generation++;
     _cookies
       ..clear()
       ..addAll(restored);
@@ -120,6 +126,29 @@ final class ApiCookieJar {
           expiry,
         ),
       );
+    }
+  }
+
+  /// Only root-domain Web credentials may be installed in a temporary
+  /// Bilibili site store. Never broaden host-only or path-scoped cookies.
+  Iterable<Cookie> messagePageCookies({DateTime? now}) sync* {
+    final clock = now ?? DateTime.now().toUtc();
+    const allowed = {'SESSDATA', 'bili_jct', 'DedeUserID', 'DedeUserID__ckMd5'};
+    for (final entry in _cookies) {
+      final name = entry.cookie.name;
+      if (!allowed.contains(name) ||
+          entry.hostOnly ||
+          entry.domain != 'bilibili.com' ||
+          entry.path != '/' ||
+          (entry.expiry?.isAfter(clock) == false)) {
+        continue;
+      }
+      yield Cookie(name, entry.cookie.value)
+        ..domain = '.bilibili.com'
+        ..path = '/'
+        ..secure = true
+        ..httpOnly = name == 'SESSDATA'
+        ..expires = entry.expiry;
     }
   }
 

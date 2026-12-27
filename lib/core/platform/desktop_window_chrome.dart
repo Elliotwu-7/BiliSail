@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:window_manager/window_manager.dart'
     show DragToMoveArea, WindowListener, windowManager;
 
@@ -34,9 +34,10 @@ class _DesktopWindowControlsState extends State<DesktopWindowControls>
 
   @override
   Widget build(BuildContext context) => SizedBox(
-    width: 138,
+    width: 3 * desktopCaptionButtonWidth,
     height: desktopCaptionHeight,
     child: Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         DesktopCaptionButton(
           tooltip: '最小化',

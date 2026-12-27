@@ -5,11 +5,17 @@ import '../../../domain/app_failure.dart';
 import '../../../domain/request_cancellation.dart';
 import '../../../domain/user.dart';
 import '../domain/live_repository.dart';
+import '../domain/live_preview_repository.dart';
 import '../domain/live_chat_repository.dart';
 import '../domain/live_room.dart';
 
 class ApiLiveRepository
-    implements LiveRepository, LiveChatRepository, LiveViewerRepository {
+    implements
+        LiveRepository,
+        LivePreviewRepository,
+        LiveChatRepository,
+        LiveViewerRepository,
+        LiveHistoryRepository {
   ApiLiveRepository(
     this.client,
     this.requests, {
@@ -24,6 +30,31 @@ class ApiLiveRepository
   String get accountScope => _scope();
   @override
   int get sessionEpoch => requests.sessionEpoch;
+
+  @override
+  Future<void> reportEntry(
+    RoomId id, {
+    required RequestCancellation cancellation,
+  }) {
+    final scope = accountScope, epoch = sessionEpoch;
+    return requests.run((context) async {
+      _validate(id);
+      void checkCurrent() {
+        if (cancellation.isCancelled ||
+            scope != accountScope ||
+            epoch != sessionEpoch) {
+          throw const AppFailure(AppFailureKind.cancelled, '请求已取消');
+        }
+      }
+
+      checkCurrent();
+      if (!scope.startsWith('user:')) {
+        throw const AppFailure(AppFailureKind.authentication, '请先登录');
+      }
+      await client.reportEntry(id.value, context: context);
+      checkCurrent();
+    }, cancellation: cancellation);
+  }
 
   @override
   Future<int?> loadViewerCount(
@@ -144,6 +175,16 @@ class ApiLiveRepository
           ),
         ),
         sticker: _mapOptionalImage(message.sticker),
+        medal: switch (message.medal) {
+          final medal? => LiveFanMedal(
+            name: medal.name,
+            level: medal.level,
+            color: medal.color,
+            textColor: medal.textColor,
+          ),
+          null => null,
+        },
+        userLevel: message.userLevel,
       );
 
   static LiveSuperChatMessage _mapSuperChat(ApiLiveSuperChatMessage message) =>
@@ -196,24 +237,37 @@ class ApiLiveRepository
       qn: quality,
       context: context,
     );
-    return LivePlayInfo(
-      roomId: RoomId(info.roomId),
-      isLive: info.liveStatus == 1,
-      qualities: List.unmodifiable(info.qualities),
-      qualityLabels: Map.unmodifiable(info.qualityLabels),
-      streams: List.unmodifiable(
-        info.streams.map(
-          (stream) => LiveStream(
-            urls: List.unmodifiable(stream.urls),
-            quality: stream.quality,
-            qualityLabel: stream.qualityLabel,
-            format: stream.format,
-            codec: stream.codec,
-          ),
-        ),
-      ),
+    return _mapPlayInfo(info);
+  }, cancellation: cancellation);
+
+  @override
+  Future<LivePlayInfo> loadPreview(
+    RoomId id, {
+    required RequestCancellation cancellation,
+  }) => requests.run((context) async {
+    _validate(id);
+    return _mapPlayInfo(
+      await client.getPreviewInfo(id.value, context: context),
     );
   }, cancellation: cancellation);
+
+  static LivePlayInfo _mapPlayInfo(ApiLivePlayInfo info) => LivePlayInfo(
+    roomId: RoomId(info.roomId),
+    isLive: info.liveStatus == 1,
+    qualities: List.unmodifiable(info.qualities),
+    qualityLabels: Map.unmodifiable(info.qualityLabels),
+    streams: List.unmodifiable(
+      info.streams.map(
+        (stream) => LiveStream(
+          urls: List.unmodifiable(stream.urls),
+          quality: stream.quality,
+          qualityLabel: stream.qualityLabel,
+          format: stream.format,
+          codec: stream.codec,
+        ),
+      ),
+    ),
+  );
 
   @override
   Future<List<LiveChatMessage>> loadChatHistory(

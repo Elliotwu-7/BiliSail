@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ffi';
 import 'dart:io';
 
 import 'package:bili_player/bili_player.dart';
@@ -10,21 +9,21 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   for (final isAndroid in [true, false]) {
     test(
-      'platform default uses Android=$isAndroid when no flag is supplied',
+      'Android=$isAndroid keeps native queue defaults without an override',
       () {
         expect(
           resolveVideoFrameQueueEnabled(
             isAndroid: isAndroid,
             buildOverride: '',
           ),
-          isAndroid,
+          false,
         );
         expect(
           resolveVideoFrameQueueEnabled(
             isAndroid: isAndroid,
             buildOverride: 'invalid',
           ),
-          isAndroid,
+          false,
         );
       },
     );
@@ -50,25 +49,6 @@ void main() {
     }
   }
 
-  test('x86_64 Android keeps the experimental queue disabled by default', () {
-    expect(
-      resolveVideoFrameQueueEnabled(
-        isAndroid: true,
-        isAndroidX64: true,
-        buildOverride: '',
-      ),
-      isFalse,
-    );
-    expect(
-      resolveVideoFrameQueueEnabled(
-        isAndroid: true,
-        isAndroidX64: true,
-        enabledOverride: true,
-      ),
-      isTrue,
-    );
-  });
-
   test(
     'compiled build flag reaches the engine and platform default policy',
     () async {
@@ -77,23 +57,14 @@ void main() {
         final expected = switch (flag) {
           'true' => true,
           'false' => false,
-          _ => isAndroid,
+          _ => false,
         };
-        expect(
-          resolveVideoFrameQueueEnabled(
-            isAndroid: isAndroid,
-            isAndroidX64: false,
-          ),
-          expected,
-        );
+        expect(resolveVideoFrameQueueEnabled(isAndroid: isAndroid), expected);
       }
       final engine = MediaKitEngine();
       expect(
         engine.experimentalVideoFrameQueue,
-        resolveVideoFrameQueueEnabled(
-          isAndroid: Platform.isAndroid,
-          isAndroidX64: Platform.isAndroid && Abi.current() == Abi.androidX64,
-        ),
+        resolveVideoFrameQueueEnabled(isAndroid: Platform.isAndroid),
       );
       await engine.dispose();
       for (final enabled in [true, false]) {

@@ -4,7 +4,33 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 
+import '../../domain/original_image.dart';
+import '../../domain/viewer_image_cache.dart';
 import '../storage/image_byte_cache.dart';
+
+typedef CachedImagePreview = ({
+  Uint8List bytes,
+  int width,
+  int height,
+  bool isOriginal,
+});
+
+// Identical keys let a dragged page, the selected page and the next opening
+// use the same Flutter image stream, including animated images.
+ImageProvider<Object> viewerImageProvider(
+  OriginalImage image, {
+  bool background = false,
+}) => ResizeImage(
+  MemoryImage(image.bytes),
+  width: background ? 256 : image.previewWidth,
+  height: background ? 256 : image.previewHeight,
+  policy: ResizeImagePolicy.fit,
+);
+
+int viewerFrameCost(OriginalImage image) {
+  final bytes = image.previewWidth * image.previewHeight * 4;
+  return bytes <= 16 * 1024 * 1024 ? bytes : 0;
+}
 
 /// Flutter's decoded LRU cache is shared across tabs while the byte cache can
 /// survive process restarts. The app composition root owns both lifetimes.
@@ -17,11 +43,108 @@ final class AppImageCache extends ChangeNotifier {
   final ImageByteCache bytes;
   final ImageCache decoded;
   final Map<AppImageProvider, _ImageDemand> _demands = {};
+  final _viewerPreviews = <Uri, CachedImagePreview>{};
+  int _viewerPreviewBudget = 8 * 1024 * 1024;
+  int _viewerPreviewBytes = 0;
+  ViewerImageCache? _viewerImages;
+  bool _economy = false;
   bool get enabled => bytes.enabled;
 
   /// Releases off-screen decoded bitmaps on OS memory pressure without
   /// evicting images currently displayed on screen.
   void trimMemory() => decoded.clear();
+
+  ViewerImageCache? get viewerImages {
+    if (!enabled || _economy) return null;
+    return _viewerImages ??= ViewerImageCache(
+      maxBytes: 48 * 1024 * 1024,
+      frameCost: viewerFrameCost,
+      onEvict: (image) => viewerImageProvider(image).evict(),
+    );
+  }
+
+  void setDisplayBudget({required bool television, required bool economy}) {
+    const mib = 1024 * 1024;
+    final limited = television && economy;
+    final target = !television
+        ? (Platform.isAndroid ? 32 : 64)
+        : limited
+        ? 16
+        : 32;
+    if (decoded.maximumSizeBytes == target * mib) return;
+    decoded.maximumSize = !television
+        ? (Platform.isAndroid ? 128 : 256)
+        : limited
+        ? 96
+        : 160;
+    decoded.maximumSizeBytes = target * mib;
+    _economy = limited;
+    _viewerPreviewBudget = (limited ? 2 : 8) * mib;
+    if (limited) _clearViewerImages();
+    if (_viewerPreviewBytes > _viewerPreviewBudget) _clearPreviews();
+  }
+
+  int _trimRevision = 0;
+  int get trimRevision => _trimRevision;
+
+  void trimInactiveImages() {
+    _clearPreviews();
+    // Evict LRU entries only. Live image streams and current requests remain.
+    final limit = decoded.maximumSizeBytes;
+    decoded.maximumSizeBytes = 1;
+    decoded.maximumSizeBytes = limit;
+    // Suspended image widgets can still own a frame outside the LRU.
+    ++_trimRevision;
+    notifyListeners();
+  }
+
+  static Uri _https(Uri uri) =>
+      uri.scheme == 'http' ? uri.replace(scheme: 'https') : uri;
+
+  CachedImagePreview? previewFor(Uri original) {
+    if (!enabled) return null;
+    final key = _https(original);
+    final preview = _viewerPreviews.remove(key);
+    if (preview != null) _viewerPreviews[key] = preview;
+    return preview;
+  }
+
+  void _rememberPreview(
+    Uri original,
+    Uri source,
+    Uint8List bytes,
+    int width,
+    int height,
+  ) {
+    if (!enabled || bytes.length > _viewerPreviewBudget) return;
+    final key = _https(original);
+    _viewerPreviewBytes -= _viewerPreviews.remove(key)?.bytes.length ?? 0;
+    while (_viewerPreviews.length >= 64 ||
+        _viewerPreviewBytes + bytes.length > _viewerPreviewBudget) {
+      _viewerPreviewBytes -= _viewerPreviews
+          .remove(_viewerPreviews.keys.first)!
+          .bytes
+          .length;
+    }
+    _viewerPreviews[key] = (
+      bytes: bytes.asUnmodifiableView(),
+      width: width,
+      height: height,
+      isOriginal: key == source,
+    );
+    _viewerPreviewBytes += bytes.length;
+  }
+
+  void _clearPreviews() {
+    _clearViewerImages();
+    _viewerPreviews.clear();
+    _viewerPreviewBytes = 0;
+  }
+
+  void _clearViewerImages() {
+    _viewerImages?.close();
+    _viewerImages = null;
+  }
 
   AppImageConsumer _acquireConsumer(
     AppImageProvider provider,
@@ -81,6 +204,7 @@ final class AppImageCache extends ChangeNotifier {
     if (value == bytes.enabled) return;
     bytes.enabled = value;
     if (!value) {
+      _clearPreviews();
       decoded.clear();
       decoded.clearLiveImages();
     }
@@ -91,6 +215,7 @@ final class AppImageCache extends ChangeNotifier {
   Future<void> changeScope(String scope) async {
     if (scope == bytes.scope) return;
     final cleanup = bytes.changeScope(scope);
+    _clearPreviews();
     decoded.clear();
     decoded.clearLiveImages();
     notifyListeners();
@@ -99,12 +224,14 @@ final class AppImageCache extends ChangeNotifier {
 
   Future<void> clearSession(String oldScope) async {
     bytes.invalidateSession();
+    _clearPreviews();
     decoded.clear();
     decoded.clearLiveImages();
     if (oldScope != 'guest') await bytes.clearScope(oldScope);
   }
 
   Future<void> close() async {
+    _clearPreviews();
     decoded.clear();
     decoded.clearLiveImages();
     await bytes.close();
@@ -165,11 +292,13 @@ final class AppImageProvider extends ImageProvider<AppImageProvider> {
     required this.url,
     this.cacheWidth,
     this.cacheHeight,
+    this.viewerOriginal,
   }) : generation = cache.bytes.generation;
   final AppImageCache cache;
   final String url;
   final int generation;
   final int? cacheWidth, cacheHeight;
+  final Uri? viewerOriginal;
 
   AppImageConsumer acquireConsumer(ImageLoadPriority priority) =>
       cache._acquireConsumer(this, priority);
@@ -266,13 +395,18 @@ final class AppImageProvider extends ImageProvider<AppImageProvider> {
       final uri = Uri.parse(url);
       final result = await load(uri);
       try {
-        return await _decode(result, decode, demand);
+        return await _decode(uri, result, decode, demand);
       } on Exception {
         demand?.check();
         if (generation != cache.bytes.generation) rethrow;
         if (cache.enabled) await cache.bytes.invalidate(uri);
         if (!result.fromDisk) rethrow;
-        return await _decode(await load(uri, skipDisk: true), decode, demand);
+        return await _decode(
+          uri,
+          await load(uri, skipDisk: true),
+          decode,
+          demand,
+        );
       }
     } catch (_) {
       // Failed pending completers must not poison future mounts of this URL.
@@ -284,6 +418,7 @@ final class AppImageProvider extends ImageProvider<AppImageProvider> {
   }
 
   Future<ui.Codec> _decode(
+    Uri source,
     CachedImageBytes result,
     ImageDecoderCallback decode,
     _ImageDemand? demand,
@@ -294,9 +429,11 @@ final class AppImageProvider extends ImageProvider<AppImageProvider> {
       buffer.dispose();
       throw const ImageLoadCancelled();
     }
+    (int, int)? dimensions;
     final codec = await decode(
       buffer,
       getTargetSize: (width, height) {
+        dimensions = (width, height);
         // Prevent large public images from retaining full-resolution decoded
         // surfaces. A stable size also gives identical URLs identical keys.
         final targetWidth = (cacheWidth ?? 1280).clamp(1, 1280);
@@ -315,6 +452,12 @@ final class AppImageProvider extends ImageProvider<AppImageProvider> {
       codec.dispose();
       throw const ImageLoadCancelled();
     }
+    if ((viewerOriginal, dimensions) case (
+      final original?,
+      (final w, final h),
+    )) {
+      cache._rememberPreview(original, source, result.bytes, w, h);
+    }
     return codec;
   }
 
@@ -325,10 +468,17 @@ final class AppImageProvider extends ImageProvider<AppImageProvider> {
       url == other.url &&
       generation == other.generation &&
       cacheWidth == other.cacheWidth &&
-      cacheHeight == other.cacheHeight;
+      cacheHeight == other.cacheHeight &&
+      viewerOriginal == other.viewerOriginal;
   @override
-  int get hashCode =>
-      Object.hash(cache, url, generation, cacheWidth, cacheHeight);
+  int get hashCode => Object.hash(
+    cache,
+    url,
+    generation,
+    cacheWidth,
+    cacheHeight,
+    viewerOriginal,
+  );
   @override
   String toString() =>
       'AppImageProvider(public image, generation: $generation)';

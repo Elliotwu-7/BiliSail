@@ -27,10 +27,49 @@ void main() {
       );
       for (final page in [
         await repository.load('42', 1, CommentSort.hot, RequestCancellation()),
-        await repository.replies('42', '10', 1, RequestCancellation()),
+        await repository.replies(
+          '42',
+          const CommentEntry(id: '10', author: '甲', message: '原评论'),
+          1,
+          RequestCancellation(),
+          sort: CommentSort.latest,
+        ),
       ]) {
         final root = page.items.single;
         expect(root.ipLocation, 'IP属地：广东');
+        for (final entry in [
+          root,
+          root.withLike(true),
+          root.withReplies(root.replies),
+        ]) {
+          expect(
+            entry.pendantUrl.toString(),
+            'https://i0.hdslb.com/pendant.webp',
+          );
+          expect(entry.isPinned, isTrue);
+          expect(entry.isUpAuthor, isFalse);
+          expect(entry.upLiked, isTrue);
+          expect(entry.upReplied, isTrue);
+          expect(entry.linkTitles, {'BV117BkBsEWw': '视频标题'});
+          expect(() => entry.linkTitles.clear(), throwsUnsupportedError);
+          expect(entry.replies.single.isUpAuthor, isTrue);
+          expect(entry.replies.single.isPinned, isFalse);
+        }
+        for (final entry in [
+          root.replies.single.withLike(true),
+          root.replies.single.withReplies(const []),
+        ]) {
+          expect(entry.isUpAuthor, isTrue);
+          expect(entry.isPinned, isFalse);
+          expect(entry.upLiked, isFalse);
+          expect(entry.upReplied, isFalse);
+          expect(entry.linkTitles, {'av170001': '回复中的视频'});
+        }
+        expect(root.nicknameColor, 0xfb7299);
+        expect(root.withLike(true).nicknameColor, 0xfb7299);
+        expect(root.withReplies(root.replies).nicknameColor, 0xfb7299);
+        expect(root.replies.single.nicknameColor, 0x123456);
+        expect(root.replies.single.withLike(true).nicknameColor, 0x123456);
         expect(root.visibility, CommentVisibility.restricted);
         expect(root.withLike(true).visibility, CommentVisibility.restricted);
         expect(
@@ -93,23 +132,48 @@ final class _Transport implements ApiTransport {
                 : {
                     'cursor': {'is_end': true, 'all_count': 1},
                     'page': {'count': 1, 'size': 20},
+                    'upper': {'mid': '9007199254740993'},
                     'replies': [
                       {
                         'rpid': '10',
                         'state': 17,
-                        'member': {'uname': 'reader'},
+                        'up_action': {'like': true, 'reply': true},
+                        'member': {
+                          'uname': 'reader',
+                          'pendant': {
+                            'image_enhance': '//i0.hdslb.com/pendant.webp',
+                          },
+                          'vip': {'nickname_color': '#fb7299'},
+                        },
                         'content': {
                           'message': 'comment',
+                          'jump_url': {
+                            'BV117BkBsEWw': {'title': '视频标题'},
+                            'invalid': {'title': 123},
+                            'empty': {'title': '  '},
+                            'bad': 'unexpected',
+                            'oversized': {'title': 'x' * 301},
+                          },
                           'at_name_to_mid_str': {'reader': '9007199254740993'},
                         },
-                        'reply_control': {'location': 'IP属地：广东'},
+                        'reply_control': {
+                          'location': 'IP属地：广东',
+                          'is_up_top': true,
+                        },
                         'replies': [
                           {
                             'rpid': '11',
                             'state': 0,
-                            'member': {'uname': 'reply author'},
+                            'member': {
+                              'uname': 'reply author',
+                              'mid': '9007199254740993',
+                              'vip': {'nickname_color': '#123456'},
+                            },
                             'content': {
                               'message': 'reply',
+                              'jump_url': {
+                                'av170001': {'title': '回复中的视频'},
+                              },
                               'members': [
                                 {'uname': 'reader', 'mid': '100'},
                               ],

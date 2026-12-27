@@ -2,14 +2,39 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 
+import '../../../core/logging/core_diagnostic_log.dart';
 import '../../../domain/app_failure.dart';
 import '../../../domain/request_cancellation.dart';
 import '../domain/download_models.dart';
 import '../domain/public_download_storage.dart';
 
-final class AndroidPublicDownloadStorage implements PublicDownloadStorage {
+final class AndroidPublicDownloadStorage implements PagedDownloadDirectories {
   const AndroidPublicDownloadStorage();
   static const _channel = MethodChannel('dev.bilisail/download_storage');
+
+  void startMediaScanLogging(CoreDiagnosticLog diagnostics) {
+    _channel.setMethodCallHandler((call) async {
+      if (call.method != 'mediaScanFinished') throw MissingPluginException();
+      if (call.arguments
+          case {'format': final String format, 'result': final String result}
+          when (format == 'mp4' || format == 'mkv') &&
+              (result == 'scanned' ||
+                  result == 'noUri' ||
+                  result == 'requestFailed' ||
+                  result == 'timedOut')) {
+        diagnostics.record(
+          CoreDiagnosticEvent.downloadMediaScan,
+          outcome: result == 'scanned'
+              ? CoreDiagnosticOutcome.success
+              : CoreDiagnosticOutcome.failed,
+          mediaFormat: format,
+          mediaScanResult: result,
+        );
+      }
+    });
+  }
+
+  void stopMediaScanLogging() => _channel.setMethodCallHandler(null);
 
   Future<T?> _call<T>(String method, [Map<String, Object?>? args]) async {
     try {
@@ -40,9 +65,22 @@ final class AndroidPublicDownloadStorage implements PublicDownloadStorage {
       await _call<bool>('requestAccess') ?? false;
 
   @override
-  Future<DownloadFolderListing> listDirectories(String? directory) async {
+  Future<DownloadFolderListing> listDirectories(String? directory) =>
+      listDirectoryPage(directory, offset: 0, limit: 2000);
+
+  @override
+  Future<DownloadFolderListing> listDirectoryPage(
+    String? directory, {
+    required int offset,
+    required int limit,
+  }) async {
+    if (offset < 0 || limit < 1 || limit > 2000) {
+      throw const AppFailure(AppFailureKind.storage, '文件夹分页范围无效');
+    }
     final value = await _call<Map<Object?, Object?>>('listDirectories', {
       'directory': directory,
+      'offset': offset,
+      'limit': limit,
     });
     DownloadFolder folder(Object? item) {
       if (item case {'path': final String path, 'name': final String name}) {
@@ -96,6 +134,7 @@ final class AndroidPublicDownloadStorage implements PublicDownloadStorage {
       final result = await _call<Map<Object?, Object?>>('publish', {
         ..._task(task),
         'files': files,
+        'fileStem': ?task.fileNames.stem,
       });
       return result!.cast<String, String>();
     } finally {

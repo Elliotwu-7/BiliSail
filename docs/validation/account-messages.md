@@ -1,6 +1,10 @@
 # 账号菜单与消息验证
 
+2026-12-12 起，有效 App 登录优先使用消息 gRPC。Web 登录仍保留下面的 WBI 私信路径。系统通知现用 `query_notify_list` 按游标翻页。当前端点和验证范围见[消息 gRPC 与收藏夹读取](grpc-messages-and-favorites.md)，下文保留历史记录。
+
 日期：2026-10-06。环境：Windows x64，Flutter 3.47.6 / Dart 3.13.5。按用户要求参考相邻 UWP 客户端和 C# API 内核提前接入，不代表完整阶段或三端验收。
+
+2026-11-14 起，Web 会话列表和聊天记录使用 WBI 签名，聊天每页 20 条。用户刷新在已有读取结束前不重复发起。请求上下文和风控分析见[私信风控修复](message-risk-control-2026-11-14.md)。
 
 ## 交互与范围
 
@@ -10,32 +14,41 @@
 | --- | --- |
 | 个人中心 | 打开自己的独立用户标签 |
 | 关注、粉丝、动态统计 | 打开自己的用户页并选中对应列表 |
-| 我的消息 | 打开可复用的消息标签，头像和菜单显示未读总数 |
+| 我的消息 | 打开可复用的消息标签，头像和菜单按 PiliPlus 默认规则加总私信、回复、提及、赞与系统通知。进入消息页清除本地首页提示 |
 | 历史记录、稍后再看、我的收藏 | 跳转“我的”页对应内容标签，复用已保留的列表与筛选状态 |
 | 直播中心 | 跳转现有直播“我的关注”；未扩展 UWP 的装扮/签到能力 |
 | 退出登录 | 复用现有凭据清理与账号任务取消 |
 
-消息页包含私信、回复我的、@我的、收到的赞和系统通知。消息页属于独立页面，不显示顶部推荐、热门等首页频道；内部五类消息采用与搜索、设置分类一致的文字按钮、主题色和选中下划线，保留未读数量，支持横向拖动和桌面鼠标滚轮。宽窗口使用会话/正文双栏，窄窗口在列表与会话间切换；作者可打开用户页，支持的 BV 链接在应用内打开，其他允许的 B 站链接交由系统浏览器。
+消息页包含私信、回复我的、@我的、收到的赞和系统通知。消息页属于独立页面，不显示顶部推荐、热门等首页频道；内部五类消息采用与搜索、设置分类一致的文字按钮、主题色和选中下划线，保留未读数量，支持横向拖动和桌面鼠标滚轮。宽窗口使用会话/正文双栏，窄窗口在列表与会话间切换；作者可打开用户页，支持的视频、番剧、直播、用户主页和动态链接在应用内打开，创作助手等受支持的 B 站网页使用应用内 WebView。
 
-私信支持会话列表分页、加载更早消息、文本发送和独立的“标为已读”按钮。打开未读会话并成功显示正文后自动提交已读回执，具体条件见下方 2026-10-25 补充记录。发送限 1–1000 个 Unicode 字符，失败保留草稿；网络/超时导致结果不明时提示刷新核对，不自动重发。系统/群组会话关闭文本发送。图片消息可阅读；撤回内容不解析或展示，暂不支持的富消息显示类型提示。系统通知实测没有可用翻页游标，当前仅显示最近 20 条，并提供官方消息页入口。
+私信支持会话列表分页、加载更早消息、文本发送和独立的“标为已读”按钮。打开私聊并成功显示正文后按实际序号确认，具体条件见[查看消息和确认已读](grpc-messages-and-favorites.md#查看消息和确认已读)。发送限 1–1000 个 Unicode 字符，失败保留草稿；网络/超时导致结果不明时提示刷新核对，不自动重发。系统/群组会话关闭文本发送。图片消息可阅读；撤回内容不解析或展示，暂不支持的富消息显示类型提示。系统通知每页 20 条，按游标加载历史通知。
+
+## 动态通知跳转（2026-11-18）
+
+“回复我的”“@我的”和“收到的赞”里的动态链接通过工作区打开对应的动态详情。链接带评论地址时，详情页使用动态接口返回的评论目标定位主评论或子回复。详情页的返回按钮可回到原消息分类。旧版图文资源链接使用 `rid` 查询详情，动态互动继续使用接口返回的动态 ID。
+
+参考 PiliPlus 提交 `217fb54f51f6764176319bbdedab2a7522d75401` 的动态链接、折叠通知和评论定位规则，独立接入 BiliSail 的工作区、动态详情和共享评论。[通知入口](https://github.com/bggRGjQaUbCoE/PiliPlus/blob/217fb54f51f6764176319bbdedab2a7522d75401/lib/pages/msg_feed_top/reply_me/view.dart#L111) · [链接解析](https://github.com/bggRGjQaUbCoE/PiliPlus/blob/217fb54f51f6764176319bbdedab2a7522d75401/lib/utils/app_scheme.dart#L231) · [详情请求](https://github.com/bggRGjQaUbCoE/PiliPlus/blob/217fb54f51f6764176319bbdedab2a7522d75401/lib/http/dynamics.dart)
+
+离线回归覆盖单、双、多标签下的消息入口、动态定位和原消息页恢复。公开动态详情接口返回成功，真实账号通知及实机操作未验收。
 
 ## 端点登记
 
-均使用 Web Cookie profile；以下读取不需要 WBI。所有 JSON 经协议包映射为不可变领域模型，页面不解析响应。
+下表列出 Web Cookie 登录路径。会话列表、私信正文与单聊回执使用 WBI。App 身份下的请求和完整参数见[消息端点登记](grpc-messages-and-favorites.md)。
 
 | host | method / path | 参数、响应与分页 |
 | --- | --- | --- |
 | `api.bilibili.com` | GET `/x/web-interface/nav`、`/x/web-interface/nav/stat` | 校验 `isLogin` 和当前 MID；读取 `level_info`、`vip_label`、`money`、`wallet.bcoin_balance` 与三类统计 |
-| `api.bilibili.com` | GET `/x/msgfeed/unread` | `chat/reply/at/like/sys_msg`；缺失计数按 0 处理 |
+| `api.bilibili.com` | GET `/x/msgfeed/unread` | 仅读取 `reply/at/like/sys_msg`，忽略 `chat` 和全局总数 |
+| `api.vc.bilibili.com` | GET `/session_svr/v1/session_svr/single_unread` | 累加普通私信、业务消息、未关注推送和客服的六项明细，详见[头像计数规则](grpc-messages-and-favorites.md#头像消息页和折叠入口) |
 | `api.vc.bilibili.com` | GET `/session_svr/v1/session_svr/get_sessions` | `session_type=1`、折叠和排序参数；`session_list/has_more`，`end_ts` 为十进制微秒游标 |
 | `api.bilibili.com` | GET `/x/polymer/pc-electron/v1/user/cards` | `uids` 为逗号分隔十进制 ID；读取按 MID 键控的资料对象，兼容列表形态 |
-| `api.vc.bilibili.com` | GET `/svr_sync/v1/svr_sync/fetch_session_msgs` | `talker_id/session_type/size=30`；`messages/has_more`，`end_seqno` 为十进制序号 |
+| `api.vc.bilibili.com` | GET `/svr_sync/v1/svr_sync/fetch_session_msgs` | `talker_id/session_type/size=20`；`messages/has_more`，`end_seqno` 为十进制序号 |
 | `api.bilibili.com` | GET `/x/msgfeed/reply`、`/at`、`/like` | `id` 与 `reply_time/at_time/like_time`；`cursor.is_end`，点赞合并 `latest/total` 并去重 |
-| `message.bilibili.com` | GET `/x/sys-msg/query_user_notify` | `page_size=20/build=0/mobi_app=web`；`system_notify_list`，`time_at` 可为日期字符串；空 `data` 是有效空列表 |
+| `message.bilibili.com` | GET `/x/sys-msg/query_notify_list`、`/x/sys-msg/update_cursor` | 按 `cursor` 翻页，首屏可见时使用最新有效游标和 CSRF 确认一次 |
 | `api.vc.bilibili.com` | POST `/web_im/v1/web_im/send_msg` | 单人文本私信；原始 JSON 文本交传输层编码一次，携带 `csrf` 和 `csrf_token`；仅显式发送触发 |
-| `api.vc.bilibili.com` | POST `/session_svr/v1/session_svr/update_ack` | `talker_id/session_type/ack_seqno`；确认已显示的最新序号，携带 CSRF；打开未读会话后自动触发，也保留显式按钮 |
+| `api.vc.bilibili.com` | GET `/session_svr/v1/session_svr/update_ack` | Web Cookie、WBI 和 CSRF，按 `talker_id/session_type/ack_seqno` 确认会话。自动已读使用已显示的最新序号，只发送一次 |
 
-VC 写入口只允许上述两个固定路径，Cookie 按目标 host/domain/path/secure/expiry 筛选，Origin/Referer 使用消息站点，保留系统 TLS 验证。GET 沿用共享协议层最多 3 次尝试、单次 12 秒超时及 Repository 总计 25 秒 deadline；消息 Feature 不叠加重试。POST 单次尝试，不自动重放。
+VC 写入口只允许上述两个固定路径，Cookie 按目标 host/domain/path/secure/expiry 筛选，Origin/Referer 使用消息站点，保留系统 TLS 验证。无写入副作用的 GET 沿用共享协议层最多 3 次尝试、单次 12 秒超时及 Repository 总计 25 秒 deadline；消息 Feature 不叠加重试。POST 单次尝试，不自动重放。
 
 ## 状态、容量与隐私
 
@@ -43,7 +56,7 @@ VC 写入口只允许上述两个固定路径，Cookie 按目标 host/domain/pat
 
 每个收件箱/线程最多 500 条，线程保留最新 500 条；游标不前进或空页停止加载。草稿最多保留 500 个会话。序号和游标一直使用十进制字符串/BigInt，不经过浮点数；线程使用序号去重，避免上游系统消息重复 `msg_key=0` 丢失内容。
 
-私信、草稿不写 SQLite 或普通文件。私信图片使用临时内存图像，在销毁时驱逐解码缓存，不进入公开图片磁盘缓存；图片请求不附带账号凭据。没有新增自动遥测、消息 WS、后台轮询或桌面推送。未读数在登录后的首次读取、头像菜单打开、消息手动刷新，以及有未读消息的列表读取／已读回执成功后更新；切换已读分类不更新计数，不能视作实时推送。系统通知自动已读行为见下方 2026-10-25 补充记录。
+私信、草稿不写 SQLite 或普通文件。私信图片使用临时内存图像，在销毁时驱逐解码缓存，不进入公开图片磁盘缓存；图片请求不附带账号凭据。没有新增自动遥测、消息 WS、后台轮询或桌面推送。首页和页内提醒分开维护，重新检查时间及支持的分类见[头像、消息页和折叠入口](grpc-messages-and-favorites.md#头像消息页和折叠入口)。
 
 ## 行为与本机验证
 
@@ -120,6 +133,8 @@ Windows 原生只读测试 [windows_messages_test.dart](../../integration_test/w
 
 ## 2026-10-25：收到的赞已读与头像同步
 
+以下为历史记录。当前首页和消息页分别维护提示，行为见[查看消息和确认已读](grpc-messages-and-favorites.md#查看消息和确认已读)。
+
 收到的赞列表加载成功后，将共享未读状态中的点赞数置为 0，其他分类数量保留；分类角标、左上头像与账号菜单立即使用同一份更新后的计数。成功返回空列表也视为已经查看，加载失败不清除未读。已读分类反复切换不重复查询未读数；初始计数迟到时仍能完成同步，账号／epoch 变化后的旧响应不能清除新账号计数。
 
 共享 `unreadMessagesProvider` 改由异步控制器持有，可在读取点赞列表成功后直接提交不可变的计数快照，不依赖随后另一次未读请求恰好已经反映已读结果。头像菜单打开或用户主动刷新仍从服务端重新核对全部分类，后续新点赞计数可以再次被读取并清除。回复、@、系统通知和私信保留各自既有的刷新／回执条件。
@@ -186,6 +201,12 @@ Android 在当前页面没有可返回层级时显示“退出哔帆？”确认
 
 将菜单跳转和余额对齐一并提交前，重新完成四个相关测试文件的 61 项回归及本次八个 Dart 文件的静态分析，均通过；`git diff --check` 通过。回归日志为 `build/account-fixes-precommit-tests.log`。
 
+## 重新进入历史记录、稍后再看和我的收藏（2026-12-13）
+
+只读核对本机哔哩哔哩 Windows 客户端 `1.13.0.3194` 的 `render/assets/biliapp.c9829843.js`。外层“我的”可以保留，内部在三个页面间切换时会重新创建目标页。历史从初始游标读取，稍后再看读取第一页，收藏按当前账号和收藏夹读取列表。收藏内部部分视图在同次访问期间保留。本次只核对客户端调用路径，未抓取登录流量，未验证其他平台或网络层缓存。
+
+哔帆保留已访问的列表。切回工作区、内容标签或子标签时，仅为重新选中的历史查询、稍后再看分类或收藏列表请求第一页，保留当前关键词、筛选和已打开的收藏夹。首次加载和正在进行的刷新不重复发起，普通重建和返回手势预览不触发刷新。刷新期间可继续查看原内容，成功后用新第一页和分页信息替换旧结果，失败保留原列表和游标。不主动跳到顶部，若新内容较短，滚动范围会随之缩小。
+
 ## 2026-10-29：消息分类左右滑动
 
 消息页此前只有分类按钮和单个内容区，没有内容分页容器。现在复用 `RetainedTabView<InboxSection>`，私信、回复、我的、收到的赞、系统通知支持同层双向触摸／触控板分页，顶部分类条使用消息页独立持有的 `TabPagingProgress` 同步指示线和颜色；不接管首页的分页进度。点击分类继续支持过渡，分类读取仍在滑动落定后交给现有控制器，短拖动回弹、指针取消和隐藏页面中断不会读取另一个分类。
@@ -195,6 +216,44 @@ Android 在当前页面没有可返回层级时显示“退出哔帆？”确认
 消息控制器／界面／列表重建与共享分页定向测试 109 项通过，覆盖 390／1280 宽度五分类双向切换、边界、拖动中的进度与内容隔离、短拖动／取消、隐藏中断、私信草稿，以及原有已读、返回、账号清理和鼠标滚轮行为。日志为本机忽略文件 `build/message-swipe-tests.log`。本轮未构建或操作真实账号／设备，Android、Windows 和 macOS 实际触摸／触控板手感仍待验证。
 
 `tool/check.ps1 -SkipPub` 全量通过：根应用 3367、bili_api 492、bili_player 96、bili_danmaku 118、bili_mux 5 项，共 4078 项测试通过；格式、静态分析和打包边界检查通过。另有 13 项根应用测试因 Windows 符号链接权限跳过，10 项 mux 原生测试因未配置 `BILI_MUX_LIBRARY` 跳过。日志为本机忽略文件 `build/message-swipe-check.log`；本文 13 个本地链接与 `git diff --check` 通过。
+
+## 2026-10-30：消息页窄屏顶栏
+
+消息页原先由工作区单独绘制一行返回按钮，页面再绘制标题与刷新／官方消息页按钮，因此窄屏出现两行顶栏。现在工作区通过共享 `PageToolbarLeading` 将原返回按钮交给页面的 `PageToolbar`，与标题和两项操作同排；返回仍走工作区原来的页内返回、会话关闭和入口恢复流程，桌面原生标题栏已有返回按钮时不在页面重复显示。未登录时保留标题和已有返回入口。
+
+顶栏按实际可用宽度布局，标题保持单行并在不足时省略，按钮点击区域至少 48×48 逻辑像素。低于三项按钮与最小标题宽度时，顶栏允许横向滚动，避免压缩点击区域或溢出；文字缩放沿用 `MediaQuery`，不缩小系统字号。消息分类分页、私信草稿及已读规则保持原有所有者。
+
+定向回归覆盖 Android／Windows、单／双／多标签模式、240／280／320／390／1280 宽度往返、正常／双倍字号、刷新和官方页入口、私信顶栏返回与草稿恢复、登出后返回。共享顶栏另验证 160–390 宽度、最高三倍字号与各按钮点击。最终共享工作区定向复测 74 项通过，相关六文件静态分析通过；日志为本机忽略文件 `build/message-header-final-targeted.log`。
+
+共享工作区首次执行 `tool/check.ps1 -SkipPub` 时，格式检查被同期新增的 `test/features/feed/favorite_playback_queue_test.dart` 阻塞；未修改该文件。随后从 `8396b88` 创建本机隔离副本 `build/message-header-validation`，仅应用本任务源码及测试，相关五个完整文件与共享工作区逐字节核对一致，工作区顶栏则只应用本任务的三个改动块。两次全量脚本均完成打包边界、五处格式与静态分析；两次测试启动分别遇到 SQLite／media-kit 原生资产下载的 TLS 握手失败，按固定依赖清单核对 SHA-256 后复用本机缓存，保留原钩子的校验与解包流程。
+
+之后按脚本分阶段完成验证：根应用 `-Stage RootTests` 为 3406 项通过、13 项 Windows 符号链接权限跳过、8 项失败，失败均为未修改的 `sqlite_download_repository_test.dart` 中 5 秒状态等待超时；四包 `-Stage PackageTests` 为 API 496、播放器 96、弹幕 118、封装 5 项通过，共 715 项，另有 10 项封装原生测试因未配置 `BILI_MUX_LIBRARY` 跳过。下载仓储文件单独复测为 30 项通过、1 项权限跳过、3 项同类超时，其中两项此前全量通过；该文件只加载下载／存储实现，不依赖本次消息顶栏。未修改无关下载代码，不将全量检查记为通过。日志为 `build/message-header-check.log`、`build/message-header-isolated-check-final.log`、`build/message-header-isolated-root-tests.log`、`build/message-header-isolated-package-tests.log` 和 `build/message-header-download-retest.log`。
+
+本轮未构建或安装设备包，未操作真实账号，也未做 Android／Windows／macOS 运行界面验收。尝试发现调试应用并热重载，但当前没有可连接的 Flutter 调试进程，热重载未执行。
+
+## 2026-10-31：私信图片共用查看器
+
+私信正文中的图片支持点击打开[共用图片查看器](../../lib/shared/ui/image_viewer.dart)，查看当前图片的原图，复用缩放、适应窗口、保存与复制等已有能力。入口提供“查看私信图片”按钮语义；关闭查看器回到原会话，保留草稿和已有消息状态。
+
+沿用原图仓储的显式加载、大小与超时限制、账号会话隔离及关闭取消机制。原图不附带账号凭据、不写入公开图片磁盘缓存，只有用户明确点击保存或复制时才调用已有系统导出能力。
+
+[私信图片 Widget 测试](../../test/features/messages/messages_image_viewer_test.dart)新增 4 项离线回归，覆盖 390／1280 宽度点击打开与缩放、关闭后会话和草稿保留、加载中关闭取消并忽略迟到结果，以及原图失败后的显式重试。测试使用 fake repository 与生成的图片，不操作真实账号。
+
+`tool/check.ps1 -SkipPub` 全量通过：根应用 3756、bili_api 499、bili_player 105、bili_danmaku 145、bili_mux 5 项，共 4510 项测试通过，格式、静态分析及打包边界检查通过。另有 13 项根应用测试因 Windows 符号链接权限不足跳过，10 项 mux 原生测试因未配置 `BILI_MUX_LIBRARY` 跳过。日志为本机忽略文件 `build/validation/private-message-image-check-2026-10-31.log`；本文 15 个本地链接及 `git diff --check` 通过。
+
+本轮未构建安装包，Android、Windows、macOS 真实私信图片与系统保存／复制仍待设备验收。已尝试发现调试进程并热重载，当前没有可连接的 Flutter 调试应用，热重载未执行。
+
+## 2026-10-31：私信原图 CDN 白名单修复
+
+在已登录的 Windows Release 中复现：私信缩略图正常，点击后立即显示“原图无法读取，请重试”。原图仓储复用公开图片传输的 URL 校验，而校验只接受 `hdslb.com`、`bilibili.com` 及其子域；本次会话的三张图片来自 `message.biliimg.com`，因此在发起下载前抛出 `FormatException`。使用现有安全存储中的会话进行只读定位，三张图片不带账号凭据直接请求均返回 HTTP 200、JPEG；没有保存真实图片 URL、账号凭据或聊天内容为 fixture。
+
+[图片 URL 校验](../../lib/core/storage/image_byte_cache.dart)增加精确主机 `message.biliimg.com`，保留 HTTPS、无 URL 内嵌凭据及每次重定向校验。[原图仓储](../../lib/features/image_viewer/data/network_original_image_repository.dart)继续只在内存读取，不经过公开图片磁盘缓存；超时、体积／像素限制、关闭取消和账号隔离沿用原实现。
+
+[仓储回归](../../test/features/image_viewer/original_image_repository_test.dart)新增两项：新 CDN 原图加载与 HTTP 升级 HTTPS 时保留路径／查询参数，以及拒绝伪装后缀、未接入子域、根域、内嵌凭据和非 HTTP(S) 地址。使用生成的 PNG；第一项在修复前以相同 `FormatException` 失败，修复后通过。原图仓储／控制器／查看器、私信图片入口、图片传输与缓存定向测试共 50 项通过。Windows Debug 只读复测中，同一会话的三张原图均成功下载并解析为 1280×960，未执行消息发送或系统导出。
+
+正常 `lib/main.dart` 入口的 Windows Debug 构建与热重载通过；从“我的消息”进入原会话，点击图片后原图正常显示，放大后可关闭并回到原会话，运行时错误工具未发现异常。Release 仅用于修复前复现，本轮未重建 Release；Android／macOS 设备和系统保存／复制本轮未验收。本机诊断入口与日志保留在忽略目录 `build/validation/`，Debug 构建已恢复普通应用入口。
+
+`tool/check.ps1 -SkipPub` 全量通过：根应用 3856、bili_api 536、bili_player 105、bili_danmaku 145、bili_mux 5 项，共 4647 项通过，格式、静态分析和打包边界检查通过。根应用另有 13 项 Windows 符号链接权限相关用例跳过，mux 另有 10 项因未配置 `BILI_MUX_LIBRARY` 跳过，未计为原生集成通过。日志为 `build/validation/private-image-check-2026-10-31.log`；本文 18 个本地链接及 `git diff --check` 通过。
 
 ## 未验证或未实现
 

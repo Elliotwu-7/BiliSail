@@ -6,8 +6,8 @@
 
 | 目标 | 主机 | 最低范围 | 产物 |
 | --- | --- | --- | --- |
-| `ios-arm64` | `macos-15` / Apple Silicon / Xcode / CocoaPods | iOS 15，iPhoneOS arm64 | `BiliSail-<version>-ios-arm64-unsigned.ipa` |
-| `linux-x64` | `ubuntu-24.04` / GTK 3 / libsecret / libmpv | AppImage 基线 Ubuntu 24.04；Flatpak Freedesktop 25.08；X11／XWayland | `BiliSail-<version>-linux-x64.AppImage` 与 `.flatpak` |
+| `ios-arm64` | `xcode-27` / Apple Silicon / Xcode 27.1 / CocoaPods | iOS 15，iPhoneOS arm64 | `BiliSail-<version>-ios-arm64-unsigned.ipa` |
+| `linux-x64` | `ubuntu-24.04` / GTK 3 / libsecret / libmpv / dpkg-dev | AppImage 和 DEB 基线为 Ubuntu 24.04，Flatpak Freedesktop 25.08，原生 Wayland 优先，兼容 X11 | `BiliSail-<version>-linux-x64.AppImage`、`.flatpak`、`.deb` |
 
 两个平台均复用 [CI](../../.github/workflows/ci.yml) 的并行检查、原生 mux 回归及 [build-release.ps1](../../tool/build-release.ps1)。push／PR 默认构建全部五个平台，手动 CI 和 [Release preview](../../.github/workflows/release.yml) 通过 `enable_ios`、`enable_linux` 分别选择。构建在检查成功后启动，所选目标全部成功才创建 Release 草稿；继续使用 `github.token`，无需增加 GitHub secret。原有 Android、Windows 和 macOS 签名方式沿用现有配置。
 
@@ -15,7 +15,10 @@
 
 ## iOS
 
+2026-11-08：1.2.8 的 Sideloadly 重签失败、真实 Avutil FAT 差异及新打包门槛见[侧载兼容性记录](ios-sideload-2026-11-08.md)。未签名 IPA 现在包含为后续重签准备的 ad-hoc 签名，仍需用户自己的 Apple 签名流程才能安装；下文保留首次接入与旧 BiliMux 布局问题的历史记录。
+
 - [工程](../../ios/Runner.xcodeproj/project.pbxproj) 与 Linux runner 均由固定 Flutter 3.47.6 模板生成。iOS bundle ID 为 `dev.bilisail.bilisail`，显示名 BiliSail；Swift 入口注册原生插件，使用 CocoaPods，与根配置的禁用 SwiftPM 保持一致。
+- iOS 首次构建播放库需联网，并先安装 `brew install meson ninja pkg-config`。构建来源、缓存与验证见 [iOS 多播放器共用音频会话](apple-edr-joc.md)。
 - `flutter build ios --release --no-codesign` 构建真实设备 arm64 应用，再将 `Runner.app` 按 `Payload/Runner.app` 布局压缩。脚本核对版本名、构建号、bundle ID、主程序和必需 framework 的 arm64 架构，以及压缩包内的实际布局。
 - [bili_mux](../../packages/bili_mux/README.md) 从已有固定 FFmpeg 源码构建独立的 iOS 动态 framework；通过 CocoaPods 嵌入，不借用播放器 FFmpeg。最低 iOS 15，暂不提供 simulator slice。媒体/CDN 可能提供 HTTP 地址，Info.plist 允许 ATS 非 HTTPS 请求，仍保留系统 TLS 证书校验。
 - 安全存储继续使用系统 Keychain；[entitlements](../../ios/Runner/Runner.entitlements) 声明空的 Keychain access groups，不添加团队或共享组标识。后续安装签名须结合实际 provisioning profile 重新生成应用及 framework 签名和最终 entitlement。
@@ -43,10 +46,29 @@ Windows/MSYS2 与 WSL Ubuntu 22.04 上的 [目录生成回归](../../packages/bi
 
 1. 保留可执行文件相邻的 `lib/` 和 `data/`，显式添加由播放器 `dlopen` 的 `libmpv.so.2`；linuxdeploy 收集动态依赖，GTK hook 收集其资源及加载器。不把宿主 GPU 驱动目录作为应用资产。
 2. linuxdeploy 固定 `1-alpha-20251107-1`，GTK 部署脚本固定提交 `7a3fbc31a9e5075073ff8790f26effbac5f84453`；两者下载后校验 SHA-256 才执行。`APPIMAGE_EXTRACT_AND_RUN=1` 使 CI 不依赖 FUSE 挂载。
-3. [校验脚本](../../tool/linux-package-validation.py) 核对应用版本、`libmpv.so.2` 和动态依赖，并保留 Ubuntu binary／source 包版本及版权文本。再从同一 AppDir 生成 AppImage 和 Flatpak，在临时 CI runner 安装导出的 Flatpak 后，使用实际 Runtime 另运行一遍动态依赖校验，缺库即失败，避免 SDK 的额外库掩盖问题。该检查不等于真实播放或启动通过。
-4. [Flatpak manifest](../../linux/packaging/dev.bilisail.bilisail.json) 使用 Freedesktop 25.08 Runtime／SDK。只开放网络、X11、IPC、PulseAudio、DRI 和 Secret Service，不授予宿主文件目录权限。Linux 默认离线目录为应用支持目录下的 `offline/`，数据库、缓存与下载均可在沙盒内持久保存；其他平台的默认下载位置沿用原值。
+3. [校验脚本](../../tool/linux-package-validation.py) 核对应用版本、`libmpv.so.2` 和动态依赖，并保留 Ubuntu binary／source 包版本及版权文本。从同一 AppDir 生成 AppImage、DEB 和 Flatpak。临时 CI runner 安装导出的 Flatpak 后，使用实际 Runtime 另运行一遍动态依赖校验，缺库即失败，避免 SDK 的额外库掩盖问题。该检查不等于真实播放或启动通过。
+4. [Flatpak manifest](../../linux/packaging/dev.bilisail.bilisail.json) 使用 Freedesktop 25.08 Runtime／SDK，图形权限随桌面选择 Wayland 或 X11，另开放网络、IPC、PulseAudio、DRI 和 Secret Service。数据库、缓存与默认下载均在沙盒内持久保存，默认离线目录为应用支持目录下的 `offline/`。可通过系统选择器授权[自定义下载目录](#linux-自定义下载目录)。
+5. [DEB 打包脚本](../../tool/linux-deb.sh) 保留完整版本号 `x.y.z+N`，包名为 `bilisail`，架构为 `amd64`。应用及第三方说明位于 `/opt/bilisail`，桌面菜单和 `/usr/bin/bilisail` 通过同一份 AppRun 启动。用 `dpkg-shlibdeps` 分析程序、私有库和 WebKit 辅助进程的系统依赖，[包配置](../../linux/packaging/debian/control) 另声明 GLES、WebKit 沙盒工具和证书。生成后解包检查元数据、启动入口、图标和动态依赖。
 
-AppImage 的宿主要求由 Ubuntu 24.04 构建基线决定，不能保证旧发行版运行。图形暂按 X11／XWayland 打包，未承诺纯 Wayland、Linux arm64 或所有 GPU 的硬件解码。[linuxdeploy 文档](https://docs.appimage.org/packaging-guide/from-source/linuxdeploy-user-guide.html)
+AppImage 和 DEB 的宿主要求由 Ubuntu 24.04 构建基线决定。[linuxdeploy 文档](https://docs.appimage.org/packaging-guide/from-source/linuxdeploy-user-guide.html)
+
+从本次构建变更起，[启动器](../../linux/packaging/AppRun)默认让 GTK 先连接 Wayland，再尝试 X11，也允许调用者显式选择后端。[Flatpak 清单](../../linux/packaging/dev.bilisail.bilisail.json)使用 `wayland` 和 `fallback-x11`，在提供 Wayland 的桌面仅暴露 Wayland 套接字。在 X11 桌面继续使用 X11。需要在 Wayland 桌面临时诊断 XWayland 时，AppImage 可用 `GDK_BACKEND=x11` 启动，Flatpak 可用 `flatpak run --nosocket=wayland --socket=x11 --env=GDK_BACKEND=x11 dev.bilisail.bilisail` 单次启动。[Flatpak 图形权限](https://docs.flatpak.org/en/latest/sandbox-permissions.html)
+
+已发布的 `1.3.0+6` 两种安装包均强制 X11。在 KDE 让旧式应用自行缩放时，GTK 3 窗口读到整数倍率，150% 会表现为 1 倍。原生 Wayland 下 GTK 3 仍可提交整数倍率的缓冲区，由合成器将窗口映射到输出的小数缩放，Flutter 的设备像素比可以和桌面倍率不同。[反馈 #167](https://github.com/CKopoer/BiliSail/issues/167)
+
+“设置 → 外观 → 界面缩放”默认为自动。启动时 runner 按窗口实际使用的 GDK 后端检测。X11 上，Plasma 通过 XSETTINGS 发布 GTK 整数倍率和剩余的 DPI，BiliSail 据此计算目标倍率，再扣除当前 GTK 窗口已应用的倍率。若 Plasma 的 GTK 服务没有公布 DPI，在 Plasma X11 会话中还可读取当前用户可见的 `kdeglobals` 的 `[KScreen] ScaleFactor`。旧式桌面可通过 `Xft/DPI` 或 X 资源 `Xft.dpi` 提供等效 DPI。有效的显式 `GDK_SCALE` 优先。原生 Wayland 直接采用平台窗口指标。只公布字体倍率或没有可用信息的桌面可手动指定倍率。X11 桌面设置在下次启动时重读，应用内切换立即生效。[原生读取](../../linux/runner/x11_interface_scale.h) · [Plasma 的 XSETTINGS 实现](https://github.com/KDE/kde-gtk-config/blob/v6.8.3/kded/gtkconfig.cpp)
+
+2026-11-23 用当前源码构建 Linux x64 Debug，在两个独立的 3840×2160 显示会话上测量首页。X11 通过 xsettingsd 提供 Plasma 格式的配置，原生 Wayland 使用关闭 XWayland 的 Sway。两者在 100%、150%、200% 冷启动时，同一段 56 逻辑像素高的区域均分别显示为 56、84、112 物理像素。150% X11 桌面恢复已保存的手动 100% 时，从首个可测界面开始均为 56 像素。另用 GTK 窗口验证 X11 下 250% 时 GTK 提供 2 倍，应用补足 1.25 倍。Fedora KDE 实机及混合倍率多屏仍待验证。
+
+2026-11-23 以 `1.3.0+6` 的发布二进制重打测试包，在 Ubuntu 24.04 的独立 Sway 会话关闭 XWayland。AppImage 和安装在 Freedesktop 25.08 Runtime 内的 Flatpak 分别在 100%、150%、200% 冷启动，主窗口均使用原生 `xdg_shell`。同一个 1280×720 逻辑窗口在 4K 输出截图上依次占 1280×720、1920×1080、2560×1440 物理像素。独立的 Flutter 3.50.1／media_kit 软件视频纹理样例在三档的画面和 Flutter 对照色块均按比例显示。两种测试包也在纯 X11 显示上成功打开主窗口。Fedora KDE 和实际 GPU 硬解仍待实机验证。
+
+运行中从 100% 切换到 150% 时，该视频样例的 240 逻辑像素宽色块被绘制到约 720 物理像素，重新打开后恢复约 360 像素。Flutter 3.50.1 的 Wayland 子表面在创建时设置缓冲区倍率，更换不同倍率的显示器也可能触发这一上游问题。切档后出现裁切或点击错位时，可退出并在目标显示器上重新启动。[Flutter #196476](https://github.com/flutter/flutter/issues/196476)
+
+Linux 的箭头、手形和文本指针由 GTK 按 Flutter 请求的系统光标名称选择。界面倍率只作用于 Flutter 内容。Flatpak 将宿主用户和系统安装的图标主题分别挂载到 `/run/host/user-share/icons` 和 `/run/host/share/icons`。包内 Ubuntu 光标库默认不搜索这两个位置，主题缺失时可能在进入窗口后退回很小的指针。[Flatpak 启动器](../../linux/packaging/flatpak-launcher)将这两个目录加入 `XCURSOR_PATH`，保留用户显式指定的路径优先级，由桌面和 GTK 决定主题和大小。[Flatpak 桌面集成](https://docs.flatpak.org/en/latest/desktop-integration.html#icons) · [用户反馈](https://github.com/CKopoer/BiliSail/issues/167#issuecomment-7095995519)
+
+使用反馈对应的 `1.3.0+7` CI 二进制，在 Freedesktop 25.08 沙盒内启动 BiliSail，以独立 Sway 会话和软件渲染复测 4K、150% 下的 Breeze 光标。GTK 请求 48 像素档时，原启动路径加载了 10×16 的后备箭头，修复后加载 Breeze 的 64×64 图像。图像尺寸包含主题的透明留白。同一沙盒内的 X11 测试通过 GTK 设置光标，再用 XFixes 读取实际指针。24 像素档下，修复后箭头、手形和文本指针均使用 32×32 的主题图像。测试包与 CI 包的文件树仅有 `/app/bin/bilisail` 不同。[对应 CI 构建](https://github.com/CKopoer/BiliSail/actions/runs/45135360166)
+
+AppImage 可直接读取宿主文件。包内 X11 光标库默认会漏掉 `$XDG_DATA_HOME/icons`，X11 和 Wayland 光标库都会漏掉额外的 `$XDG_DATA_DIRS` 主题目录。主题装在 `/usr/share/icons` 时两者均可正常加载。[AppImage 启动器](../../linux/packaging/AppRun)在 GTK 打包脚本改写环境前，按宿主的用户目录、系统目录顺序设置光标搜索路径，并保留显式的 `XCURSOR_PATH`。使用同一份 `1.3.0+7` AppImage，仅替换 `AppRun`，分别在独立 X11 和原生 Wayland 会话以 4K、150% 启动。将 Breeze 装在上述自定义目录并隐藏系统主题后，原包窗口加载 10×16 的后备箭头，修复包在两个后端均加载 64×64 的 Breeze 图像（含透明留白）。[打包回归测试](../../tool/test_linux_appimage.py)
 
 Flatpak 单文件不携带 Runtime。本地需先安装 Flatpak，并确保存在 Flathub remote；包内指定 runtime 仓库供解析依赖：[Flatpak 单文件说明](https://docs.flatpak.org/en/latest/single-file-bundles.html)。
 
@@ -58,15 +80,49 @@ flatpak run dev.bilisail.bilisail
 chmod +x ./BiliSail-<version>-linux-x64.AppImage
 ./BiliSail-<version>-linux-x64.AppImage
 # 缺少 FUSE 时可用 --appimage-extract 后运行 squashfs-root/AppRun。
+
+# DEB 在下载目录执行，将 <version> 替换为文件名中的完整版本号。
+sudo apt install ./BiliSail-<version>-linux-x64.deb
+bilisail
 ```
 
-登录持久化要求桌面具有已解锁的 `org.freedesktop.secrets` 服务，例如 GNOME Keyring 或兼容的 KWallet。服务不可用或保存失败不能退回明文。Flatpak 与 AppImage 的数据目录可能不同，不自动迁移账号或下载文件。
+登录持久化要求桌面具有已解锁的 `org.freedesktop.secrets` 服务，例如 GNOME Keyring 或兼容的 KWallet。DEB 将两者列为可选其一的推荐依赖。服务不可用或保存失败不能退回明文。Flatpak 与 AppImage／DEB 的数据目录可能不同，不自动迁移账号或下载文件。
 
-## Linux 网页登录的明确降级
+### Linux 的 VAAPI 硬解（2026-12-14）
+
+[#237](https://github.com/CKopoer/BiliSail/issues/237) 报告 `1.3.3+2` 在 Intel Iris Xe 上播放 H.264 和 HEVC 都回落到软解。linuxdeploy 将 Ubuntu 24.04 的 libva 2.20 收入 AppDir，[AppRun](../../linux/packaging/AppRun) 又优先搜索应用私有库。旧库无法使用 Freedesktop 25.08 的 iHD 驱动导出的 `__vaDriverInit_1_22`，只改驱动搜索路径仍无法初始化。
+
+三个发行包都从同一份 AppDir 生成，原包的 `libva`、`libva-drm`、`libva-wayland`、`libva-x11` 逐字节相同。打包时按以下方式成套选择四个库，避免混用。
+
+- [Flatpak](../../linux/packaging/dev.bilisail.bilisail.json) 从 `/app` 副本移除这四个库和符号链接，使用 Freedesktop Runtime。
+- [DEB](../../tool/linux-deb.sh) 在运行 `dpkg-shlibdeps` 前移除私有副本，通过 [Depends](../../linux/packaging/debian/control) 安装系统的 `libva2`、`libva-drm2`、`libva-wayland2`、`libva-x11-2`。DEB 和 Flatpak 均更新 `packages.tsv` 并保留版权文本。[运行时校验](../../tool/linux-runtime-validation.sh) 会检查每份 `libmpv.so.2` 的四个库是否来自系统或 Runtime。
+- [AppImage](../../tool/linux-appimage.sh) 将四个库单独放在 `vaapi-fallback/`。[AppRun](../../linux/packaging/AppRun) 用 `ldd` 检查 libmpv，宿主缺少任一库或探测失败时才将整套备用库加入搜索路径。备用库可补齐启动依赖，但仍可能与较新的显卡驱动不兼容。此时应安装发行版配套的四个库再重启应用。
+
+使用 `1.3.3+2` 的二进制重打 AppImage 和 DEB，在 Debian 13 隔离环境中通过 AppRun 启动探针，分别加载两份 libmpv。宿主库齐全时，两种包都加载系统的 2.22。宿主缺少 `libva-wayland.so.2` 时，AppImage 的四个库均从备用目录加载。三种环境下分别用两份 libmpv 播放 H.264 和 HEVC 样片，12 次均正常解码到结尾。探针使用 `hwdec=auto` 和 `vo=null`，实测均为软件解码。
+
+在隔离目录安装原版 Flatpak，再用同一批二进制重新打包并覆盖安装。升级前后分别在 Freedesktop 25.08 Runtime 中加载两份 libmpv，进程映射显示四个库均从 `/app/usr/lib` 的 2.20 切换到 `/usr/lib/x86_64-linux-gnu` 的 2.22。Intel iHD 与 Mesa 26.2.7 radeonsi 驱动均可加载并导出 1.22 入口。验证环境没有 `/dev/dri`，仍需在 Intel 和 AMD 设备上不带临时预加载设置，用自动解码播放受支持的 H.264 和 HEVC，核对播放统计中的实际硬解和像素格式。
+
+### Linux 自定义下载目录
+
+「下载 → 下载设置」可用系统文件夹选择器更改后续任务的存储根目录。AppImage 和 DEB 还可以填写绝对路径。Flatpak 内手填的宿主路径可能指向临时文件系统，退出后文件会消失，因此只提供系统选择和恢复默认。[文件访问适配器](../../lib/core/platform/file_access_service.dart)通过现有 `file_selector_linux` 的 `GtkFileChooserNative` 请求[桌面授权](https://docs.flatpak.org/en/latest/portals.html)，无需在清单中开放用户主目录。
+
+2026-12-13 在 WSL Ubuntu 24.04、Xvfb、Flutter 3.50.2 的 Linux 引擎上，用独立测试程序加载真实 GTK 插件和项目下载文件组件。选择含中文和空格的目录、取消、写入归属标记、拒绝只读路径和符号链接均通过。文件访问和下载文件组件 23 项测试通过，Windows／macOS 专用通道用例跳过。
+
+另用独立应用 ID、Freedesktop 25.08 Runtime 和隔离的 Flatpak 安装目录验证。初测发现 `$XDG_RUNTIME_DIR/doc` 指向 `/run/flatpak/doc`，会触发原有符号链接保护。仅解析这一系统挂载点后，选择器返回的目录可以写入，在宿主机确认任务标记存在。重启测试进程与桌面授权服务后，沿用已保存路径再次创建任务成功。目录内部仍逐级拒绝符号链接。未构建整套发行包，未验证实际音视频下载和封装。
+
+### DEB 验证（2026-12-12）
+
+Ubuntu 24.04 x64（WSL）用本地 `1.3.0+7` 光标测试包解出的 AppDir 生成 DEB，检查包名、版本、架构、文件归属、桌面入口和动态依赖。apt 模拟安装通过，在临时根目录用 dpkg 安装、同版本覆盖及卸载通过。旧版程序在缺少或未解锁 Secret Service 时出现 `LibsecretError` 并退出。确认临时 GNOME Keyring 已解锁后，从安装目录的 `usr/bin/bilisail` 在 Xvfb 中打开主窗口。该样本只验证打包及启动路径，当前源码的完整 Linux 构建、跨版本升级、登录和播放仍待验证。
+
+[打包回归](../../tool/test_linux_deb.py) 用小型 ELF 样本检查实际生成的 DEB，覆盖私有库与宿主依赖区分、桌面入口、GTK 启动钩子以及缺少 WebKit 辅助进程时中止输出。
+
+## Linux 网页登录
+
+2026-11-14：已迁移到 `webview_all 1.5.0`／WebKitGTK 4.1，移除占位插件并开放官网密码／短信入口，补充辅助进程、注入库与依赖打包校验。现行方案和验收边界见[全平台 WebView 迁移](webview-all-linux-2026-11-14.md)。以下为首次接入时的降级记录。
 
 当前锁定 `flutter_inappwebview_linux 0.1.0-beta.1` 的上游实验实现依赖 WPE WebKit 和相应 backend，不是只安装 GTK 即可分发。本轮不引入该浏览器引擎及独立的 helper 进程打包链。
 
-根应用使用显式的 [Dart 平台适配](../../linux/plugins/flutter_inappwebview_linux/lib/flutter_inappwebview_linux.dart) 覆盖该实现，没有复制上游代码或修改 Pub 缓存；Flutter 的生成器因此不注册其原生 CMake 插件。登录页面通过平台能力隐藏密码／短信入口，保留扫码和既有会话验证。其他平台继续使用上游 WebView；恢复 Linux 网页登录前须一起验证引擎、TLS、Cookie 元数据、账号隔离、helper 路径与沙盒权限。
+根应用使用显式的 Dart 平台占位适配 覆盖该实现，没有复制上游代码或修改 Pub 缓存；Flutter 的生成器因此不注册其原生 CMake 插件。登录页面通过平台能力隐藏密码／短信入口，保留扫码和既有会话验证。其他平台继续使用上游 WebView；恢复 Linux 网页登录前须一起验证引擎、TLS、Cookie 元数据、账号隔离、helper 路径与沙盒权限。
 
 ## 验证边界
 

@@ -1,14 +1,19 @@
+import '../../support/material_tooltip_finder.dart';
+
+import 'package:bilisail/features/comments/domain/comment_composer.dart';
 import 'package:bilisail/domain/user.dart';
+import 'package:bilisail/domain/comment_target.dart';
 import 'package:bilisail/app/theme.dart';
 import 'package:bilisail/core/platform/external_links.dart';
 import 'package:bilisail/core/presentation/workspace_activity.dart';
 import 'package:bilisail/domain/app_failure.dart';
-import 'package:bilisail/features/comments/application/comment_link_resolver.dart';
-import 'package:bilisail/features/comments/domain/comment_video_link.dart';
+import 'package:bilisail/shared/application/bilibili_link_resolver.dart';
+import 'package:bilisail/shared/ui/workspace_link.dart';
 import 'package:bilisail/features/playback/application/playback_session.dart';
 import 'package:bilisail/features/playback/domain/playback_repository.dart';
 import 'package:bilisail/features/video/presentation/comment_rich_content.dart';
 import 'package:bilisail/shared/ui/app_notice.dart';
+import 'package:bilisail/shared/ui/comments_panel.dart';
 import 'package:bilisail/shared/ui/bili_icons.dart';
 import 'package:bili_player/bili_player.dart';
 
@@ -25,7 +30,7 @@ import 'package:bilisail/features/auth/domain/auth_repository.dart';
 import 'package:bilisail/features/video/application/video_comments_controller.dart';
 import 'package:bilisail/features/video/domain/video_comments_repository.dart';
 import 'package:bilisail/features/video/presentation/video_comments_panel.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -74,6 +79,58 @@ void main() {
     auth.changesController.close();
   });
   testWidgets(
+    'new video reference forms navigate through the shared comment panel',
+    (tester) async {
+      const bv = 'BV117BkBsEWw';
+      repo.items = [
+        const CommentEntry(
+          id: '10',
+          author: '甲',
+          message: '$bv\nwww.bilibili.com/video/$bv\nbilibili://video/$bv',
+          linkTitles: {bv: '视频标题'},
+        ),
+      ];
+      final videos = <VideoId>[], opened = <Uri>[];
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            authRepositoryProvider.overrideWithValue(auth),
+            videoCommentsRepositoryProvider.overrideWithValue(repo),
+            workspaceContentLinksProvider.overrideWithValue(
+              WorkspaceContentLinks(
+                (location) =>
+                    videos.add(VideoId(Uri.parse(location).pathSegments.last)),
+              ),
+            ),
+            webLinkOpenerProvider.overrideWithValue((uri) async {
+              opened.add(uri);
+              return true;
+            }),
+          ],
+          child: MaterialApp(
+            home: const Scaffold(
+              body: CommentsPanel(
+                target: CommentTarget('42', CommentTargetType.video),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      for (final label in [
+        '视频标题',
+        'www.bilibili.com/video/$bv',
+        'bilibili://video/$bv',
+      ]) {
+        await tester.tapOnText(find.textRange.ofSubstring(label));
+        await tester.pumpAndSettle();
+      }
+      expect(videos, List.filled(3, const VideoId(bv)));
+      expect(opened, isEmpty);
+      expect(repo.writes, 0);
+    },
+  );
+  testWidgets(
     'main, preview and detailed replies open URLs and seek the local session',
     (tester) async {
       const url = 'https://daily.juya.uk/issues/2026-10-06/';
@@ -119,7 +176,12 @@ void main() {
             authRepositoryProvider.overrideWithValue(auth),
             videoCommentsRepositoryProvider.overrideWithValue(repo),
             playbackSessionProvider.overrideWithValue(session),
-            commentVideoNavigatorProvider.overrideWithValue(videos.add),
+            workspaceContentLinksProvider.overrideWithValue(
+              WorkspaceContentLinks(
+                (location) =>
+                    videos.add(VideoId(Uri.parse(location).pathSegments.last)),
+              ),
+            ),
             webLinkOpenerProvider.overrideWithValue((uri) async {
               opened.add(uri);
               return true;
@@ -195,8 +257,13 @@ void main() {
         overrides: [
           authRepositoryProvider.overrideWithValue(auth),
           videoCommentsRepositoryProvider.overrideWithValue(repo),
-          commentVideoLinkRepositoryProvider.overrideWithValue(links),
-          commentVideoNavigatorProvider.overrideWithValue(videos.add),
+          bilibiliLinkRepositoryProvider.overrideWithValue(links),
+          workspaceContentLinksProvider.overrideWithValue(
+            WorkspaceContentLinks(
+              (location) =>
+                  videos.add(VideoId(Uri.parse(location).pathSegments.last)),
+            ),
+          ),
           webLinkOpenerProvider.overrideWithValue((uri) async {
             external.add(uri);
             return true;
@@ -215,7 +282,7 @@ void main() {
     await tester.tapOnText(find.textRange.ofSubstring(direct));
     await tester.pump();
     expect(links.cancellation?.isCancelled, isTrue);
-    links.pending.complete(const VideoId('BV1234567890'));
+    links.pending.complete('/video/BV1234567890');
     await tester.pump();
     expect(videos, [const VideoId('BV117BkBsEWw')]);
     expect(external, isEmpty);
@@ -238,8 +305,13 @@ void main() {
           overrides: [
             authRepositoryProvider.overrideWithValue(auth),
             videoCommentsRepositoryProvider.overrideWithValue(repo),
-            commentVideoLinkRepositoryProvider.overrideWithValue(links),
-            commentVideoNavigatorProvider.overrideWithValue(videos.add),
+            bilibiliLinkRepositoryProvider.overrideWithValue(links),
+            workspaceContentLinksProvider.overrideWithValue(
+              WorkspaceContentLinks(
+                (location) =>
+                    videos.add(VideoId(Uri.parse(location).pathSegments.last)),
+              ),
+            ),
             webLinkOpenerProvider.overrideWithValue((_) async {
               externalCalls++;
               return true;
@@ -275,7 +347,7 @@ void main() {
       if (transition != 'new account epoch') {
         expect(links.cancellation?.isCancelled, isTrue);
       }
-      links.pending.complete(const VideoId('BV117BkBsEWw'));
+      links.pending.complete('/video/BV117BkBsEWw');
       await tester.pump();
       expect(videos, isEmpty);
       expect(externalCalls, 0);
@@ -299,8 +371,14 @@ void main() {
             overrides: [
               authRepositoryProvider.overrideWithValue(auth),
               videoCommentsRepositoryProvider.overrideWithValue(repo),
-              commentVideoLinkRepositoryProvider.overrideWithValue(links),
-              commentVideoNavigatorProvider.overrideWithValue(videos.add),
+              bilibiliLinkRepositoryProvider.overrideWithValue(links),
+              workspaceContentLinksProvider.overrideWithValue(
+                WorkspaceContentLinks(
+                  (location) => videos.add(
+                    VideoId(Uri.parse(location).pathSegments.last),
+                  ),
+                ),
+              ),
               webLinkOpenerProvider.overrideWithValue((uri) async {
                 external.add(uri);
                 return true;
@@ -407,13 +485,13 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('甲').first);
     expect(opened, [const UserId('100')]);
-    await tester.tap(find.text('乙：').first);
+    await tester.tapOnText(find.textRange.ofSubstring('乙：'));
     expect(opened.last, const UserId('101'));
     expect(find.text('评论详情').evaluate(), isEmpty);
     await tester.tap(find.textContaining('共 3 条回复').first);
     await tester.pumpAndSettle();
     await tester.tap(find.text('乙').first);
-    expect(opened.last, const UserId('101'));
+    expect(opened, const [UserId('100'), UserId('101'), UserId('101')]);
   });
   testWidgets(
     'reply preview preserves text cursor, copying and profile links',
@@ -453,6 +531,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      final previewText = '${mentionedReply.author}：${mentionedReply.message}';
+      final preview = find.text(previewText);
       final mouse = await tester.createGesture(
         kind: PointerDeviceKind.mouse,
         pointer: 1,
@@ -460,10 +540,7 @@ void main() {
       await mouse.addPointer(location: Offset.zero);
       Future<void> expectCursor(String substring, MouseCursor cursor) async {
         final match = find.textRange
-            .ofSubstring(
-              substring,
-              descendentOf: find.byType(CommentRichContent).at(1),
-            )
+            .ofSubstring(substring, descendentOf: preview)
             .evaluate()
             .single;
         final box = match.renderObject
@@ -493,10 +570,7 @@ void main() {
         SystemMouseCursors.basic,
       );
       await mouse.removePointer();
-      expect(
-        await selectAndCopyText(tester, find.text(mentionedReply.message)),
-        mentionedReply.message,
-      );
+      expect(await selectAndCopyText(tester, preview), previewText);
       expect(find.text('评论详情'), findsNothing);
       await tester.tapOnText(find.textRange.ofSubstring('@主评论用户'));
       await tester.tapOnText(find.textRange.ofSubstring('@小迷糊陈'));
@@ -560,9 +634,149 @@ void main() {
     },
   );
   test(
+    'replies default to earliest and switching sort cancels only reply pages',
+    () async {
+      repo.nextCursor = 'main';
+      await controller.load(sort: CommentSort.latest);
+      final main = state().items;
+      await controller.openReplies(root);
+      expect(state().activeSort, CommentSort.earliest);
+      expect(state().sort, CommentSort.latest);
+      repo.replyNextCursor = 'hot-offset';
+      await controller.sortReplies(CommentSort.hot);
+      controller.target(child);
+      final pending = Completer<CommentPage>();
+      repo.replyPending = pending;
+      final oldRead = controller.loadReplies();
+      final cancellation = repo.replyCancellation;
+      repo.replyPending = null;
+      repo.replyItems = [
+        const CommentEntry(id: '31', author: '丙', message: '新回复'),
+      ];
+      repo.replyNextCursor = '2';
+      await controller.sortReplies(CommentSort.latest);
+      expect(cancellation?.isCancelled, isTrue);
+      pending.complete(const CommentPage(items: [child], hasMore: false));
+      await oldRead;
+      expect(state().replyItems.single.id, '31');
+      expect(state().replyPage, 1);
+      expect(state().replyCursor, '2');
+      expect(state().replyTarget, same(child));
+      expect(state().openRoot, same(root));
+      expect(state().sort, CommentSort.latest);
+      expect(state().items, same(main));
+      expect(state().nextCursor, 'main');
+      await controller.sortReplies(CommentSort.latest);
+      repo.replyItems = [child];
+      repo.replyNextCursor = null;
+      await controller.loadReplies();
+      expect(state().replyItems.map((entry) => entry.id), ['31', '11']);
+      expect(state().replyCursor, isNull);
+      expect(repo.replyReads, [
+        (CommentSort.earliest, 1, null),
+        (CommentSort.hot, 1, null),
+        (CommentSort.hot, 2, 'hot-offset'),
+        (CommentSort.latest, 1, null),
+        (CommentSort.latest, 2, '2'),
+      ]);
+      controller.closeReplies();
+      await controller.openReplies(root);
+      expect(repo.replyReads.last, (CommentSort.earliest, 1, null));
+    },
+  );
+
+  test(
+    'switching time order discards an in-flight page and its cursor',
+    () async {
+      repo.replyNextCursor = '2';
+      await controller.openReplies(root);
+      final pending = Completer<CommentPage>();
+      repo.replyPending = pending;
+      final oldRead = controller.loadReplies();
+      final cancellation = repo.replyCancellation;
+      repo.replyPending = null;
+      repo.replyItems = [
+        const CommentEntry(id: '70', author: '乙', message: '最新回复'),
+      ];
+      repo.replyNextCursor = '3';
+      await controller.toggleReplyTimeSort();
+      expect(cancellation?.isCancelled, isTrue);
+      pending.complete(const CommentPage(items: [child], hasMore: false));
+      await oldRead;
+      expect(state().replySort, CommentSort.latest);
+      expect(state().replyItems.single.id, '70');
+      expect(state().replyCursor, '3');
+      await controller.toggleReplyTimeSort();
+      expect(repo.replyReads, [
+        (CommentSort.earliest, 1, null),
+        (CommentSort.earliest, 2, '2'),
+        (CommentSort.latest, 1, null),
+        (CommentSort.earliest, 1, null),
+      ]);
+    },
+  );
+
+  test(
+    'retry keeps the sorted reply cursor and switching clears failures',
+    () async {
+      await controller.openReplies(root);
+      repo.replyNextCursor = 'next';
+      await controller.sortReplies(CommentSort.hot);
+      final pending = Completer<CommentPage>();
+      repo.replyPending = pending;
+      final failed = controller.loadReplies();
+      pending.completeError(const AppFailure(AppFailureKind.network, '网络暂不可用'));
+      await failed;
+      expect(state().replyLoadFailed, isTrue);
+      expect(state().replyItems.single, same(child));
+      expect(state().replyPage, 1);
+      repo.replyPending = null;
+      await controller.loadReplies();
+      expect(repo.replyReads, [
+        (CommentSort.earliest, 1, null),
+        (CommentSort.hot, 1, null),
+        (CommentSort.hot, 2, 'next'),
+        (CommentSort.hot, 2, 'next'),
+      ]);
+      await controller.sortReplies(CommentSort.latest);
+      expect(repo.replyReads.last, (CommentSort.latest, 1, null));
+      expect(state().replyLoadFailed, isFalse);
+    },
+  );
+
+  test(
+    'earliest only appends a sent reply when the last page is loaded',
+    () async {
+      repo.replyNextCursor = '2';
+      await controller.openReplies(root);
+      expect(await controller.send('新回复'), isTrue);
+      expect(state().openRoot?.replyCount, 4);
+      expect(state().replyItems, [child]);
+      repo.replyItems = [
+        const CommentEntry(id: '13', author: '甲', message: '旧回复'),
+        const CommentEntry(id: '12', author: '我', message: '新回复'),
+      ];
+      repo.replyNextCursor = null;
+      await controller.loadReplies();
+      expect(state().replyItems.map((entry) => entry.message), [
+        '回复',
+        '旧回复',
+        '新回复',
+      ]);
+    },
+  );
+
+  test('earliest appends a new reply to a complete thread', () async {
+    await controller.openReplies(root);
+    expect(await controller.send('新回复'), isTrue);
+    expect(state().replyItems.map((entry) => entry.message), ['回复', '新回复']);
+  });
+
+  test(
     'reply to nested comment sends original root and selected parent',
     () async {
       await controller.openReplies(root);
+      await controller.sortReplies(CommentSort.latest);
       expect(state().replyItems.single.id, '11');
       controller.target(child);
       expect(await controller.send(' hello '), true);
@@ -570,6 +784,7 @@ void main() {
       expect(repo.sentParent, '11');
       expect(repo.sentText, 'hello');
       expect(state().replyItems.length, 2);
+      expect(state().replyItems.first.message, 'hello');
       controller.closeReplies();
       expect(state().openRoot, isNull);
       expect(state().items.single.replyCount, 4);
@@ -587,6 +802,23 @@ void main() {
     repo.failure = null;
     expect(await controller.send('x'), true);
   });
+
+  test(
+    'a reply completing after detail closes does not retain hidden detail data',
+    () async {
+      await controller.openReplies(root);
+      repo.writePending = Completer<void>();
+      final sending = controller.send('关闭详情期间发送');
+      controller.closeReplies();
+      repo.writePending!.complete();
+      expect(await sending, isTrue);
+      expect(state().openRoot, isNull);
+      expect(state().replyItems, isEmpty);
+      expect(state().items.single.replyCount, 4);
+      expect(state().items.single.replies.single.message, '关闭详情期间发送');
+      expect(repo.writes, 1);
+    },
+  );
   test(
     'pagination forwards opaque cursors and resets them on sort and refresh',
     () async {
@@ -675,7 +907,7 @@ void main() {
       isEmpty,
     );
     repo.items = state().items;
-    await tester.tap(find.byTooltip('刷新评论'));
+    await tester.tap(findMaterialTooltip('刷新评论'));
     await tester.pumpAndSettle();
     expect(find.text('尚未公开的评论'), findsOneWidget);
     expect(find.text('暂未公开'), findsOneWidget);
@@ -716,6 +948,79 @@ void main() {
     expect(state().openRoot, isNull);
     expect(state().replyItems, isEmpty);
   });
+
+  test(
+    'closing loaded replies releases the detail buffer and pagination',
+    () async {
+      await controller.openReplies(root);
+      expect(state().replyItems, isNotEmpty);
+      controller.target(child);
+      controller.closeReplies();
+      expect(repo.replyCancellation!.isCancelled, isTrue);
+      expect(state().replyItems, isEmpty);
+      expect(state().replyPage, 0);
+      expect(state().replyHasMore, isFalse);
+      expect(state().replyTarget, isNull);
+      expect(state().items.single, same(root));
+    },
+  );
+
+  for (final sort in [null, CommentSort.latest]) {
+    test(
+      'reset ($sort) cancels pending replies and allows subsequent writes',
+      () async {
+        repo.replyPending = Completer<CommentPage>();
+        final opening = controller.openReplies(root);
+        final cancellation = repo.replyCancellation!;
+        await controller.load(refresh: sort == null, sort: sort);
+        expect(cancellation.isCancelled, isTrue);
+        expect(state().replyLoading, isFalse);
+        expect(state().openRoot, isNull);
+        expect(state().replyItems, isEmpty);
+        expect(state().replyPage, 0);
+        expect(state().replyHasMore, isFalse);
+        repo.replyPending!.complete(
+          const CommentPage(items: [child], hasMore: true),
+        );
+        await opening;
+        expect(state().replyItems, isEmpty);
+        expect(await controller.toggleLike(state().items.single), isTrue);
+      },
+    );
+  }
+
+  test(
+    'likes preserve unrelated comments and only copy the affected reply branch',
+    () async {
+      const sibling = CommentEntry(id: '13', author: '丙', message: '另一条回复');
+      const parent = CommentEntry(
+        id: '20',
+        author: '丁',
+        message: '另一条评论',
+        replies: [child, sibling],
+      );
+      repo.items = [root, parent];
+      repo.replyItems = [child, sibling];
+      await controller.load(refresh: true);
+      final before = state();
+      await controller.openReplies(parent);
+      final detailBefore = state();
+      expect(await controller.toggleLike(child), isTrue);
+      expect(state().items.first, same(before.items.first));
+      expect(state().items.last.replies.first.liked, isTrue);
+      expect(state().items.last.replies.last, same(sibling));
+      expect(state().openRoot!.replies.first.liked, isTrue);
+      expect(state().replyItems.first.liked, isTrue);
+      expect(state().replyItems.last, same(detailBefore.replyItems.last));
+      final replies = state().replyItems;
+      final openRoot = state().openRoot;
+      final otherComment = state().items.last;
+      expect(await controller.toggleLike(root), isTrue);
+      expect(state().replyItems, same(replies));
+      expect(state().openRoot, same(openRoot));
+      expect(state().items.last, same(otherComment));
+    },
+  );
   test('in-flight read cannot race a mutation', () async {
     repo.pending = Completer<CommentPage>();
     final pending = controller.load(refresh: true);
@@ -758,10 +1063,10 @@ void main() {
             .text
             .style
             ?.fontSize,
-        13,
+        14,
       );
       expect(tester.widget<TextField>(input).maxLines, 1);
-      expect(find.byTooltip('选择表情'), findsNothing);
+      expect(findMaterialTooltip('选择表情'), findsNothing);
       expect(find.text('发布'), findsNothing);
 
       await tester.tap(input);
@@ -772,7 +1077,7 @@ void main() {
       final expandedTop = tester.getTopLeft(input).dy;
       expect(transitioningTop, lessThan(collapsedRect.top));
       expect(transitioningTop, greaterThan(expandedTop));
-      expect(find.byTooltip('选择表情').hitTestable(), findsOneWidget);
+      expect(findMaterialTooltip('选择表情').hitTestable(), findsOneWidget);
       expect(find.text('发布').hitTestable(), findsOneWidget);
       expect(tester.widget<TextField>(input).maxLines, 4);
       expect(tester.widget<ListView>(find.byType(ListView)), same(list));
@@ -782,7 +1087,7 @@ void main() {
       expect(tester.getSize(input).height, greaterThan(collapsedRect.height));
       await tester.tap(find.text('4 条'));
       await tester.pumpAndSettle();
-      expect(find.byTooltip('选择表情'), findsNothing);
+      expect(findMaterialTooltip('选择表情'), findsNothing);
       expect(find.text('发布'), findsNothing);
       expect(tester.getRect(input), collapsedRect);
       expect(tester.widget<TextField>(input).controller!.text, '第一行\n第二行\n第三行');
@@ -793,7 +1098,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(input).focusNode!.hasFocus, isFalse);
-      expect(find.byTooltip('选择表情').hitTestable(), findsOneWidget);
+      expect(findMaterialTooltip('选择表情').hitTestable(), findsOneWidget);
       expect(find.text('发布').hitTestable(), findsOneWidget);
       expect(repo.writes, 0);
       expect(tester.takeException(), isNull);
@@ -925,7 +1230,7 @@ void main() {
     final text = tester.widget<TextField>(find.byType(TextField)).controller!;
     text.selection = const TextSelection(baseOffset: 1, extentOffset: 3);
     final inputRect = tester.getRect(find.byType(TextField));
-    await tester.tap(find.byTooltip('选择表情'));
+    await tester.tap(findMaterialTooltip('选择表情'));
     await tester.pumpAndSettle();
     expect(find.byType(AlertDialog), findsOneWidget);
     expect(
@@ -956,7 +1261,7 @@ void main() {
     expect(text.selection.baseOffset, 4);
     expect(repo.writes, 0);
     expect(tester.takeException(), isNull);
-    await tester.tap(find.byTooltip('选择表情'));
+    await tester.tap(findMaterialTooltip('选择表情'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('关闭'));
     await tester.pumpAndSettle();
@@ -1012,19 +1317,36 @@ void main() {
     await tester.tap(find.text('共 3 条回复 ›'));
     await tester.pumpAndSettle();
     expect(find.text('评论详情'), findsOneWidget);
-    expect(find.text('回复'), findsOneWidget);
+    expect(findMaterialTooltip('关闭评论详情'), findsNothing);
+    expect(findMaterialTooltip('返回评论'), findsOneWidget);
+    expect(
+      find.descendant(
+        of: find.byType(CommentRichContent),
+        matching: find.text('回复'),
+      ),
+      findsOneWidget,
+    );
     expect(find.text('IP属地：广东'), findsOneWidget);
     expect(find.text('IP属地：上海'), findsOneWidget);
-    await tester.tap(find.widgetWithIcon(IconButton, BiliIcons.reply).last);
+    await tester.tap(find.widgetWithIcon(TextButton, BiliIcons.reply).last);
     await tester.pumpAndSettle();
     expect(find.text('回复 @乙'), findsOneWidget);
     await tester.enterText(find.byType(TextField), '保留这条回复');
+    await tester.pump();
+    expect(state().replySort, CommentSort.earliest);
+    await tester.tap(find.text('最早'));
+    await tester.pumpAndSettle();
+    expect(state().replySort, CommentSort.latest);
+    expect(find.text('保留这条回复'), findsOneWidget);
+    expect(find.text('回复 @乙'), findsOneWidget);
+    await tester.tap(find.byType(TextField));
+    await tester.pumpAndSettle();
     repo.failure = const CommentWriteUncertain();
     await tester.tap(find.text('发布'));
     await tester.pumpAndSettle();
     expect(find.text('保留这条回复'), findsOneWidget);
     expect(find.text('我已核对结果，允许再次发送'), findsOneWidget);
-    await tester.tap(find.byTooltip('返回评论'));
+    await tester.tap(findMaterialTooltip('返回评论'));
     await tester.pumpAndSettle();
     expect(find.text('最热'), findsOneWidget);
     expect(find.text('评论详情'), findsNothing);
@@ -1062,6 +1384,11 @@ void main() {
     expect(tester.takeException(), isNull);
     await tester.tap(find.text('共 3 条回复 ›'));
     await tester.pumpAndSettle();
+    expect(find.text('最热').hitTestable(), findsOneWidget);
+    expect(find.text('最早').hitTestable(), findsOneWidget);
+    await tester.tap(find.text('最早'));
+    await tester.pumpAndSettle();
+    expect(find.text('最新').hitTestable(), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
   testWidgets('sidebar details return restores top comment scroll position', (
@@ -1100,7 +1427,7 @@ void main() {
     expect(before, greaterThan(0));
     await controller.openReplies(state().items[3]);
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('返回评论'));
+    await tester.tap(findMaterialTooltip('返回评论'));
     await tester.pumpAndSettle();
     final after = tester
         .state<ScrollableState>(find.byType(Scrollable).first)
@@ -1108,6 +1435,294 @@ void main() {
         .pixels;
     expect(after, closeTo(before, 1));
   });
+
+  testWidgets('pagination and busy controls reuse unchanged rich comments', (
+    tester,
+  ) async {
+    repo.items = List.generate(
+      480,
+      (index) => CommentEntry(
+        id: '$index',
+        author: '用户 $index',
+        message: '评论内容 $index 00:09',
+        replyCount: 3,
+        replies: [
+          CommentEntry(
+            id: 'preview-$index',
+            author: '预览',
+            message: '回复 $index',
+          ),
+        ],
+      ),
+    );
+    await controller.load(refresh: true);
+    await tester.pumpWidget(
+      UncontrolledProviderScope(
+        container: container,
+        child: const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(
+              width: 340,
+              child: VideoCommentsPanel(detail: _detail),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final builds = <String, int>{};
+    final measurements = <String, int>{};
+    final previous = debugOnRebuildDirtyWidget;
+    debugOnRebuildDirtyWidget = (element, builtOnce) {
+      previous?.call(element, builtOnce);
+      final widget = element.widget;
+      if (widget is CommentRichContent) {
+        (widget.layoutOnly ? measurements : builds).update(
+          widget.comment.id,
+          (value) => value + 1,
+          ifAbsent: () => 1,
+        );
+      }
+    };
+    addTearDown(() => debugOnRebuildDirtyWidget = previous);
+
+    repo.pending = Completer<CommentPage>();
+    final loading = controller.load();
+    await tester.pump();
+    expect(builds, isEmpty, reason: 'loading should rebuild controls only');
+    expect(measurements, isEmpty);
+    repo.pending!.complete(
+      CommentPage(
+        items: List.generate(
+          20,
+          (index) => CommentEntry(
+            id: '${480 + index}',
+            author: '新用户',
+            message: '新评论 $index',
+          ),
+        ),
+        hasMore: false,
+      ),
+    );
+    await loading;
+    await tester.pumpAndSettle();
+    expect(state().items, hasLength(500));
+    expect(
+      builds,
+      isEmpty,
+      reason: 'appending offscreen data should reuse visible content',
+    );
+    expect(
+      measurements.keys,
+      unorderedEquals(List.generate(20, (index) => '${480 + index}')),
+      reason: 'only appended comments need an inert height measurement',
+    );
+    measurements.clear();
+
+    repo.writePending = Completer<void>();
+    final liking = controller.toggleLike(state().items.first);
+    await tester.pump();
+    expect(builds, isEmpty, reason: 'busy should rebuild controls only');
+    expect(measurements, isEmpty);
+    expect(
+      tester
+          .widget<TextButton>(
+            find.widgetWithIcon(TextButton, BiliIcons.reply).first,
+          )
+          .onPressed,
+      isNull,
+    );
+    repo.writePending!.complete();
+    await liking;
+    await tester.pumpAndSettle();
+    expect(builds.keys, unorderedEquals(['0', 'preview-0']));
+    expect(state().items.first.liked, isTrue);
+    expect(
+      tester
+          .widget<TextButton>(
+            find.widgetWithIcon(TextButton, BiliIcons.reply).first,
+          )
+          .onPressed,
+      isNotNull,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'retained comment content updates callbacks, theme and server edits',
+    (tester) async {
+      final first = <UserId>[], second = <UserId>[];
+      var onOpen = first.add;
+      var theme = ThemeData.light();
+      late StateSetter update;
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: StatefulBuilder(
+            builder: (context, setState) {
+              update = setState;
+              return MaterialApp(
+                theme: theme,
+                home: Scaffold(
+                  body: SizedBox(
+                    width: 340,
+                    child: VideoCommentsPanel(
+                      detail: _detail,
+                      onOpenUser: onOpen,
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final author = find
+          .descendant(
+            of: find.byType(CommentAuthorHeader),
+            matching: find.text('甲'),
+          )
+          .last;
+      await tester.tap(author);
+      update(() {
+        onOpen = second.add;
+        theme = ThemeData.dark();
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(author);
+      expect(first, [const UserId('100')]);
+      expect(second, [const UserId('100')]);
+      final rich = tester.widget<CommentRichContent>(
+        find.byType(CommentRichContent),
+      );
+      final body = tester.widget<Text>(
+        find.descendant(
+          of: find.byType(CommentRichContent),
+          matching: find.byType(Text),
+        ),
+      );
+      expect(body.style!.color, const Color(0xFFE7E9EB));
+      repo.items = [
+        const CommentEntry(id: '10', author: '修改后的作者', message: '服务端编辑后的正文'),
+      ];
+      await controller.load(refresh: true);
+      await tester.pumpAndSettle();
+      expect(find.text('服务端编辑后的正文'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(CommentAuthorHeader),
+          matching: find.text('修改后的作者'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        tester.widget<CommentRichContent>(find.byType(CommentRichContent)),
+        isNot(same(rich)),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'reply views disable per-thread scroll persistence and release rows',
+    (tester) async {
+      repo.replyItems = List.generate(
+        30,
+        (index) => CommentEntry(
+          id: 'reply-$index',
+          author: '回复用户',
+          message: '回复内容 $index',
+          rootId: root.id,
+        ),
+      );
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: const MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 340,
+                child: VideoCommentsPanel(detail: _detail),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await controller.openReplies(root);
+      await tester.pumpAndSettle();
+      final list = tester.widget<ListView>(find.byType(ListView));
+      expect(list.controller!.keepScrollOffset, isFalse);
+      final rich = find.byType(CommentRichContent).evaluate().first;
+      await tester.drag(find.byType(ListView), const Offset(0, -700));
+      await tester.pumpAndSettle();
+      controller.closeReplies();
+      await tester.pumpAndSettle();
+      expect(state().replyItems, isEmpty);
+      expect(rich.mounted, isFalse);
+      await controller.openReplies(root);
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<ListView>(find.byType(ListView)).controller!.offset,
+        0,
+      );
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final replies in [false, true]) {
+    testWidgets('500 ${replies ? 'replies' : 'comments'} release scrolled-out '
+        'rows and recreate working timecodes on return', (tester) async {
+      final entries = List.generate(
+        500,
+        (index) => CommentEntry(
+          id: 'scroll-$index',
+          author: '用户 $index',
+          message: '评论 $index 00:09',
+        ),
+      );
+      repo.items = entries;
+      repo.replyItems = entries;
+      await controller.load(refresh: true);
+      if (replies) await controller.openReplies(root);
+      final sought = <Duration>[];
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: MaterialApp(
+            home: Scaffold(
+              body: SizedBox(
+                width: 340,
+                child: CommentsPanel(
+                  target: const CommentTarget('42', CommentTargetType.video),
+                  onSeek: sought.add,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final first = find.byKey(const ValueKey(('comment', 'scroll-0')));
+      final original = tester.element(first);
+      final scroll = tester.widget<ListView>(find.byType(ListView)).controller!;
+      for (var step = 1; step <= 12; step++) {
+        scroll.jumpTo(step * 500.0);
+        await tester.pumpAndSettle();
+        expect(find.byType(CommentRichContent).evaluate().length, lessThan(30));
+      }
+      expect(original.mounted, isFalse);
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      expect(tester.element(first), isNot(same(original)));
+      await tester.tapOnText(find.textRange.ofSubstring('00:09').first);
+      expect(sought, [const Duration(seconds: 9)]);
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.takeException(), isNull);
+    });
+  }
 
   testWidgets(
     '500 comments use a lazy delegate and reply targeting does not rebuild the list',
@@ -1159,8 +1774,8 @@ void main() {
       );
       expect(
         tester
-            .widget<IconButton>(
-              find.widgetWithIcon(IconButton, BiliIcons.reply).first,
+            .widget<TextButton>(
+              find.widgetWithIcon(TextButton, BiliIcons.reply).first,
             )
             .onPressed,
         isNull,
@@ -1170,8 +1785,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(
         tester
-            .widget<IconButton>(
-              find.widgetWithIcon(IconButton, BiliIcons.reply).first,
+            .widget<TextButton>(
+              find.widgetWithIcon(TextButton, BiliIcons.reply).first,
             )
             .onPressed,
         isNotNull,
@@ -1195,11 +1810,11 @@ const _detail = VideoDetail(
   aid: '42',
 );
 
-class _LinkRepository implements CommentVideoLinkRepository {
-  final pending = Completer<VideoId?>();
+class _LinkRepository implements BilibiliLinkRepository {
+  final pending = Completer<String?>();
   RequestCancellation? cancellation;
   @override
-  Future<VideoId?> resolve(
+  Future<String?> resolve(
     Uri uri, {
     required RequestCancellation cancellation,
   }) {
@@ -1222,6 +1837,8 @@ class _Repo implements VideoCommentsRepository, CommentEmotesRepository {
 
   List<CommentEntry> items = [root];
   List<CommentEntry> replyItems = [child];
+  final replyReads = <(CommentSort?, int, String?)>[];
+  String? replyNextCursor;
   int epoch = 0, writes = 0;
   bool empty = false;
   final pages = <int>[];
@@ -1232,6 +1849,7 @@ class _Repo implements VideoCommentsRepository, CommentEmotesRepository {
   String? sentRoot, sentParent, sentText;
   Object? failure;
   Completer<CommentPage>? pending, replyPending;
+  RequestCancellation? replyCancellation;
   Completer<void>? writePending;
   @override
   String get accountScope => 'user:7';
@@ -1260,12 +1878,23 @@ class _Repo implements VideoCommentsRepository, CommentEmotesRepository {
   @override
   Future<CommentPage> replies(
     String aid,
-    String rootId,
+    CommentEntry thread,
     int page,
-    RequestCancellation cancellation,
-  ) async => replyPending == null
-      ? CommentPage(items: replyItems, hasMore: false)
-      : replyPending!.future;
+    RequestCancellation cancellation, {
+    required CommentSort? sort,
+    String? cursor,
+  }) async {
+    replyCancellation = cancellation;
+    replyReads.add((sort, page, cursor));
+    return replyPending == null
+        ? CommentPage(
+            items: replyItems,
+            hasMore: replyNextCursor != null,
+            nextCursor: replyNextCursor,
+          )
+        : replyPending!.future;
+  }
+
   Future<void> write() async {
     writes++;
     final error = failure;
@@ -1286,6 +1915,9 @@ class _Repo implements VideoCommentsRepository, CommentEmotesRepository {
     String message, {
     String? rootId,
     String? parentId,
+    List<CommentPicture> pictures = const [],
+    Map<String, UserId> mentions = const {},
+    bool syncToDynamic = false,
     required RequestCancellation cancellation,
   }) async {
     await write();

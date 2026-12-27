@@ -1,9 +1,10 @@
 import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../shared/ui/storyboard_thumbnail.dart';
+import '../domain/picture_swipe_seek_span.dart';
 import '../domain/playback_timeline.dart';
 import 'playback_timeline_bar.dart' show formatPlaybackTime;
 
@@ -20,12 +21,12 @@ class PlayerSeekControls extends StatefulWidget {
     required this.onPreviewRequest,
     required this.child,
     this.storyboard,
-    this.storyboardLoading = false,
   });
 
   final bool enabled;
   final int sourceGeneration;
-  // Read the confirmed clock once, without subscribing the gesture layer to it.
+  // Read the latest command target (or confirmed clock) once per gesture,
+  // without subscribing the gesture layer to high-frequency position updates.
   final ValueGetter<Duration> position;
   final Duration duration;
   final ValueNotifier<Duration?> preview;
@@ -33,7 +34,6 @@ class PlayerSeekControls extends StatefulWidget {
   final Future<void> Function(Duration) onSeek;
   final VoidCallback onPreviewRequest;
   final VideoStoryboard? storyboard;
-  final bool storyboardLoading;
   final Widget child;
 
   @override
@@ -50,6 +50,7 @@ class _PlayerSeekControlsState extends State<PlayerSeekControls>
   int _revision = 0;
   Duration _start = Duration.zero;
   Duration _total = Duration.zero;
+  int _spanMilliseconds = 0;
   Size _size = Size.zero;
   double _delta = 0;
 
@@ -126,6 +127,7 @@ class _PlayerSeekControlsState extends State<PlayerSeekControls>
     _dragging = true;
     _size = size;
     _total = widget.duration;
+    _spanMilliseconds = pictureSwipeSeekSpan(_total).inMilliseconds;
     _start = Duration(
       milliseconds: widget.position().inMilliseconds.clamp(
         0,
@@ -144,13 +146,12 @@ class _PlayerSeekControlsState extends State<PlayerSeekControls>
       return;
     }
     _delta += details.delta.dx;
-    // A full picture width covers at most two minutes, including long videos.
     // Accumulate pixels before rounding so small high-rate events are retained.
-    final span = math.min(_total.inMilliseconds, 120000);
     widget.preview.value = Duration(
-      milliseconds: (_start.inMilliseconds + _delta / _size.width * span)
-          .round()
-          .clamp(0, _total.inMilliseconds),
+      milliseconds:
+          (_start.inMilliseconds + _delta / _size.width * _spanMilliseconds)
+              .round()
+              .clamp(0, _total.inMilliseconds),
     );
   }
 
@@ -237,7 +238,6 @@ class _PlayerSeekControlsState extends State<PlayerSeekControls>
                               position: position,
                               duration: _total,
                               storyboard: widget.storyboard,
-                              loading: widget.storyboardLoading,
                             ),
                           ),
                   ),
@@ -256,16 +256,15 @@ class _SeekPreview extends StatelessWidget {
     required this.position,
     required this.duration,
     required this.storyboard,
-    required this.loading,
   });
 
   final Duration position, duration;
   final VideoStoryboard? storyboard;
-  final bool loading;
 
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, constraints) {
+      final storyboard = this.storyboard;
       final availableWidth = math.min(
         100.0,
         math.max(0.0, constraints.maxWidth - 16),
@@ -281,16 +280,6 @@ class _SeekPreview extends StatelessWidget {
           ? imageHeight * aspectRatio
           : availableWidth;
       final frame = storyboard?.frameAt(position);
-      final placeholder = ColoredBox(
-        color: const Color(0xff303030),
-        child: Center(
-          child: Icon(
-            loading ? Icons.image_outlined : Icons.image_not_supported_outlined,
-            color: Colors.white54,
-            size: 24,
-          ),
-        ),
-      );
       return SizedBox(
         key: const ValueKey('player-swipe-seek-preview'),
         width: width,
@@ -298,19 +287,17 @@ class _SeekPreview extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (imageHeight >= 24)
+            if (imageHeight >= 24 && storyboard != null && frame != null)
               ClipRRect(
                 borderRadius: BorderRadius.circular(4),
-                child: switch (storyboard) {
-                  final storyboard? when frame != null => StoryboardThumbnail(
-                    storyboard: storyboard,
-                    frame: frame,
-                    width: width,
-                    height: imageHeight,
-                    fallback: placeholder,
-                  ),
-                  _ => SizedBox(height: imageHeight, child: placeholder),
-                },
+                child: StoryboardThumbnail(
+                  storyboard: storyboard,
+                  frame: frame,
+                  width: width,
+                  height: imageHeight,
+                  hideUntilLoaded: true,
+                  fallback: const SizedBox.shrink(),
+                ),
               ),
             Padding(
               padding: const EdgeInsets.only(top: 4),

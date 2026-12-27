@@ -16,6 +16,25 @@ final class _Transport implements ApiTransport {
     required Duration timeout,
     ApiCancellation? cancellation,
   }) async {
+    if (uri.path == '/x/web-interface/nav') {
+      return ApiHttpResponse(
+        200,
+        Uint8List.fromList(
+          utf8.encode(
+            jsonEncode({
+              'code': 0,
+              'data': {
+                'wbi_img': {
+                  'img_url': 'https://i0.hdslb.com/bfs/wbi/${'a' * 32}.png',
+                  'sub_url': 'https://i0.hdslb.com/bfs/wbi/${'b' * 32}.png',
+                },
+              },
+            }),
+          ),
+        ),
+        const {},
+      );
+    }
     requests.add(uri);
     return ApiHttpResponse(
       200,
@@ -26,6 +45,50 @@ final class _Transport implements ApiTransport {
 }
 
 void main() {
+  test('course detail keeps catalogue, seconds and viewing rights', () async {
+    final transport = _Transport(
+      (_) => {
+        'code': 0,
+        'data': {
+          'season_id': 556,
+          'title': '法语',
+          'subtitle': '课程简介',
+          'up_info': {'uname': '讲师'},
+          'ep_catalogue': [
+            {'index': 1, 'title': '第一章'},
+          ],
+          'episodes': [
+            for (final id in [20766, 20767])
+              {
+                'id': id,
+                'aid': 640041584,
+                'cid': 1641007864,
+                'title': '课时$id',
+                'duration': 146,
+                'catalogue_index': 1,
+                'episode_can_view': true,
+                'playable': id == 20766,
+                if (id == 20766) 'label': '全集试看',
+              },
+          ],
+        },
+      },
+    );
+    final client = PgcClient(BiliApiClient(transport: transport));
+    final course = await client.getSeason(course: true, episodeId: '20766');
+    expect(transport.requests.single.path, '/pugv/view/web/season');
+    expect(transport.requests.single.queryParameters, {'ep_id': '20766'});
+    expect(course.course, isTrue);
+    expect(course.instructor, '讲师');
+    final preview = course.episodes.first;
+    expect(preview.sectionTitle, '第一章');
+    expect(preview.bvid, VideoIdentifiers.bvidFromAid('640041584'));
+    expect(preview.duration, const Duration(seconds: 146));
+    expect(preview.badge, '全集试看');
+    expect(preview.playable, isTrue);
+    expect(course.episodes.last.playable, isFalse);
+  });
+
   test(
     'PGC season keeps episode IDs, milliseconds and section title',
     () async {
@@ -195,6 +258,13 @@ void main() {
     expect(play.dashVideo.single.id, 32);
     expect(play.dashAudio.single.id, 30280);
 
+    final preview = await client.getPlayInfo('20766', courseCid: '1641007864');
+    expect(transport.requests.last.path, '/pugv/player/web/playurl');
+    expect(transport.requests.last.queryParameters['ep_id'], '20766');
+    expect(transport.requests.last.queryParameters['cid'], '1641007864');
+    expect(preview.dashVideo.single.id, 32);
+    expect(preview.dashAudio.single.id, 30280);
+
     final denied = PgcClient(
       BiliApiClient(
         transport: _Transport(
@@ -320,6 +390,16 @@ void main() {
     ).getPlayInfo('6', qn: 0);
     expect(play.roomId, '7734200');
     expect(transport.requests.single.queryParameters['qn'], '0');
+    final query = transport.requests.single.queryParameters;
+    expect(query['w_rid'], isNotEmpty);
+    expect(query['wts'], isNotEmpty);
+    expect(query['codec'], '0,1,2');
+    expect(query['protocol'], '0,1');
+    expect(query['format'], '0,1,2');
+    expect(query['ptype'], '8');
+    expect(query['dolby'], '5');
+    expect(query['panorama'], '1');
+    expect(query['web_location'], '444.8');
     expect(play.streams.single.protocol, 'http_stream');
     expect(play.streams.single.qualities, [400, 250]);
     expect(play.streams.single.format, 'flv');
@@ -346,6 +426,8 @@ void main() {
                     'text': '你好',
                     'timeline': '2026-10-05 10:20:30',
                     'id': '9007199254740993',
+                    'medal': [12, '旧牌', '', 1, 0x123456],
+                    'user_level': [42],
                     'user': {'uid': '9007199254740995'},
                     'emots': {
                       '你好': {
@@ -369,6 +451,10 @@ void main() {
       final chat = await client.getChatHistory('6');
       expect(chat.single.id, '9007199254740993');
       expect(chat.single.userId, '9007199254740995');
+      expect(chat.single.medal?.name, '旧牌');
+      expect(chat.single.medal?.level, 12);
+      expect(chat.single.medal?.color, 0xff123456);
+      expect(chat.single.userLevel, 42);
       expect(chat.single.emotes['你好']?.url.scheme, 'https');
       expect(chat.single.sticker?.width, 160);
       expect(chat.single.timestamp?.year, 2026);

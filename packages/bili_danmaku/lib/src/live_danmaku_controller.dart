@@ -5,6 +5,7 @@ import 'package:flutter/painting.dart';
 
 import 'danmaku_controller.dart' show DanmakuMode;
 import 'danmaku_text_style.dart';
+import 'danmaku_layers.dart';
 
 @immutable
 final class LiveDanmakuEvent {
@@ -45,7 +46,8 @@ final class _Visible {
 
 /// Live time advances from message receipt using a monotonic wall clock.
 /// It has no player position, seek, buffering or playback rate dependency.
-final class LiveDanmakuController extends ChangeNotifier {
+final class LiveDanmakuController extends ChangeNotifier
+    implements LayeredDanmakuController {
   LiveDanmakuController({
     required Duration Function() monotonicNow,
     this.maxPending = 500,
@@ -70,6 +72,7 @@ final class LiveDanmakuController extends ChangeNotifier {
   int _visualRevision = 0;
 
   /// Changes to visible content or layout, separate from message notifications.
+  @override
   int get visualRevision => _visualRevision;
   late final _layouts = DanmakuTextLayouts(maxTextLayouts);
   final Map<String, Duration> _recentIds = {};
@@ -82,6 +85,10 @@ final class LiveDanmakuController extends ChangeNotifier {
   int _maxOnScreen = 0;
   double get _top => _topInset.clamp(0, _height - _bottomInset);
   double get _availableHeight => (_height - _bottomInset - _top) * _area;
+  // Match admission and resize capacity without truncating tall/small-text
+  // layouts to 24 rows. The visible-item budget keeps the index bounded.
+  int get _laneCount =>
+      (_availableHeight / _laneHeight).floor().clamp(0, maxVisible);
   double _laneHeight = DanmakuTextLayouts.minFontSize + 5;
   int _maxPerSecond = 20, _windowCount = 0;
   Duration _windowAt = Duration.zero;
@@ -103,6 +110,7 @@ final class LiveDanmakuController extends ChangeNotifier {
       _enabled && (_pending.isNotEmpty || _visible.isNotEmpty);
 
   /// Only moving, due or expired items require a frame immediately.
+  @override
   bool get needsFrame => _needsFrameAt(_now());
 
   bool _needsFrameAt(Duration now) {
@@ -116,6 +124,7 @@ final class LiveDanmakuController extends ChangeNotifier {
   }
 
   /// A delayed arrival or stationary expiry needs one wake, not a running ticker.
+  @override
   Duration? get nextFrameDelay {
     final now = _now();
     if (!_enabled || _width <= 0 || _height <= 0 || _needsFrameAt(now)) {
@@ -181,14 +190,13 @@ final class LiveDanmakuController extends ChangeNotifier {
   void setEnabled(bool enabled) {
     if (_enabled == enabled) return;
     _enabled = enabled;
+    if (!enabled) {
+      // The overlay may detach before the next tick. Drop its old positions
+      // now so even a final paint cannot recreate the released bitmaps.
+      paintLayers.clear();
+      _layouts.releaseRasters();
+    }
     clear();
-    if (!enabled) releaseRasterCache();
-  }
-
-  /// Releases rebuildable raster bitmaps while retaining bounded text layouts.
-  void releaseRasterCache() {
-    _layouts.releaseRasters();
-    _rasterProtectionDirty = true;
   }
 
   void clear() {
@@ -242,6 +250,7 @@ final class LiveDanmakuController extends ChangeNotifier {
     notifyListeners();
   }
 
+  @override
   void setViewport({
     required double width,
     required double height,
@@ -262,7 +271,7 @@ final class LiveDanmakuController extends ChangeNotifier {
     if (_width > 0 && _height > 0) {
       // Text shaping and rasters do not depend on viewport size. Keep arrival
       // times and project scroll progress onto the new width in frame().
-      final lanes = (_availableHeight / _laneHeight).floor().clamp(0, 24);
+      final lanes = _laneCount;
       _removeVisibleWhere((item) => item.lane >= lanes);
     }
     notifyListeners();
@@ -284,6 +293,29 @@ final class LiveDanmakuController extends ChangeNotifier {
     offset,
     pixelRatio: pixelRatio,
   );
+
+  @override
+  late final paintLayers = DanmakuPaintLayers(_layouts);
+
+  /// Prepares both paint layers in one bounded admission pass.
+  @override
+  void preparePaintLayers() {
+    paintLayers.beginFrame();
+    try {
+      _visitFrame((event, x, y) {
+        paintLayers.add(
+          scrolling: event.mode == DanmakuMode.scroll,
+          text: event.text,
+          color: event.color,
+          fontSize: event.fontSize,
+          x: x,
+          y: y,
+        );
+      });
+    } finally {
+      paintLayers.endFrame();
+    }
+  }
 
   void _clearLayouts() => _layouts.clear();
 
@@ -335,7 +367,8 @@ final class LiveDanmakuController extends ChangeNotifier {
     if (_rasterProtectionDirty) {
       _layouts.protectRasters(
         _visible.map(
-          (item) => (item.event.text, item.event.color, item.event.fontSize),
+          (item) =>
+              (item.event.text, item.event.color, item.event.fontSize, false),
         ),
       );
       _rasterProtectionDirty = false;
@@ -397,7 +430,7 @@ final class LiveDanmakuController extends ChangeNotifier {
       return false;
     });
     _laneHeight = textHeight + _lineSpacing;
-    final laneCount = (_availableHeight / _laneHeight).floor().clamp(0, 24);
+    final laneCount = _laneCount;
     _removeVisibleWhere((item) => item.lane >= laneCount);
     _laneIndexBuildCount++;
     final lanes = List.generate(
@@ -462,6 +495,7 @@ final class LiveDanmakuController extends ChangeNotifier {
 
   @override
   void dispose() {
+    paintLayers.clear();
     _clearLayouts();
     super.dispose();
   }

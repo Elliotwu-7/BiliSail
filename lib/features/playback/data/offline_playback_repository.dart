@@ -8,6 +8,7 @@ import '../../../domain/app_failure.dart';
 import '../../../domain/request_cancellation.dart';
 import '../../../domain/video.dart';
 import '../../downloads/domain/download_repository.dart';
+import '../domain/comment_window.dart';
 import '../domain/content_playback.dart';
 import '../domain/playback_repository.dart';
 import '../domain/high_energy_trend.dart';
@@ -16,6 +17,7 @@ import '../domain/high_energy_trend.dart';
 final class OfflinePlaybackRepository
     implements
         PlaybackRepository,
+        IndexedCommentRepository,
         PlaybackMetadataRepository,
         HighEnergyRepository,
         VoicePlaybackRepository {
@@ -137,8 +139,7 @@ final class OfflinePlaybackRepository
       throw const AppFailure(AppFailureKind.storage, '离线音视频不完整，请重新下载');
     }
     PlaybackTrack localTrack(DownloadTrackProgress track) {
-      if (path.basename(track.fileName) != track.fileName ||
-          !const ['video.m4s', 'audio.m4s'].contains(track.fileName)) {
+      if (track.fileName != task.trackFileName(track.kind)) {
         throw const AppFailure(AppFailureKind.storage, '离线文件索引无效');
       }
       return PlaybackTrack(
@@ -164,17 +165,18 @@ final class OfflinePlaybackRepository
       video: task.selection.output.isMerged && merged != null
           ? PlaybackTrack(
               urls: [
-                task.publicFiles.containsKey(merged.fileName)
-                    ? Uri.parse(task.publicFiles[merged.fileName]!)
-                    : File(path.join(task.directory, merged.fileName)).uri,
+                task.publicFiles.containsKey(task.mergedFileName)
+                    ? Uri.parse(task.publicFiles[task.mergedFileName]!)
+                    : File(path.join(task.directory, task.mergedFileName)).uri,
               ],
               codec: video.codec,
+              embeddedAudioCodec: audio.codec,
               bandwidth: video.bandwidth + audio.bandwidth,
             )
           : localTrack(video),
       audio: task.selection.output.isMerged ? null : localTrack(audio),
-      quality: task.selection.quality,
-      qualities: [task.selection.quality],
+      quality: task.video.quality,
+      qualities: [task.video.quality],
       duration: task.duration ?? task.item.part.duration,
       headers: const {},
     );
@@ -197,6 +199,25 @@ final class OfflinePlaybackRepository
   }
 
   @override
+  Future<CommentSegment> commentSegment(
+    String cid,
+    int segment, {
+    required RequestCancellation cancellation,
+  }) async {
+    if (_offline == null) {
+      return CommentSegment.load(
+        network,
+        cid,
+        segment,
+        cancellation: cancellation,
+      );
+    }
+    return CommentSegment(
+      await comments(cid, segment, cancellation: cancellation),
+    );
+  }
+
+  @override
   Future<List<TimedComment>> comments(
     String cid,
     int segment, {
@@ -212,7 +233,6 @@ final class OfflinePlaybackRepository
     final end = start + const Duration(seconds: 360);
     return extras.comments
         .where((comment) => comment.position >= start && comment.position < end)
-        .take(6000)
         .toList(growable: false);
   }
 
@@ -288,9 +308,34 @@ final class OfflinePlaybackRepository
   }
 }
 
-final class _OfflineContentRepository implements ContentPlaybackRepository {
+final class _OfflineContentRepository
+    implements ContentPlaybackRepository, LiveStreamPlaybackRepository {
   const _OfflineContentRepository(this.owner);
   final OfflinePlaybackRepository owner;
+  @override
+  Future<PlaybackMedia> resolveLive(
+    LivePlaybackTarget target, {
+    required int quality,
+    required LiveStreamPreference preference,
+    required RequestCancellation cancellation,
+  }) {
+    owner._beginSource();
+    final resolver = owner.networkContent;
+    if (resolver is LiveStreamPlaybackRepository) {
+      return (resolver as LiveStreamPlaybackRepository).resolveLive(
+        target,
+        quality: quality,
+        preference: preference,
+        cancellation: cancellation,
+      );
+    }
+    return resolver.resolve(
+      target,
+      quality: quality,
+      cancellation: cancellation,
+    );
+  }
+
   @override
   Future<PlaybackMedia> resolve(
     ContentPlaybackTarget target, {
@@ -351,6 +396,7 @@ DownloadExtras _decodeExtras(String contents) {
         color: _integer(row, 'color'),
         fontSize: _number(row, 'fontSize'),
         weight: _integer(row, 'weight'),
+        colorful: row['colorful'] == true,
       ),
     );
   }

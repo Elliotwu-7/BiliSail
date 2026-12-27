@@ -1,8 +1,80 @@
 # 参考项目、证据与采用边界
 
+消息提醒和助手跳转只读对照[官方 Android 客户端](https://dl.hdslb.com/mobile/latest/android64/iBiliPlayer-bili.apk) 9.24.0（9240300，SHA-256 `640808d91a9b8c51efe9056a984cddba3a67a99e2509dce52eb6b91dc0c1d09d`）的提醒模型、[官方消息站前端](https://s1.hdslb.com/bfs/static/2233-monorepo/message-pc/static/js/index.24d6ff5c.js)的客服路由和 [PiliPlus `b361d3e8`](https://github.com/bggRGjQaUbCoE/PiliPlus/tree/b361d3e80baaa4471d06229574159303a4929a19/lib) 的 `grpc/bilibili/app/im/v1`、`pages/whisper/widgets/item.dart`、`utils/extension/three_dot_ext.dart`、`pages/whisper_detail/widget/chat_item.dart`、`utils/app_scheme.dart` 和 `pages/webview/view.dart`。仅核对协议字段、折叠页类型和链接分发行为，使用已有 Protobuf 读取器和 WebView 依赖独立实现。未引入参考项目源码、生成文件、资源或二进制。见[未读状态与助手网页](validation/grpc-messages-and-favorites.md)。
+
+2026-11-28 只读核对 Bili-Space 的独立 SVG、内联路径、官网资源快照、SVGA 与本地交互动效。视频详情、精选和动态的首批互动图标使用独立绘制的 Flutter 图形。具体来源和实现见 [Bili-Space 图标来源与 BiliSail 互动图标](ui-redesign/bili-space-icons-2026-11-28.md)。
+
+2026-11-17 播放底层对齐只读核对 PiliPlus `217fb54f51f6764176319bbdedab2a7522d75401` 的 `lib/plugin/pl_player/controller.dart`、`lib/utils/storage_pref.dart`、`models/hwdec_type.dart` 及其锁定的 media-kit 核心 `73771ec38176be2d984a3049c28177bce23b54a0`；核对本机两应用实际 libmpv／FFmpeg 版本与固定 mpv 的 curl／lavf 源码。独立实现 HTTP 路径、同步、音频、seek 和解码队列行为对齐；无 GPLv3 应用源码／资源复制、相邻仓库／Pub 缓存修改或依赖替换。逐项采用边界及受控失声复现见[底层对齐记录](validation/piliplus-playback-parity-2026-11-17.md)。
+
+2026-11-17 评论链接只读参考 PiliPlus `217fb54f51f6764176319bbdedab2a7522d75401` 的评论富文本、`ReplyContent.jumpUrl` 和视频 scheme 分发，核对其实际 overrides／锁文件。仅借鉴服务端链接标题、行内图标和 BV／AV 视频身份的职责，独立实现本项目纯 Dart 解析、协议字段映射与共享评论组件；未复制 GPLv3 应用源码／资源、修改相邻仓库或依赖。来源、行为及验证见[专项记录](validation/comment-video-links-2026-11-17.md)。
+
+2026-11-17 起，在线点播和直播按 PiliPlus 的 mpv 缓存配置和明确网络错误重试，移除半窗口、累计缓冲、时钟故障推断及启动换线。此前记录中的策略属于历史实现。行为对照与验证见[点播与直播的原生缓存和网络重试](validation/piliplus-network-retry-2026-11-17.md)。
+
+2026-11-15 Android 直出 HDR 色彩修复，只读核对 PiliPlus `217fb54f51f6764176319bbdedab2a7522d75401` 的播放器创建入口及实际媒体 overrides／锁文件，并核对其锁定视频插件 `bggRGjQaUbCoE/media-kit` 的 `85f0a69ea66b100882b27a3375c72e5155375343` 中 Android 默认 `gpu` 输出。借鉴保留硬解并由 GPU 完成色彩映射的职责，独立实现本项目 HDR 媒体提示和按源规范化输出；未复制参考源码／资源，未修改相邻仓库、Pub 缓存或固定媒体依赖。见[原因、来源与验证](validation/hdr-direct-output-2026-11-15.md)。
+
+2026-11-14 Windows Release 正常输入 EOF 误判修复，只读核对 PiliPlus `217fb54f51f6764176319bbdedab2a7522d75401` 的 `lib/plugin/pl_player/controller.dart` 中 SDK 缓存／缓冲订阅、明确错误判断及当前位置重开职责。实际核心和库插件锁定 `My-Responsitories/media-kit` 的 `73771ec38176be2d984a3049c28177bce23b54a0`，视频锁定 `bggRGjQaUbCoE/media-kit` 的 `85f0a69ea66b100882b27a3375c72e5155375343`。借鉴正常播放交由原生、应用依据故障证据恢复的边界，独立删除本项目的 EOF 时间戳差值启发式；未复制 GPLv3 应用代码／资源或修改参考仓库、依赖及 Pub 缓存，见[专项记录](validation/windows-release-dash-eof-2026-11-14.md)。
+
+2026-11-14 历史续播和自动 CDN 选线只读核对同一 PiliPlus `cab0114a21ce7fad5b90b9a4d788d35d313d25f9` 的 `lib/utils/storage_pref.dart`（默认 `CDNService.backupUrl`）、`lib/utils/video_utils.dart`（优先普通镜像，跳过 `os=mcdn`／302 节点）及 `lib/plugin/pl_player/controller.dart`（EDL 分轨与 `Media(start: seekTo)`）。核对实际 overrides／锁文件：核心及库插件 `My-Responsitories/media-kit` 固定 `73771ec38176be2d984a3049c28177bce23b54a0`，视频 `bggRGjQaUbCoE/media-kit` 固定 `85f0a69ea66b100882b27a3375c72e5155375343`。仅采用默认选线行为，独立实现返回地址的稳定排序；没有复制 GPLv3 应用代码／资源，没有引入相邻运行时依赖、修改媒体 fork／Pub 缓存或复制参考项目的代理及 host 改写回退。见[续播记录](validation/resume-startup-cdn-2026-11-14.md)。
+
+2026-11-14 点播预读断流恢复只读核对 PiliPlus `cab0114a21ce7fad5b90b9a4d788d35d313d25f9` 的 `lib/plugin/pl_player/controller.dart` 中缓存订阅、错误处理与 `refreshPlayer`，以及 `lib/utils/storage_pref.dart` 的 `initBuffer`／`initLiveBuffer`。实际核心和库插件固定 `My-Responsitories/media-kit` 的 `73771ec38176be2d984a3049c28177bce23b54a0`，视频包固定 `bggRGjQaUbCoE/media-kit` 的 `85f0a69ea66b100882b27a3375c72e5155375343`。PiliPlus 的点播错误重试还要求 buffering 且缓冲值为零，没有覆盖缓存仍能播放的提前恢复；本项目独立实现错误触发的媒体线路探测和有限会话恢复，没有复制 GPLv3 应用源码／资源、修改相邻仓库或 Pub 缓存。见[专项记录](validation/prefetch-network-recovery-2026-11-14.md)。
+
+2026-11-13 B站扩展投屏只读核对 MIT 的 NeoBV `6c8ce4bbf82f43681cc6c5e46cd4f8c9b9b71bf6`、GPLv3 的 Danmu TV `d28b8aed03e6da6df47469ac22771dc40ae228f4`；直播地址投屏只读参考 GPLv3 的 Pure Live `1a60607cdd308132afcd85cd562f404109499633`。仅采用内容身份、压缩／编码格式、服务发现与控制的协议事实，独立实现领域模型、能力分流和仓储，无参考应用源码／资源／抓包凭据复制。精确源码路径、依赖许可和验证边界见 [DLNA 投屏](validation/dlna-casting.md)。
+
+2026-11-12：已移除 fvp／MDK，当前仅使用 media_kit。历史文档中的双后端实现、SDK、命令及测试记录保留当时事实，不再作为现行入口；清理与设置兼容见[移除记录](validation/fvp-removal-2026-11-12.md)。
+
+2026-11-12 评论装扮对齐只读参考 PiliPlus `cab0114a21ce7fad5b90b9a4d788d35d313d25f9` 的 `lib/pages/video/reply/widgets/reply_item_grpc.dart` 和 `lib/common/widgets/translucent_row.dart`，核对实际 overrides／锁文件。借鉴头像与作者信息共同排版、装扮靠右的职责，结合本项目 52 像素装扮实现整组垂直居中；未复制 GPLv3 源码／资源、修改相邻仓库或依赖，见[评论样式与验证](validation/official-client-typography-2026-11-09.md)。
+
+2026-11-12 追番只读参考 PiliPlus `cab0114a21ce7fad5b90b9a4d788d35d313d25f9` 的 `lib/http/api.dart`、`lib/http/video.dart` 和 `lib/http/pgc.dart`，核对状态读取及追番／取消端点、季编号与 CSRF。仅采用协议事实，独立实现本项目仓储、控制器和主题按钮，未复制 GPLv3 应用源码／资源或修改依赖，见[PGC 追番](validation/pgc-follow.md)。
+
+2026-11-12 视频合集工具栏只读参考 PiliPlus `cab0114a21ce7fad5b90b9a4d788d35d313d25f9` 的 `lib/pages/episode_panel/view.dart` 和 `lib/pages/video/view.dart`，核对实际 overrides／锁文件。仅借鉴定位、显示排序与倒序播放职责，独立实现合集卡片与领域播放顺序，未复制 GPLv3 应用源码／资源、修改相邻仓库或依赖，见[来源与验证](validation/video-collection-controls-2026-11-12.md)。
+
+2026-11-11 风控处理只读参考 PiliPlus `cab0114a21ce7fad5b90b9a4d788d35d313d25f9` 的热门精选、设备 SPI／激活及 Gaia 验证职责。独立实现共享请求策略、设备上下文和测试，未复制 GPLv3 应用代码、随机指纹或资源，未修改相邻仓库或依赖；精确路径、采用边界与未线上验收项见[请求风控](validation/api-risk-control-2026-11-11.md)。
+
+2026-11-11 动态菜单与投票只读参考 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的动态作者菜单、详情、保存、投票和 HTTP／模型职责；核对实际 overrides／锁文件，独立实现本项目管理端口、状态覆盖、编辑草稿及响应式投票，无源码／资源复制或依赖变化。路径、采用限制和验证见[动态操作菜单与投票](validation/dynamic-operations-and-voting-2026-11-11.md)。
+
+2026-11-11 动态投票查看只读参考 PiliPlus `cab0114a21ce7fad5b90b9a4d788d35d313d25f9` 的投票卡片／正文、详情、模型及 HTTP 端点；核对实际 overrides／锁文件，仅采用协议事实与交互职责，独立实现。未复制 GPLv3 应用代码／资源或修改参考仓库、媒体依赖，详见[投票来源与验证](validation/dynamic-poll-viewing-2026-11-11.md)。
+
+2026-11-11 动态投稿继续只读参考 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的发布／富文本、表情、用户选择、投票及直播预约页面与HTTP协议。核对其实际overrides和锁文件，仅借鉴能力和协议事实，独立实现本项目的自适应表单与账号草稿，没有复制GPLv3应用源码／资源、修改相邻仓库或增加依赖；精确路径、采用范围及验证见[动态发布能力](validation/dynamic-publishing-parity-2026-11-11.md)。
+
+2026-11-10 独立话题页与动态发布只读参考 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的话题、发布、图片上传和话题选择职责，并核对官方话题举报 H5 的公开请求格式。独立实现应用内收藏／举报、共享草稿与发布流程，没有复制应用源码／资源或修改相邻仓库；协议、公开脚本摘要和验收边界见[独立话题页与动态发布](validation/dynamic-publishing-and-topic-page-2026-11-10.md)。
+
+2026-11-10 动态话题外跳定位只读核对 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的 `lib/utils/app_scheme.dart` 中移动端 `/topic-detail` 与 app URI 分发，以及动态独立话题与富文本入口。独立实现身份优先、已知链接识别和应用内名称回退，未复制 GPLv3 应用源码／资源、修改相邻仓库或依赖。复现与验证见[动态话题外跳修复](validation/dynamic-topic-navigation-2026-11-10.md)。
+
+2026-11-09 应用内话题和动态展示修复继续只读参考 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的 `lib/pages/dynamics_topic/`、`lib/http/{api,dynamics,constants}.dart`、话题 top／feed 模型、`lib/common/widgets/text_more/` 和 `lib/pages/dynamics/widgets/additional_panel.dart`。借鉴话题 GET、排序／折叠职责、实际文本溢出检测和预约的 `status == type` 规则；独立编写 API、领域、控制器、页面与排版测量，没有复制 GPLv3 应用源码或资源，没有修改相邻仓库、依赖或媒体 fork。来源、协议、行为与离线验证见[应用内话题与动态展示修复](validation/dynamic-topics-and-text-2026-11-09.md)。
+
+2026-11-09 动态内容重构只读参考 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的 `lib/models/dynamics/result.dart`、`lib/pages/dynamics/widgets/{content_panel,module_panel,additional_panel,rich_node_panel,video_panel}.dart`、`lib/pages/dynamics_detail/view.dart` 及 `lib/utils/app_scheme.dart`。核对实际 overrides／锁文件后，只借鉴内容字段、信息层次和宽窄屏职责，独立实现解析与 Flutter UI；未复制 GPLv3 应用源码或资源，未修改相邻仓库或更换媒体依赖。逐类功能对照、官方目标动作边界与验证见[动态内容与详情重构](validation/dynamic-content-redesign-2026-11-09.md)。
+
+2026-11-09 fvp 恢复后停帧定位只读核对 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的 `lib/plugin/pl_player/controller.dart` 及实际 overrides／锁文件。借鉴原生时钟同步、直接控制和原生缓冲事件的职责划分，独立修复本项目 MDK 桥的首次时钟接入窗口；未复制 GPLv3 应用源码／资源、修改相邻仓库或更换媒体依赖。实际日志、精确依赖与验证见[专项记录](validation/fvp-resume-clock-2026-11-09.md)。
+
+2026-11-09 番剧续播只读参考 PiliPlus `4fce4bb5a35c425aee759ef9263352316a29e355` 的 `lib/utils/page_utils.dart`、`lib/models_new/pgc/pgc_info_model/{result,user_status,user_progress}.dart`、`lib/http/{search,video}.dart` 和 `lib/pages/video/controller.dart`。借鉴明确剧集／最近观看剧集／首集的选择顺序，以及 PGC 独立进度职责；独立实现本地优先、Web season 秒数读取和账号／取消边界，未复制 GPLv3 应用源码、资源或引入依赖，未修改相邻仓库。字段单位另核对本地 bili-kernel `PgcDetailResponse.cs`。精确来源和离线验证见[番剧续播修复](validation/pgc-resume-2026-11-09.md)。
+
+2026-11-08 Android fvp 音频定位修复继续只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的 `lib/plugin/pl_player/controller.dart`，借鉴原生同步／缓存和薄控制器职责，独立处理 MDK 暂停音频 seek 的平台限制。Windows 对照、实际 SDK 产物偏差、GPLv3／SDK 范围及回归见[音频定位记录](validation/android-fvp-seek-audio-2026-11-08.md)。
+
+2026-11-08 后续跳转／准备流程继续只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的播放器控制器、视图和缓存设置，独立实现两后端共用的一次目标确认、直接继续和实际缓冲提示。许可、源码范围、原生差异及本次验证见[专项记录](validation/piliplus-seek-flow-2026-11-08.md)。
+
+2026-11-08 播放进度／缓存／跳转简化只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的 `lib/plugin/pl_player/controller.dart`、`lib/utils/storage_pref.dart` 以及实际 overrides／锁文件。借鉴原生缓存、事件订阅与统一 seek 职责，独立实现，未复制 GPLv3 应用源码／资源、修改相邻仓库或更换媒体依赖。具体采用范围、撤回代理续读的行为变化和未构建／实机边界见[专项记录](validation/player-control-simplification-2026-11-08.md)。
+
+2026-11-08 直播聊天只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的牌子协议、点亮标记、颜色和昵称前展示职责，独立实现牌子／等级及正文选择。未复制 GPLv3 应用源码或资源，未修改相邻仓库；精确路径、旧版字段参考及验证边界见[专项记录](validation/live-chat-medals-selection-2026-11-08.md)。
+
+2026-11-08 关注／粉丝卡片和我的关注管理只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的关注、分组、搜索与黑名单交互和 Web 协议；精确路径、独立实现范围及离线验证见[专项记录](validation/profile-relations-2026-11-08.md)。未复制 GPLv3 源码或资源，未修改相邻仓库或引入依赖。
+
+2026-11-05 UP 主主页应用内举报只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的 `lib/common/widgets/dialog/report_member.dart`、`lib/http/member.dart` 与 `lib/http/api.dart`。仅采用多选内容/可选单选理由的交互职责，以及空间 Web Cookie/CSRF 端点、字段和布尔 `status` 响应；独立实现本项目代码，未复制 GPLv3 应用源码或资源、未修改相邻仓库或增加依赖。编码、单次写入与未验收边界见[应用内举报](validation/profile-report-2026-11-05.md)。
+
+2026-11-05 空间与消息反馈修复继续只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8`。空间核对头图、装扮、徽章、隐私与用户操作；消息核对会话排列、助手入口及通知子页职责。具体源码、当前公开脚本和采用范围分别记录在[空间修复](validation/profile-fixes-2026-11-05.md)、[私信修复](validation/private-message-fixes-2026-11-05.md)及[通知布局](validation/message-notification-layout-2026-11-05.md)。独立实现本项目代码，未复制 GPLv3 应用源码或资源，未修改相邻仓库；离线测试及未验收边界见[汇总记录](validation/profile-message-fixes-2026-11-05.md)。
+
+2026-11-05 主页重构只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的 `lib/pages/member/view.dart`、`member/widget/user_info_card.dart`、`member_home/view.dart`、`member_video_web/season_series/controller.dart`、`member_season_series/controller.dart`、`http/member.dart` 及对应空间模型。仅采用头图/头像/统计的信息层级、原图预览、资料/主页操作和合集/追番浏览职责，以及 Web 请求参数和响应字段；独立编写 Flutter/Riverpod 与纯 Dart 模型，未复制 GPLv3 应用源码、资源或 schema，未修改相邻仓库或增加依赖。方案与验证边界见[主页重构方案](ui-redesign/profile-redesign-2026-11-05.md)。
+
+2026-11-05 消息重构只读参考 PiliPlus `3565a2031fbdca180d03fad9999e48b4b0f7a4b5` 的消息首页、会话行、富消息展示及 Web 管理端点。仅采用交互职责和协议字段，独立实现 Flutter/Riverpod 页面及纯 Dart 模型，未复制 GPLv3 应用源码、资源或 gRPC schema；具体路径、当前官方脚本核对及验证边界见[消息中心重构](validation/messages-redesign-2026-11-05.md)。
+
+2026-11-01 只读核对相邻 PiliPlus `936072449e82e3d90c28c728c0087bf5136fa441` 的 pubspec 与锁文件，按用户要求直接采用其锁定的 MIT 播放器和弹幕依赖。没有复制 GPLv3 的应用源码；完整来源、许可及适配见[依赖切换](validation/piliplus-dependencies-2026-11-01.md)。
+
 检查日期：2026-10-05。两个参考项目只读查看，未修改它们。设计阶段未调用真实接口；随后实现首版时已进行游客公开 API 和 Windows 媒体烟测，结果见 [实测记录](validation/m0-results.md)。以下路径按三个仓库在同一父目录下给出；在其他机器上可按仓库名、提交和相对路径定位。
 
 ## 1. 来源快照
+
+发送色板与自定义颜色另只读参考同一 PiliPlus 提交 `936072449e82e3d90c28c728c0087bf5136fa441` 的 [发送面板](../../PiliPlus/lib/pages/video/send_danmaku/view.dart) 与 [RGB 选择器](../../PiliPlus/lib/pages/setting/slide_color_picker.dart)。仅采用普通 RGB 预设值和交互职责，独立实现，未复制其 GPLv3 应用源码或资源；采用范围、固定依赖与验证见 [发送样式面板](validation/danmaku-send-style-picker.md)。
+
+弹幕区域与发送样式修复只读参考 PiliPlus 提交 `936072449e82e3d90c28c728c0087bf5136fa441` 的 [弹幕适配](../../PiliPlus/lib/plugin/pl_player/utils/danmaku_options.dart)、[发送面板](../../PiliPlus/lib/pages/video/send_danmaku/view.dart)、[视频控制器](../../PiliPlus/lib/pages/video/controller.dart) 与 [发送请求](../../PiliPlus/lib/http/danmaku.dart)。仅参考配置比例、会话保留发送样式和成功回显行为，独立实现，未复制 GPLv3 应用源码、资源或新增依赖；来源锁文件、修复原因和验证边界见 [显示区域与发送样式](validation/danmaku-display-area.md)。
 
 2026-10-28 CDN 扩展只读参考同一 PiliPlus 提交 `936072449e82e3d90c28c728c0087bf5136fa441` 的 [CDN 目录](../../PiliPlus/lib/models/common/video/cdn_type.dart)、[选择与测速](../../PiliPlus/lib/pages/setting/widgets/select_dialog.dart)、[URL 行为](../../PiliPlus/lib/utils/video_utils.dart) 和 [设置入口](../../PiliPlus/lib/pages/setting/models/video_settings.dart)。仅借鉴节点信息、交互与公开视频分段测速的行为，独立实现设置仓储／控制器／UI 和有界传输；未复制 GPLv3 应用源码或引入依赖，具体替换边界、原始备用与在线结果见 [CDN 设置与测速](validation/video-cdn.md)。
 
@@ -100,7 +172,9 @@
 
 本地 `bili-kernel` 根 [LICENSE](../../bili-kernel/LICENSE) 是 GPL-3.0 文本，但已查看的多个 C# 文件头写 MIT，存在需要厘清的来源信息。本地 `biliuwp-lite` 用 `rg --files` 搜索未找到 LICENSE 命名文件，这不等于可随意复制其代码或资源。
 
-初始实现参考职责、协议入口和 UWP 实际界面，自行编写 Dart，没有复制 C# 或 Protobuf 文件。本轮按用户明确要求采用 `biliuwp-lite` 的业务图标字体、等级/认证图片和启动图标；具体来源、哈希和生成方法见 [资源清单](../assets/README.md)。2026-10-07 启动图标已替换为按 BiliSail 名称设计的小电视与船帆角标，当前采用第二轮 C 版；官网视觉参考、保留方案和提示词见 [品牌资源说明](../assets/branding/README.md)，业务图标的既有来源不变。本地参考仓库未找到明确覆盖这些资源的 LICENSE，本机预览采用不代表上游已授权开源或再分发。弹幕使用按公开 wire 字段编写的最小有界解析器，来源见 [API 验证记录](validation/api-endpoints.md)。测试媒体由本机 FFmpeg 的合成信号生成。依赖与原生来源见 [第三方说明](../THIRD_PARTY_NOTICES.md)；项目自己的最终开源许可证留待采用范围明确后决定。
+初始实现参考职责、协议入口和 UWP 实际界面，自行编写 Dart，没有复制 C# 或 Protobuf 文件。本轮按用户明确要求采用 `biliuwp-lite` 的业务图标字体、等级/认证图片和启动图标；具体来源、哈希和生成方法见 [资源清单](../assets/README.md)。2026-10-07 启动图标已替换为按 BiliSail 名称设计的小电视与船帆角标，当前采用第二轮 C 版；官网视觉参考、保留方案和提示词见 [品牌资源说明](../assets/branding/README.md)，业务图标的既有来源不变。本地参考仓库未找到明确覆盖这些资源的 LICENSE，本机预览采用不代表上游已授权开源或再分发。弹幕使用按公开 wire 字段编写的最小有界解析器，来源见 [API 验证记录](validation/api-endpoints.md)。测试媒体由本机 FFmpeg 的合成信号生成。依赖与原生来源见 [第三方说明](../THIRD_PARTY_NOTICES.md)。
+
+项目自有源码采用 [GNU General Public License v3.0](../LICENSE)（`GPL-3.0-only`）。
 
 ### CI/CD 补充参考（2026-10-06）
 
@@ -177,6 +251,10 @@
 
 继续只读参考 PiliPlus `936072449e82e3d90c28c728c0087bf5136fa441` 的 `lib/http/login.dart`、`lib/pages/login/controller.dart`、`lib/utils/accounts/account.dart`；核对 HD 扫码的顶层 token 和 Cookie 列表。Cookie 登录补齐 token 曾核对 bili-kernel `e26f6dbd071e20d4220806fcff7bd675f3c29fc5` 的 `Authorizers/Authorizers.Tv/Core/TvAuthorizeClient.cs` 中 SignInWithCookiesAsync；该路径在真实旧会话探测失败后已按用户要求删除，密码/短信仅保存 Web 会话。独立编写 Dart，未复制参考应用源码/资源或新增依赖。数据/许可及未验证项见[统一登录](unified-login-design.md)。
 
+### 密码／短信 App 登录（2026-11-15）
+
+按用户要求只读对照 PiliPlus `217fb54f51f6764176319bbdedab2a7522d75401`（2.2.1）的 `lib/http/login.dart`、`lib/pages/login/controller.dart`、`lib/common/constants.dart` 和 `lib/utils/login_utils.dart`，独立实现 App 密码／短信、极验、绑定手机号验证及授权码换取双凭据。未复制 GPLv3 应用代码／资源或修改参考仓库。bili_api 直接使用项目已有版本的 MIT `pointycastle 4.0.0`；验证码脚本来自极验官方 HTTPS 服务。来源、端点、许可与验证边界见[专项记录](validation/password-sms-app-login-2026-11-15.md)。
+
 ## 6. 尚待实测或决定的事项
 
 2026-10-27 推荐流设置只读参考本机 PiliPlus `936072449e82e3d90c28c728c0087bf5136fa441` 的推荐设置、过滤工具、推荐控制器与 HTTP 映射；App 接入进一步核对 `lib/utils/app_sign.dart`、`lib/common/constants.dart`、`lib/utils/accounts/account_manager/account_mgr.dart`、`lib/http/login.dart`、`lib/models/home/rcmd/result.dart` 和 `lib/utils/id_utils.dart`。独立实现十一项对应能力及 App 扫码授权，未复制 GPLv3 应用源码/资源、修改相邻仓库或导入其依赖。设备 buvid 与 App token 分开存储，token 只进系统安全存储。参考 lock 实际解析 crypto 3.0.7、dio 5.11.1；media-kit overrides 及锁定 fork 不随本轮采用，本项目继续使用现有依赖。对应范围与未测项见[推荐流设置](recommendation-settings-design.md)、[App 推荐设计](app-recommendation-design.md)。
@@ -188,6 +266,10 @@
 3. HLS/HTTP-FLV 在目标设备上的稳定性、可用 codec、直播消息压缩版本。
 4. 最低 OS、实际设备基线、Flutter/插件组合、包体积与发布方式。
 5. 弹幕渲染预算是否达标，是否需要第三方 painter 或 Rust 的纯计算模块。
-6. 参考实现/schema 的具体采用许可、项目最终许可证、native binary notices。
+6. 参考实现、schema 和原生二进制的许可与分发声明。
 
 这些事项已有 M0/M4 的决策出口。Windows 的已测子项见实测记录；其余仍不应被描述成已验证事实。
+
+## 直播观看与历史类型（2026-11-07）
+
+只读参考 PiliPlus `265f879fa85973b4bf885bde2562f1007f1013b8` 的进房上报、关注分页和历史类型身份；仅借鉴端点、字段与交互职责，独立实现本项目领域端口、Riverpod 控制器与共享风格卡片，未复制 GPLv3 应用源码／资源，未修改相邻仓库或增加依赖。精确源码路径、采用范围和验证边界见[专项记录](validation/live-history-types-2026-11-07.md)。

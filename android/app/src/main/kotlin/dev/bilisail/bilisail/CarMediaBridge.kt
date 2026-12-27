@@ -1,13 +1,9 @@
 package dev.bilisail.bilisail
 
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.media.MediaMetadata
-import android.media.session.MediaSession
-import android.media.session.PlaybackState
 import android.os.Build
 import android.os.SystemClock
 import android.util.AtomicFile
@@ -20,11 +16,17 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
-/** Bridges BiliSail's active playback session to Android and car media hosts. */
+/**
+ * Bridges BiliSail's active playback session to E371 XSF/MediaControl car hosts
+ * via atomic xsf_payload.json handoffs, LKStore FridaHub slots, and explicit
+ * car control broadcasts (`dev.bilisail.bilisail.car.CONTROL`).
+ *
+ * Standard Android MediaSession and `MEDIA_BUTTON` handling are owned
+ * exclusively by upstream `audio_service` (`AudioServiceMediaControls`) so
+ * there is never a competing MediaSession or duplicate media-button dispatch.
+ */
 class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
     private val channel = MethodChannel(messenger, CHANNEL)
-    private val mainHandler = android.os.Handler(context.mainLooper)
-    private var mediaSession: MediaSession? = null
     private var closed = false
     @Volatile
     private var rootBridgeRetryAfterMs: Long = 0L
@@ -63,16 +65,11 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
         }
         when (call.method) {
             "initialize" -> {
-                ensureSession()
                 fridaQueue.submit { lkStoreFridaClient.ensureIfDue() }
                 result.success(CarMediaButtonReceiver.takePending(context))
             }
-            "setMetadata" -> {
-                ensureSession().setMetadata(metadata(call.arguments as? Map<*, *>))
-                result.success(null)
-            }
-            "setPlaybackState" -> {
-                ensureSession().setPlaybackState(state(call.arguments as? Map<*, *>))
+            "setMetadata", "setPlaybackState" -> {
+                // Standard Android MediaSession is managed by audio_service.
                 result.success(null)
             }
             "setXsfPayload" -> {
@@ -82,12 +79,6 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
                 result.success(null)
             }
             "clear" -> {
-                mediaSession?.setMetadata(null)
-                mediaSession?.setPlaybackState(
-                    PlaybackState.Builder()
-                        .setState(PlaybackState.STATE_NONE, 0L, 0f)
-                        .build(),
-                )
                 payloadQueue.submit { clearXsfPayload() }
                 result.success(null)
             }
@@ -262,102 +253,11 @@ class CarMediaBridge(private val context: Context, messenger: BinaryMessenger) {
 
     private fun shellQuote(value: String): String = "'${value.replace("'", "'\"'\"'")}'"
 
-    private fun ensureSession(): MediaSession {
-        mediaSession?.let { return it }
-        val session = MediaSession(context, "BiliSail")
-        session.setFlags(
-            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
-                MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS,
-        )
-        val receiver = Intent(context, CarMediaButtonReceiver::class.java).apply {
-            action = Intent.ACTION_MEDIA_BUTTON
-        }
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-            if (Build.VERSION.SDK_INT >= 31) PendingIntent.FLAG_MUTABLE else 0
-        session.setMediaButtonReceiver(
-            PendingIntent.getBroadcast(context, 3817, receiver, flags),
-        )
-        session.setCallback(object : MediaSession.Callback() {
-            override fun onPlay() = command("play")
-            override fun onPause() = command("pause")
-            override fun onSkipToNext() = command("next")
-            override fun onSkipToPrevious() = command("prev")
-            override fun onFastForward() = command("seekForward")
-            override fun onRewind() = command("seekBack")
-            override fun onSeekTo(pos: Long) = command("seekTo", mapOf("positionMs" to pos))
-        })
-        session.isActive = true
-        mediaSession = session
-        return session
-    }
-
-    private fun command(name: String, extras: Map<String, Any?> = emptyMap()) {
-        if (closed) return
-        mainHandler.post {
-            val arguments = HashMap<String, Any?>(extras).apply { put("command", name) }
-            channel.invokeMethod("command", arguments)
-        }
-    }
-
-    private fun metadata(values: Map<*, *>?): MediaMetadata {
-        val builder = MediaMetadata.Builder()
-        values?.string("title")?.let { builder.putString(MediaMetadata.METADATA_KEY_TITLE, it) }
-        values?.string("artist")?.let { builder.putString(MediaMetadata.METADATA_KEY_ARTIST, it) }
-        values?.string("album")?.let { builder.putString(MediaMetadata.METADATA_KEY_ALBUM, it) }
-        values?.string("displayTitle")?.let { builder.putString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE, it) }
-        values?.long("durationMs")?.let { builder.putLong(MediaMetadata.METADATA_KEY_DURATION, it.coerceAtLeast(0L)) }
-        // Car hosts may resolve the URI themselves; no network work is done in
-        // the native bridge and the URL is never persisted by this class.
-        values?.string("artUri")?.let { builder.putString(MediaMetadata.METADATA_KEY_ART_URI, it) }
-        return builder.build()
-    }
-
-    private fun state(values: Map<*, *>?): PlaybackState {
-        val builder = PlaybackState.Builder()
-        val state = when (values?.string("state")) {
-            "playing" -> PlaybackState.STATE_PLAYING
-            "paused" -> PlaybackState.STATE_PAUSED
-            "buffering" -> PlaybackState.STATE_BUFFERING
-            "ended" -> PlaybackState.STATE_STOPPED
-            else -> PlaybackState.STATE_NONE
-        }
-        val position = values?.long("positionMs")?.coerceAtLeast(0L) ?: 0L
-        val speed = values?.double("speed")?.toFloat()?.takeIf { it.isFinite() } ?: 1f
-        val updateTime = values?.long("updateTimeMs") ?: SystemClock.elapsedRealtime()
-        val actions = values?.long("actions") ?: (
-            PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or
-                PlaybackState.ACTION_PLAY_PAUSE or PlaybackState.ACTION_SKIP_TO_NEXT or
-                PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_SEEK_TO or
-                PlaybackState.ACTION_FAST_FORWARD or PlaybackState.ACTION_REWIND
-            )
-        return builder.setActions(actions)
-            .setState(state, position, speed, updateTime)
-            .build()
-    }
-
-    private fun Map<*, *>.string(key: String): String? =
-        (this[key] as? String)?.takeIf { it.isNotBlank() }
-
-    private fun Map<*, *>.long(key: String): Long? = when (val value = this[key]) {
-        is Int -> value.toLong()
-        is Long -> value
-        is Number -> value.toLong()
-        else -> null
-    }
-
-    private fun Map<*, *>.double(key: String): Double? = when (val value = this[key]) {
-        is Number -> value.toDouble()
-        else -> null
-    }
-
     fun close() {
         if (closed) return
         closed = true
-        context.unregisterReceiver(commandReceiver)
+        runCatching { context.unregisterReceiver(commandReceiver) }
         channel.setMethodCallHandler(null)
-        mediaSession?.isActive = false
-        mediaSession?.release()
-        mediaSession = null
         payloadQueue.close { clearXsfPayload() }
         fridaQueue.close { lkStoreFridaClient.releaseAll() }
     }

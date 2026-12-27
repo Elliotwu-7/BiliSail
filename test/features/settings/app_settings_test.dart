@@ -2,6 +2,107 @@ import 'package:bilisail/features/settings/domain/app_settings.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('wheel parameters default, normalize and copy independently', () {
+    for (final settings in [AppSettings(), const AppSettings.defaults()]) {
+      expect(settings.chromiumScrollCurve, ChromiumScrollCurve.easeInOut);
+      expect(settings.wheelScrollDistanceMultiplier, 1);
+      expect(settings.wheelScrollDurationMultiplier, 1.3);
+    }
+    for (final (input, distance, duration) in [
+      (-1.0, .25, .25),
+      (.25, .25, .25),
+      (1.0, 1.0, 1.0),
+      (2.5, 2.5, 2.5),
+      (10.0, 4.0, 3.0),
+      (double.nan, 1.0, 1.3),
+      (double.infinity, 1.0, 1.3),
+    ]) {
+      final settings = AppSettings(
+        wheelScrollAnimation: WheelScrollAnimation.multiplatform,
+        chromiumScrollCurve: ChromiumScrollCurve.impulse,
+        wheelDampingRatio: .75,
+        wheelScrollDistanceMultiplier: input,
+        wheelScrollDurationMultiplier: input,
+      ).normalized().copyWith(theme: AppThemePreference.dark);
+      expect(settings.wheelScrollDistanceMultiplier, distance);
+      expect(settings.wheelScrollDurationMultiplier, duration);
+      expect(settings.chromiumScrollCurve, ChromiumScrollCurve.impulse);
+      expect(settings.wheelScrollAnimation, WheelScrollAnimation.multiplatform);
+      expect(settings.wheelDampingRatio, .75);
+    }
+  });
+  test('wheel animation defaults to spring and preserves explicit modes', () {
+    expect(AppSettings().wheelScrollAnimation, WheelScrollAnimation.spring);
+    expect(
+      const AppSettings.defaults().wheelScrollAnimation,
+      WheelScrollAnimation.spring,
+    );
+    for (final mode in WheelScrollAnimation.values) {
+      final settings = AppSettings(
+        wheelScrollAnimation: mode,
+        wheelDampingRatio: .75,
+      ).normalized().copyWith(theme: AppThemePreference.dark);
+      expect(settings.wheelScrollAnimation, mode);
+      expect(settings.wheelDampingRatio, .75);
+    }
+  });
+  test(
+    'send style defaults, copies and validates each field independently',
+    () {
+      expect(AppSettings().danmakuSendStyle, (
+        mode: 1,
+        color: 0xffffff,
+        colorful: false,
+      ));
+      expect(const AppSettings.defaults().danmakuSendStyle, (
+        mode: 1,
+        color: 0xffffff,
+        colorful: false,
+      ));
+      for (final mode in [1, 4, 5]) {
+        for (final color in [0, 1, 0x123456, 0xffffff]) {
+          expect(
+            AppSettings(
+              danmakuSendStyle: (mode: mode, color: color, colorful: false),
+            ).normalized().copyWith(autoPlay: false).danmakuSendStyle,
+            (mode: mode, color: color, colorful: false),
+          );
+        }
+      }
+      expect(
+        AppSettings(
+          danmakuSendStyle: (mode: 2, color: 0x123456, colorful: false),
+        ).normalized().danmakuSendStyle,
+        (mode: 1, color: 0x123456, colorful: false),
+      );
+      for (final color in [-1, 0x1000000]) {
+        expect(
+          AppSettings(
+            danmakuSendStyle: (mode: 4, color: color, colorful: false),
+          ).normalized().danmakuSendStyle,
+          (mode: 4, color: 0xffffff, colorful: false),
+        );
+      }
+    },
+  );
+
+  test('all video quality IDs survive normalization and copying', () {
+    const qualities = [16, 32, 64, 74, 80, 112, 116, 120, 125, 126, 127];
+    expect(AppSettings.supportedQualities, qualities);
+    for (final quality in qualities) {
+      final settings = AppSettings(preferredQuality: quality)
+          .normalized()
+          .copyWith(autoPlay: false);
+      expect(settings.preferredQuality, quality);
+    }
+    for (final invalid in [0, -1, 400, 999]) {
+      expect(
+        AppSettings(preferredQuality: invalid).normalized().preferredQuality,
+        80,
+      );
+    }
+  });
+
   test('hover playback defaults on and preserves explicit choices', () {
     expect(const AppSettings.defaults().videoCardHoverPlayback, isTrue);
     expect(AppSettings().videoCardHoverPlayback, isTrue);
@@ -21,11 +122,11 @@ void main() {
     }
   });
 
-  test('navigation defaults to dual tabs', () {
-    expect(AppSettings().navigationMode, WorkspaceNavigationMode.dualTabs);
+  test('navigation defaults to single page', () {
+    expect(AppSettings().navigationMode, WorkspaceNavigationMode.singlePage);
     expect(
       const AppSettings.defaults().navigationMode,
-      WorkspaceNavigationMode.dualTabs,
+      WorkspaceNavigationMode.singlePage,
     );
   });
 
@@ -52,8 +153,11 @@ void main() {
   });
 
   test('live and video quality defaults normalize independently', () {
-    expect(const AppSettings.defaults().preferredLiveQuality, 10000);
-    expect(AppSettings().preferredLiveQuality, 10000);
+    expect(
+      const AppSettings.defaults().preferredLiveQuality,
+      AppSettings.networkLiveQuality,
+    );
+    expect(AppSettings().preferredLiveQuality, AppSettings.networkLiveQuality);
     for (final quality in AppSettings.liveQualityOptions.keys) {
       final settings = const AppSettings.defaults()
           .copyWith(preferredLiveQuality: quality, preferredQuality: 120)
@@ -62,12 +166,12 @@ void main() {
       expect(settings.preferredLiveQuality, quality);
       expect(settings.preferredQuality, 120);
     }
-    for (final quality in [-1, 64, 112, 30000, 99999]) {
+    for (final quality in [-2, 64, 112, 99999]) {
       final settings = AppSettings(
         preferredLiveQuality: quality,
         preferredQuality: 64,
       ).normalized();
-      expect(settings.preferredLiveQuality, 10000);
+      expect(settings.preferredLiveQuality, AppSettings.networkLiveQuality);
       expect(settings.preferredQuality, 64);
     }
     final settings = AppSettings(
@@ -164,7 +268,9 @@ void main() {
     'danmaku style defaults preserve existing behavior and clamp limits',
     () {
       final defaults = const AppSettings.defaults();
-      expect(defaults.danmakuFont, DanmakuFontPreference.system);
+      expect(defaults.danmakuFont, DanmakuFontPreference.harmonyOsSans);
+      expect(defaults.danmakuFontFamily, 'HarmonyOS Sans');
+      expect(AppSettings().danmakuFont, defaults.danmakuFont);
       expect(defaults.danmakuStyle, DanmakuStylePreference.shadow);
       expect(defaults.danmakuBold, isFalse);
       expect(defaults.danmakuMergeDuplicates, isFalse);
@@ -173,7 +279,7 @@ void main() {
       expect(defaults.danmakuOffset, Duration.zero);
       final copy = defaults
           .copyWith(
-            danmakuFont: DanmakuFontPreference.harmonyOsSans,
+            danmakuFont: DanmakuFontPreference.system,
             danmakuStyle: DanmakuStylePreference.plain,
             danmakuBold: true,
             danmakuMergeDuplicates: true,
@@ -183,7 +289,8 @@ void main() {
             danmakuOffset: const Duration(seconds: -90),
           )
           .normalized();
-      expect(copy.danmakuFont, DanmakuFontPreference.harmonyOsSans);
+      expect(copy.danmakuFont, DanmakuFontPreference.system);
+      expect(copy.danmakuFontFamily, isNull);
       expect(copy.danmakuStyle, DanmakuStylePreference.plain);
       expect(copy.danmakuBold, isTrue);
       expect(copy.danmakuMergeDuplicates, isTrue);

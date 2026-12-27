@@ -7,6 +7,7 @@ import 'package:crypto/crypto.dart';
 
 import '../../../core/network/api_requests.dart';
 import '../../../domain/app_failure.dart';
+import '../../../domain/audio_quality.dart';
 import '../../../domain/media_cdn.dart';
 import '../../../domain/request_cancellation.dart';
 import '../../playback/domain/playback_repository.dart';
@@ -24,7 +25,7 @@ final class ApiDownloadSourceRepository implements DownloadSourceRepository {
   final BiliApiClient api;
   final ApiRequests requests;
   final String Function() _accountScope;
-  final Future<MediaCdnPreference> Function()? cdnPreference;
+  final Future<MediaCdnPolicy> Function()? cdnPreference;
 
   static const _headers = <String, String>{
     'Referer': 'https://www.bilibili.com/',
@@ -93,34 +94,75 @@ final class ApiDownloadSourceRepository implements DownloadSourceRepository {
     return info;
   }
 
+  static Iterable<Uri> _downloadUrls(ApiMediaTrack track) => [
+    track.url,
+    ...track.backupUrls,
+  ].where((url) => url.scheme == 'https' && url.host.isNotEmpty);
+
+  static bool _hasDownloadSource(ApiMediaTrack track) =>
+      (track.url.pathSegments.lastOrNull ?? '').isNotEmpty &&
+      _downloadUrls(track).isNotEmpty;
+
+  static DownloadVideoOption? _videoOption(ApiMediaTrack track) {
+    final codec = VideoCodecPreference.fromCodec(track.codecs);
+    if (codec == null || track.id <= 0 || !_hasDownloadSource(track)) {
+      return null;
+    }
+    return (quality: track.id, codec: codec);
+  }
+
+  static ApiMediaTrack _selectVideo(
+    ApiPlayInfo info,
+    DownloadSelection selection,
+  ) {
+    final codecs = {selection.codec, ...VideoCodecPreference.values}.toList();
+    final candidates = [
+      for (final track in info.dashVideo)
+        if (_videoOption(track) case final option?
+            when selection.acceptsVideo(option))
+          (track: track, codecRank: codecs.indexOf(option.codec)),
+    ];
+    if (candidates.isEmpty) {
+      throw const AppFailure(AppFailureKind.playback, '所选画质或视频编码当前不可用');
+    }
+    candidates.sort((a, b) {
+      final quality = b.track.id.compareTo(a.track.id);
+      if (quality != 0) return quality;
+      final codec = a.codecRank.compareTo(b.codecRank);
+      if (codec != 0) return codec;
+      return b.track.bandwidth.compareTo(a.track.bandwidth);
+    });
+    return candidates.first.track;
+  }
+
+  static bool _isAac(ApiMediaTrack track) =>
+      track.codecs.toLowerCase().startsWith('mp4a');
+
+  static AudioQualityPreference? _audioQuality(ApiMediaTrack track) =>
+      AudioQualityPreference.identify(track.id, track.codecs);
+
   @override
-  Future<List<int>> qualities(
+  Future<DownloadOptions> options(
     DownloadItem item, {
     required RequestCancellation cancellation,
   }) async {
     final scope = _accountScope();
     final epoch = requests.sessionEpoch;
     final first = await _playInfo(item, 127, cancellation, scope, epoch);
-    if (!first.dashAudio.any(
-      (track) => track.codecs.toLowerCase().startsWith('mp4a'),
-    )) {
-      throw const AppFailure(AppFailureKind.playback, '当前没有可下载的 AAC 音频轨道');
+    final audio = first.dashAudio
+        .where(_hasDownloadSource)
+        .map(_audioQuality)
+        .nonNulls;
+    if (audio.isEmpty) {
+      throw const AppFailure(AppFailureKind.playback, '当前没有可下载的音频轨道');
     }
     // acceptQuality advertises possible tiers, including ones this account
     // cannot currently obtain. Only returned DASH tracks are selectable.
-    final available =
-        first.dashVideo
-            .where(
-              (track) =>
-                  track.id > 0 &&
-                  VideoCodecPreference.fromCodec(track.codecs) != null,
-            )
-            .map((track) => track.id)
-            .toSet()
-            .toList()
-          ..sort((a, b) => b.compareTo(a));
     _check(cancellation, scope, epoch);
-    return List.unmodifiable(available);
+    return (
+      video: Set.unmodifiable(first.dashVideo.map(_videoOption).nonNulls),
+      audio: Set.unmodifiable(audio),
+    );
   }
 
   @override
@@ -138,46 +180,37 @@ final class ApiDownloadSourceRepository implements DownloadSourceRepository {
       scope,
       epoch,
     );
-    final videos =
-        info.dashVideo
-            .where(
-              (track) =>
-                  track.id == selection.quality &&
-                  VideoCodecPreference.fromCodec(track.codecs) ==
-                      selection.codec,
+    final video = _selectVideo(info, selection);
+    final audios = info.dashAudio.where(_hasDownloadSource).toList()
+      ..sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
+    final audio = switch (selection.audioQuality) {
+      null => audios.where(_isAac).firstOrNull,
+      final AudioQualityPreference preference =>
+        preference.fallbackOrder
+            .map(
+              (quality) => audios
+                  .where((track) => _audioQuality(track) == quality)
+                  .firstOrNull,
             )
-            .toList()
-          ..sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
-    final audios =
-        info.dashAudio
-            .where((track) => track.codecs.toLowerCase().startsWith('mp4a'))
-            .toList()
-          ..sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
-    if (videos.isEmpty) {
-      throw const AppFailure(AppFailureKind.playback, '所选画质或视频编码当前不可用');
-    }
-    if (audios.isEmpty) {
-      throw const AppFailure(AppFailureKind.playback, '当前没有可下载的 AAC 音频轨道');
+            .nonNulls
+            .firstOrNull,
+    };
+    if (audio == null) {
+      throw const AppFailure(AppFailureKind.playback, '当前没有可下载的音频轨道');
     }
     final preference =
-        await cdnPreference?.call() ?? MediaCdnPreference.automatic;
+        (await cdnPreference?.call() ?? MediaCdnPreference.automatic).forMedia(
+          isDrm: info.isDrm,
+        );
     _check(cancellation, scope, epoch);
     DownloadTrackSource track(ApiMediaTrack media, DownloadTrackKind kind) {
-      final urls = orderMediaCdnUrls(
-        [
-          media.url,
-          ...media.backupUrls,
-        ].where((url) => url.scheme == 'https' && url.host.isNotEmpty),
-        preference,
-      );
-      if (urls.isEmpty) {
-        throw const AppFailure(AppFailureKind.protocol, '播放源没有安全的下载地址');
-      }
+      final originals = _downloadUrls(media);
+      final routes = preference is DirectedTrafficCdn
+          ? preference.routes(originals)
+          : null;
+      final urls = routes?.keys.toList() ?? preference.order(originals);
       // The final media filename survives CDN host and signature renewal.
-      final file = media.url.pathSegments.lastOrNull ?? '';
-      if (file.isEmpty) {
-        throw const AppFailure(AppFailureKind.protocol, '播放源缺少媒体文件标识');
-      }
+      final file = media.url.pathSegments.last;
       return DownloadTrackSource(
         identity: sha256
             .convert(
@@ -188,15 +221,20 @@ final class ApiDownloadSourceRepository implements DownloadSourceRepository {
             .toString(),
         kind: kind,
         urls: urls,
+        directedUrlCount:
+            routes?.values.takeWhile((r) => r.action.compatible).length ?? 0,
         codec: media.codecs,
         bandwidth: media.bandwidth,
+        audioQuality: kind == DownloadTrackKind.audio
+            ? _audioQuality(media)
+            : null,
       );
     }
 
     return DownloadResolvedSource(
-      video: track(videos.first, DownloadTrackKind.video),
-      audio: track(audios.first, DownloadTrackKind.audio),
-      quality: selection.quality,
+      video: track(video, DownloadTrackKind.video),
+      audio: track(audio, DownloadTrackKind.audio),
+      quality: video.id,
       duration: info.duration,
       headers: _headers,
     );
@@ -348,11 +386,8 @@ final class ApiDownloadSourceRepository implements DownloadSourceRepository {
               scope,
               epoch,
             );
-            if (entries.length > 6000) {
-              warnings.add('第 $segment 段弹幕超过 6000 条，仅保存前 6000 条');
-            }
             var skippedLongComment = false;
-            for (final entry in entries.take(6000)) {
+            for (final entry in entries) {
               if (comments.length >= 60000) break;
               if (!const [1, 4, 5].contains(entry.mode)) continue;
               if (entry.content.length > 512) {
@@ -372,6 +407,7 @@ final class ApiDownloadSourceRepository implements DownloadSourceRepository {
                   text: entry.content,
                   mode: entry.mode,
                   color: entry.color,
+                  colorful: entry.colorful == 60001,
                   fontSize: entry.fontSize.toDouble(),
                   weight: entry.weight,
                 ),

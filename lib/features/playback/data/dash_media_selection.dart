@@ -3,7 +3,9 @@ import 'package:bili_api/bili_api.dart';
 import '../../../domain/app_failure.dart';
 import '../../../domain/audio_normalization.dart';
 import '../../../domain/media_cdn.dart';
+import '../../../domain/audio_quality.dart';
 import '../domain/playback_repository.dart';
+import '../domain/sponsor_repository.dart';
 
 /// Quality takes priority; a missing preferred codec does not downgrade it.
 PlaybackMedia selectDashMedia(
@@ -11,8 +13,9 @@ PlaybackMedia selectDashMedia(
   required int quality,
   required VideoCodecPreference preferredCodec,
   required Map<String, String> headers,
-  MediaCdnPreference cdnPreference = MediaCdnPreference.automatic,
+  MediaCdnPolicy cdnPreference = MediaCdnPreference.automatic,
   bool videoOnly = false,
+  AudioQualityPreference audioQuality = AudioQualityPreference.aac192,
 }) {
   final videos =
       info.dashVideo
@@ -23,13 +26,33 @@ PlaybackMedia selectDashMedia(
         ..sort((a, b) => b.id.compareTo(a.id));
   final audios =
       info.dashAudio
-          .where((track) => track.codecs.toLowerCase().startsWith('mp4a'))
+          .where(
+            (track) =>
+                AudioQualityPreference.identify(track.id, track.codecs) != null,
+          )
           .toList()
-        ..sort((a, b) => b.bandwidth.compareTo(a.bandwidth));
-  if (videos.isEmpty || !videoOnly && audios.isEmpty) {
+        ..sort((a, b) {
+          final order = audioQuality.fallbackOrder;
+          final rank = order
+              .indexWhere(
+                (quality) =>
+                    quality == AudioQualityPreference.identify(a.id, a.codecs),
+              )
+              .compareTo(
+                order.indexWhere(
+                  (quality) =>
+                      quality ==
+                      AudioQualityPreference.identify(b.id, b.codecs),
+                ),
+              );
+          return rank != 0 ? rank : b.bandwidth.compareTo(a.bandwidth);
+        });
+  final silent =
+      !videoOnly && info.isIntentionallySilent && info.dashAudio.isEmpty;
+  if (videos.isEmpty || !videoOnly && audios.isEmpty && !silent) {
     throw AppFailure(
       AppFailureKind.playback,
-      videoOnly ? '未取得可用的预览视频轨道' : '未取得可用的 H.264、HEVC 或 AV1 视频和 AAC 音频轨道',
+      videoOnly ? '未取得可用的预览视频轨道' : '未取得可用的视频和音频轨道',
     );
   }
   final selectedQuality =
@@ -51,8 +74,9 @@ PlaybackMedia selectDashMedia(
         );
     return codecOrder != 0 ? codecOrder : b.bandwidth.compareTo(a.bandwidth);
   });
-  PlaybackTrack map(ApiMediaTrack track) => PlaybackTrack(
-    urls: orderMediaCdnUrls([track.url, ...track.backupUrls], cdnPreference),
+  PlaybackTrack map(ApiMediaTrack track) => PlaybackTrack.online(
+    urls: [track.url, ...track.backupUrls],
+    preference: cdnPreference.forMedia(isDrm: info.isDrm),
     codec: track.codecs,
     bandwidth: track.bandwidth,
   );
@@ -65,8 +89,36 @@ PlaybackMedia selectDashMedia(
     videoMouthShapeChange: voice.videoMouthShapeChange,
   );
   final voices = List<PlaybackVoice>.unmodifiable(info.voices.map(mapVoice));
+  final audioTracks = <PlaybackAudioTrack>[];
+  if (!videoOnly) {
+    for (final track in audios) {
+      final quality = AudioQualityPreference.identify(track.id, track.codecs);
+      if (quality != null &&
+          !audioTracks.any((option) => option.quality == quality)) {
+        audioTracks.add(
+          PlaybackAudioTrack(quality: quality, track: map(track)),
+        );
+      }
+    }
+  }
   final loudness = videoOnly ? null : info.loudness;
   return PlaybackMedia(
+    pgcSkipSegments: List.unmodifiable(
+      info.pgcSkipSegments.map((clip) {
+        final category = switch (clip.type) {
+          ApiPgcSkipType.intro => 'intro',
+          ApiPgcSkipType.outro => 'outro',
+        };
+        return SponsorSegment(
+          id: 'official:$category:${clip.start.inMilliseconds}:${clip.end.inMilliseconds}',
+          category: category,
+          start: clip.start,
+          end: clip.end,
+          videoDuration: info.duration,
+          isOfficial: true,
+        );
+      }),
+    ),
     loudness: loudness == null
         ? null
         : AudioLoudness(
@@ -76,7 +128,9 @@ PlaybackMedia selectDashMedia(
             undersizedTargetI: loudness.undersizedTargetI,
           ),
     video: map(candidates.first),
-    audio: videoOnly ? null : map(audios.first),
+    audio: audioTracks.firstOrNull?.track,
+    isIntentionallySilent: silent,
+    audioTracks: List.unmodifiable(audioTracks),
     quality: selectedQuality,
     qualities: videos.map((track) => track.id).toSet().toList()..sort(),
     duration: info.duration,

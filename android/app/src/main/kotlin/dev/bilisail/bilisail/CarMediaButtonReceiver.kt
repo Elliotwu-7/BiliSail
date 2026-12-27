@@ -3,21 +3,22 @@ package dev.bilisail.bilisail
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.os.Build
-import android.view.KeyEvent
 import org.json.JSONArray
 
 /**
- * Receives media buttons after the Flutter process has been recreated.
+ * Receives explicit E371 car control broadcasts (`dev.bilisail.bilisail.car.CONTROL`)
+ * sent by the XSF/MediaControl bridge.
  *
- * The command is persisted before the activity is started. Flutter consumes
- * the bounded queue during CarMediaBridge.initialize(), so a cold process does
- * not lose the key event that Android attached to the PendingIntent.
+ * Standard Android `ACTION_MEDIA_BUTTON` events are handled exclusively by
+ * upstream `com.ryanheise.audioservice.MediaButtonReceiver` to avoid competing
+ * receivers or duplicate dispatches.
+ *
+ * The command is persisted in a bounded queue before notifying the Flutter
+ * bridge so cold process launches do not lose pending steering-wheel actions.
  */
 class CarMediaButtonReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val command = when (intent.action) {
-            Intent.ACTION_MEDIA_BUTTON -> mediaButtonCommand(intent)
             ACTION_CAR_CONTROL -> intent.getStringExtra(EXTRA_COMMAND)
             else -> null
         } ?: return
@@ -33,26 +34,6 @@ class CarMediaButtonReceiver : BroadcastReceiver() {
                 Intent(context, MainActivity::class.java)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             )
-        }
-    }
-
-    private fun mediaButtonCommand(intent: Intent): String? {
-        val event = if (Build.VERSION.SDK_INT >= 33) {
-            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
-        } else {
-            @Suppress("DEPRECATION")
-            intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) as? KeyEvent
-        } ?: return null
-        if (event.action != KeyEvent.ACTION_UP) return null
-        return when (event.keyCode) {
-            KeyEvent.KEYCODE_MEDIA_PLAY -> "play"
-            KeyEvent.KEYCODE_MEDIA_PAUSE -> "pause"
-            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> "toggle"
-            KeyEvent.KEYCODE_MEDIA_NEXT -> "next"
-            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> "prev"
-            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> "seekForward"
-            KeyEvent.KEYCODE_MEDIA_REWIND -> "seekBack"
-            else -> null
         }
     }
 

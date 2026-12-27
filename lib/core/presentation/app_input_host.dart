@@ -2,12 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import '../input/input_stroke.dart';
 import '../input/shortcut_dispatcher.dart';
+import '../logging/core_diagnostic_log.dart';
 import 'input_scope.dart';
+import 'television_scope.dart';
 import 'window_input_focus.dart';
 
 final class InputNormalizer {
@@ -111,7 +113,18 @@ final class InputNormalizer {
         }
       }
     }
+    final mask = modifiers;
     var name = _keys[event.logicalKey];
+    if (name == null && mask & ShortcutChord.shift != 0) {
+      // Some platforms report the shifted character as the logical key.
+      name = switch ((event.logicalKey, event.physicalKey)) {
+        (LogicalKeyboardKey.less, PhysicalKeyboardKey.comma) => 'Comma',
+        (LogicalKeyboardKey.greater, PhysicalKeyboardKey.period) => 'Period',
+        (LogicalKeyboardKey.exclamation, PhysicalKeyboardKey.digit1) => '1',
+        (LogicalKeyboardKey.at, PhysicalKeyboardKey.digit2) => '2',
+        _ => null,
+      };
+    }
     var fallback = false;
     // Only unknown/non-layout logical identities may use US punctuation positions.
     if (name == null && event.logicalKey.keyId > 0x10ffff) {
@@ -135,7 +148,7 @@ final class InputNormalizer {
           : event is KeyRepeatEvent
           ? InputPhase.repeat
           : InputPhase.down,
-      chord: name == null ? null : ShortcutChord(name, modifiers: modifiers),
+      chord: name == null ? null : ShortcutChord(name, modifiers: mask),
       synthesized: event.synthesized,
       physicalFallback: fallback,
     );
@@ -203,6 +216,7 @@ class InputRouteObserver extends NavigatorObserver {
   Set<Route<Object?>> get presentationRoutes => _ledger.presentationRoutes;
   set onChanged(VoidCallback? callback) => _ledger.onChanged = callback;
   Route<Object?>? get top => routes.lastOrNull;
+  bool get presenting => presentationRoutes.contains(top);
   bool get modal => top is PopupRoute && !presentationRoutes.contains(top);
   void presentation(Route<Object?> route) => presentationRoutes.add(route);
   void _changed() => _ledger.onChanged?.call();
@@ -256,8 +270,12 @@ class AppInputHost<C> extends StatefulWidget {
 class _AppInputHostState<C> extends State<AppInputHost<C>>
     with WidgetsBindingObserver {
   final _normalizer = InputNormalizer();
+  TelevisionScope? _television;
+  bool _movementPending = false;
   final _mousePointers = <int, int>{};
+  final _nativeMousePointers = <int>{};
   bool _lifecycleActive = true;
+  bool _lifecycleVisible = true;
   bool _viewFocused = false;
   int? _viewId;
   final _focusScope = FocusScopeNode(debugLabel: 'Window input');
@@ -279,7 +297,10 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
   }
 
   void _focusChanged() {
-    _cancel();
+    // Traversal moves the primary focus on every step. A held direction
+    // continues in this layer, while activation stays with the original item.
+    widget.dispatcher.cancel(keepWorkspace: true, keepDirections: true);
+    if (_television?.enabled == true) _traceFocusDecision('tv-cancel-focus');
     _scheduleEditingSync();
   }
 
@@ -332,11 +353,14 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
   }
 
   void _cancel() => widget.dispatcher.cancel(keepWorkspace: true);
-  void _routesChanged() =>
-      widget.dispatcher.cancel(keepWorkspace: !widget.routes.modal);
+  void _routesChanged() {
+    widget.dispatcher.cancel(keepWorkspace: !widget.routes.modal);
+    if (_television?.enabled == true) _traceFocusDecision('tv-cancel-route');
+  }
 
-  void _resetInput() {
-    _cancelMouseGestures();
+  void _resetInput({bool preserveNativePointers = false}) {
+    _movementPending = false;
+    _cancelMouseGestures(preserveNativePointers: preserveNativePointers);
     widget.dispatcher.cancel();
     _normalizer.resetKeyboard();
     _normalizer.resetMouse();
@@ -346,28 +370,50 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
     widget.dispatcher.resetDevice(InputDevice.mouse);
   }
 
-  void _cancelMouseGestures({int? device}) {
+  void _cancelMouseGestures({
+    int? device,
+    bool preserveNativePointers = false,
+  }) {
     final pointers = _mousePointers.entries
         .where((entry) => device == null || entry.value == device)
+        .where(
+          (entry) =>
+              !preserveNativePointers ||
+              !_nativeMousePointers.contains(entry.key),
+        )
         .map((entry) => entry.key)
         .toList();
     for (final pointer in pointers) {
-      _mousePointers.remove(pointer);
-      // A native window handoff can lose Up. Clear Flutter's retained tap/drag
-      // recognizers too, before another Down reaches the same control.
-      GestureBinding.instance.cancelPointer(pointer);
+      _cancelMousePointer(pointer);
     }
+  }
+
+  void _cancelMousePointer(int pointer) {
+    _nativeMousePointers.remove(pointer);
+    if (_mousePointers.remove(pointer) == null) return;
+    // A native window handoff can lose Up. Clear Flutter's retained tap/drag
+    // recognizers too, before another Down reaches the same control.
+    GestureBinding.instance.cancelPointer(pointer);
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _lifecycleActive = state == AppLifecycleState.resumed;
+    _lifecycleVisible =
+        state == AppLifecycleState.resumed ||
+        state == AppLifecycleState.inactive;
     _windowActivityChanged();
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final previous = _television;
+    _television = TelevisionScope.maybeOf(context);
+    if (previous != null && previous.enabled != _television?.enabled) {
+      _traceFocusDecision('tv-cancel-layout');
+      _resetInput();
+    }
     final viewId = View.maybeOf(context)?.viewId;
     if (_viewId == viewId) return;
     _viewId = viewId;
@@ -418,7 +464,11 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
 
   void _windowActivityChanged() {
     if (!_active) {
-      _resetInput();
+      if (_television?.enabled == true) _traceFocusDecision('tv-cancel-window');
+      // A native editor can take focus from its Flutter view during Down.
+      // That also makes the Flutter lifecycle inactive. Let the native control
+      // handle focus loss; hiding the app still cancels all retained pointers.
+      _resetInput(preserveNativePointers: _lifecycleVisible);
     }
     // Selecting an IME or switching windows can change the native association
     // while the same Flutter editor retains focus. Reconcile on return too.
@@ -426,15 +476,46 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
     _scheduleEditingSync();
   }
 
-  ShortcutContext _context() {
+  bool _reserveMovement() {
+    if (_movementPending) return false;
+    _movementPending = true;
+    WidgetsBinding.instance.addPostFrameCallback(
+      (_) => _movementPending = false,
+    );
+    WidgetsBinding.instance.ensureVisualUpdate();
+    return true;
+  }
+
+  ShortcutContext _context({TelevisionKey? remote, bool moving = false}) {
     final focus = FocusManager.instance.primaryFocus?.context;
     final editor = focus?.widget is EditableText
         ? focus?.widget as EditableText
         : focus?.findAncestorWidgetOfExactType<EditableText>();
     final scope = focus == null ? null : InputProtection.maybeOf(focus);
+    final television = _television?.enabled == true;
+    final editing =
+        scope?.editing == true ||
+        (editor != null && !editor.readOnly) ||
+        (television &&
+            focus?.findAncestorWidgetOfExactType<NativeInputRegion>() != null);
+    final blocked =
+        television &&
+        (((widget.routes.modal || widget.routes.presenting) &&
+                (focus == null ||
+                    !identical(ModalRoute.of(focus), widget.routes.top))) ||
+            (widget.dispatcher.barriers != 0 &&
+                focus?.findAncestorWidgetOfExactType<InputBarrier<C>>() ==
+                    null));
     return ShortcutContext(
       activeWindow: _active,
-      editing: scope?.editing == true || (editor != null && !editor.readOnly),
+      editing: editing,
+      televisionKey: remote,
+      layerHasFocus: !blocked,
+      movementAvailable:
+          !moving ||
+          editing ||
+          widget.dispatcher.recording != null ||
+          _reserveMovement(),
       reserveActivation:
           scope?.reserveActivation == true ||
           (focus != null &&
@@ -446,6 +527,7 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
                       null ||
                   focus.findAncestorWidgetOfExactType<InkWell>() != null)),
       modal: widget.routes.modal || widget.dispatcher.barriers != 0,
+      presentation: widget.routes.presenting,
       topRoute: widget.routes.top,
     );
   }
@@ -466,23 +548,98 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
     debugPrint('BILISAIL_FOCUS_INPUT $trace');
   }
 
+  static TelevisionKey? _remoteKey(LogicalKeyboardKey key) => switch (key) {
+    LogicalKeyboardKey.arrowLeft ||
+    LogicalKeyboardKey.arrowRight ||
+    LogicalKeyboardKey.arrowUp ||
+    LogicalKeyboardKey.arrowDown => TelevisionKey.direction,
+    LogicalKeyboardKey.enter ||
+    LogicalKeyboardKey.numpadEnter ||
+    LogicalKeyboardKey.select ||
+    LogicalKeyboardKey.gameButtonA => TelevisionKey.activation,
+    _ => null,
+  };
+
   KeyEventResult _key(KeyEvent event) {
-    if (!_active) {
-      _traceFocusDecision('inactive');
-      return KeyEventResult.ignored;
-    }
     final focusedContext = FocusManager.instance.primaryFocus?.context;
     if (focusedContext != null &&
         View.maybeOf(focusedContext)?.viewId != View.maybeOf(context)?.viewId) {
       _traceFocusDecision('primary-view');
       return KeyEventResult.ignored;
     }
+    final television = _television?.enabled == true;
+    final key = _remoteKey(event.logicalKey);
+    if (!_active) {
+      _traceFocusDecision('inactive');
+      return television && key != null && focusedContext != null
+          ? KeyEventResult.handled
+          : KeyEventResult.ignored;
+    }
+    if (television &&
+        const [
+          LogicalKeyboardKey.home,
+          LogicalKeyboardKey.goBack,
+          LogicalKeyboardKey.browserBack,
+          LogicalKeyboardKey.audioVolumeUp,
+          LogicalKeyboardKey.audioVolumeDown,
+          LogicalKeyboardKey.audioVolumeMute,
+          LogicalKeyboardKey.mediaPlayPause,
+          LogicalKeyboardKey.mediaPlay,
+          LogicalKeyboardKey.mediaPause,
+          LogicalKeyboardKey.mediaStop,
+          LogicalKeyboardKey.mediaTrackNext,
+          LogicalKeyboardKey.mediaTrackPrevious,
+          LogicalKeyboardKey.mediaFastForward,
+          LogicalKeyboardKey.mediaRewind,
+        ].contains(event.logicalKey)) {
+      return KeyEventResult.ignored;
+    }
+    final plain = _normalizer.modifiers == 0;
+    if (event is KeyDownEvent &&
+        !event.synthesized &&
+        plain &&
+        widget.dispatcher.recording == null &&
+        widget.dispatcher.barriers == 0 &&
+        !widget.routes.modal &&
+        !widget.routes.presenting &&
+        (focusedContext == null ||
+            FocusManager.instance.primaryFocus is FocusScopeNode) &&
+        key == TelevisionKey.direction &&
+        _television?.offerMode?.call() == true) {
+      return KeyEventResult.handled;
+    }
+    final remote = television && plain ? key : null;
+    final input = _context(
+      remote: remote,
+      moving:
+          remote == TelevisionKey.direction &&
+          !event.synthesized &&
+          event is! KeyUpEvent,
+    );
     final result = widget.dispatcher.dispatch(
       _normalizer.key(event, viewId: View.maybeOf(context)?.viewId),
-      _context(),
+      input,
     );
     _traceFocusDecision('dispatch-${result.reason.name}');
-    return result.claimed ? KeyEventResult.handled : KeyEventResult.ignored;
+    if (remote != null && event is KeyDownEvent && !event.synthesized) {
+      final region = input.editing
+          ? InputRegion.editor
+          : input.modal
+          ? InputRegion.modal
+          : input.presentation || result.scope == CommandScope.playback
+          ? InputRegion.playback
+          : input.reserveActivation
+          ? InputRegion.control
+          : InputRegion.workspace;
+      _television?.diagnostics?.televisionInput(
+        region,
+        result.reason,
+        result.claimed || !input.layerHasFocus,
+      );
+    }
+    return result.claimed || !input.layerHasFocus
+        ? KeyEventResult.handled
+        : KeyEventResult.ignored;
   }
 
   void _pointer(PointerEvent event) {
@@ -492,6 +649,7 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
         _mousePointers[event.pointer] = event.device;
       } else if (event is PointerUpEvent || event is PointerCancelEvent) {
         _mousePointers.remove(event.pointer);
+        _nativeMousePointers.remove(event.pointer);
       } else if (event is PointerRemovedEvent) {
         _cancelMouseGestures(device: event.device);
       }
@@ -529,5 +687,62 @@ class _AppInputHostState<C> extends State<AppInputHost<C>>
         child: widget.child,
       ),
     ),
+  );
+}
+
+/// Lets a native child take view focus without cancelling its mouse click.
+class NativeInputRegion extends StatefulWidget {
+  const NativeInputRegion({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<NativeInputRegion> createState() => _NativeInputRegionState();
+}
+
+class _NativeInputRegionState extends State<NativeInputRegion> {
+  _AppInputHostState<Object?>? _host;
+  final _pointers = <int>{};
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final host = context.findAncestorStateOfType<_AppInputHostState<Object?>>();
+    if (identical(host, _host)) return;
+    _releasePointers();
+    _host = host;
+  }
+
+  void _releasePointers() {
+    for (final pointer in _pointers) {
+      _host?._cancelMousePointer(pointer);
+    }
+    _pointers.clear();
+  }
+
+  @override
+  void deactivate() {
+    _releasePointers();
+    _host = null;
+    super.deactivate();
+  }
+
+  @override
+  void dispose() {
+    _releasePointers();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Listener(
+    onPointerDown: (event) {
+      if (event.kind == PointerDeviceKind.mouse) {
+        _pointers.add(event.pointer);
+        _host?._nativeMousePointers.add(event.pointer);
+      }
+    },
+    onPointerUp: (event) => _pointers.remove(event.pointer),
+    onPointerCancel: (event) => _pointers.remove(event.pointer),
+    child: widget.child,
   );
 }

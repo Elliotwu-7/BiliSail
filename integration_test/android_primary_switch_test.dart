@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
@@ -41,7 +41,7 @@ void main() {
     await bottom('mine');
     await tester.tap(find.byKey(const ValueKey('account-tab-watchLater')));
     await tester.pumpAndSettle(const Duration(milliseconds: 16));
-    await bottom('settings');
+    await bottom('featured');
     await bottom('home');
     final reads = Map.of(fixture.home.reads);
     final feedReads = fixture.feed.reads;
@@ -50,7 +50,7 @@ void main() {
     void collect(List<ui.FrameTiming> frames) => timings.addAll(frames);
     binding.addTimingsCallback(collect);
     for (var round = 0; round < 8; round++) {
-      for (final name in ['dynamic', 'mine', 'settings', 'home']) {
+      for (final name in ['dynamic', 'mine', 'featured', 'home']) {
         timings.clear();
         await bottom(name);
         // FrameTiming arrives in batches; flush outside the animated interval.
@@ -87,7 +87,12 @@ void main() {
       );
     }
     if (const String.fromEnvironment('SWITCH_LABEL') != 'baseline') {
-      expect(fixture.home.reads, reads);
+      expect(fixture.home.reads, {
+        ...reads,
+        'watchLater':
+            reads['watchLater']! +
+            samples.where((sample) => sample['target'] == 'mine').length,
+      });
     }
     expect(fixture.feed.reads, feedReads);
     expect(samples.every((s) => (s['uiUs']! as List).isNotEmpty), isTrue);

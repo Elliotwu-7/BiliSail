@@ -24,22 +24,24 @@ final class ApiPgcDanmakuRepository implements PgcDanmakuRepository {
   int get sessionEpoch => requests.sessionEpoch;
 
   @override
-  Future<void> send(
+  Future<String?> send(
     PgcDanmakuTarget target,
     String text,
     Duration position, {
     required int mode,
     required int color,
+    bool colorful = false,
     required RequestCancellation cancellation,
   }) => requests.run((context) async {
     try {
-      await client.sendDanmaku(
+      return await client.sendDanmaku(
         target.video.value,
         target.cid,
         text,
         position,
         mode: mode,
         color: color,
+        colorful: colorful,
         context: context,
       );
     } on ApiFailure catch (error) {

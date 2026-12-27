@@ -1,3 +1,7 @@
+import 'package:bilisail/shared/ui/settings_group.dart';
+
+import '../support/material_tooltip_finder.dart';
+
 import 'package:bilisail/app/router.dart';
 import 'package:bilisail/app/shell.dart';
 import 'package:bilisail/app/theme.dart';
@@ -6,8 +10,7 @@ import 'package:bilisail/features/settings/application/settings_controller.dart'
 import 'package:bilisail/features/settings/domain/app_settings.dart';
 import 'package:bilisail/features/settings/domain/settings_repository.dart';
 import 'package:bilisail/shared/ui/app_notice.dart';
-import 'package:bilisail/shared/ui/primary_navigation_transition.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
@@ -16,6 +19,142 @@ final _sidebar = find.byKey(const ValueKey('workspace-sidebar-region'));
 final _toggle = find.byKey(const ValueKey('workspace-sidebar-toggle'));
 
 void main() {
+  for (final platform in [
+    TargetPlatform.windows,
+    TargetPlatform.android,
+    TargetPlatform.iOS,
+  ]) {
+    testWidgets(
+      'custom navigation breakpoint switches position and retains content on $platform',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(799, 900);
+        tester.view.display.size = const Size(1200, 900);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.display.resetSize);
+        Future<void> show({
+          int threshold = 800,
+          int sidebarThreshold = 1600,
+          NavigationBarMode mode = NavigationBarMode.automatic,
+          SidebarStyle style = SidebarStyle.automatic,
+        }) => tester.pumpWidget(
+          MaterialApp(
+            theme: BiliTheme.light().copyWith(platform: platform),
+            home: BiliAppShell(
+              location: '/',
+              navigationBarMode: mode,
+              navigationBarBreakpoint: threshold,
+              sidebarExpandedWidth: sidebarThreshold,
+              sidebarStyle: style,
+              child: const SizedBox.expand(
+                key: ValueKey('navigation-threshold-content'),
+              ),
+            ),
+          ),
+        );
+        await show();
+        await tester.pumpAndSettle();
+        final content = tester.element(
+          find.byKey(const ValueKey('navigation-threshold-content')),
+        );
+        final bottom = find.byKey(
+          const ValueKey('workspace-bottom-navigation'),
+        );
+        expect(bottom, findsOneWidget);
+        tester.view.physicalSize = const Size(800, 900);
+        await tester.pumpAndSettle();
+        expect(bottom, findsNothing);
+        expect(tester.getSize(_sidebar).width, 76);
+        await show(sidebarThreshold: 1200);
+        tester.view.physicalSize = const Size(1199, 900);
+        await tester.pumpAndSettle();
+        expect(tester.getSize(_sidebar).width, 76);
+        tester.view.physicalSize = const Size(1200, 900);
+        await tester.pumpAndSettle();
+        expect(tester.getSize(_sidebar).width, 164);
+        tester.view.physicalSize = const Size(800, 900);
+        await show(threshold: 1000);
+        await tester.pumpAndSettle();
+        expect(bottom, findsOneWidget);
+        await show(threshold: 1000, mode: NavigationBarMode.sidebar);
+        await tester.pumpAndSettle();
+        expect(bottom, findsNothing);
+        expect(tester.getSize(_sidebar).width, 76);
+        await show(mode: NavigationBarMode.bottom);
+        await tester.pumpAndSettle();
+        expect(bottom, findsOneWidget);
+        await show(style: SidebarStyle.expanded);
+        await tester.pumpAndSettle();
+        expect(bottom, findsNothing);
+        expect(tester.getSize(_sidebar).width, 164);
+        await show(threshold: 600);
+        await tester.pumpAndSettle();
+        expect(tester.getSize(_sidebar).width, 76);
+        expect(_toggle, findsOneWidget);
+        await tester.tap(_toggle);
+        await tester.pumpAndSettle();
+        tester.view.physicalSize = const Size(800, 700);
+        await tester.pumpAndSettle();
+        expect(tester.getSize(_sidebar).width, 0);
+        expect(_toggle, findsOneWidget);
+        await tester.tap(_toggle);
+        await tester.pumpAndSettle();
+        final toolbar = find.byKey(
+          const ValueKey('workspace-integrated-header'),
+        );
+        final body = find.byKey(const ValueKey('workspace-body'));
+        final mobile = platform != TargetPlatform.windows;
+        expect(tester.getSize(_sidebar).width, 76);
+        expect(_toggle.hitTestable(), findsOneWidget);
+        expect(tester.getSize(toolbar).height, mobile ? 52 : 44);
+        expect(
+          find.byKey(const ValueKey('workspace-sidebar-toolbar')),
+          findsNothing,
+        );
+        expect(tester.getTopLeft(body).dy, tester.getSize(toolbar).height);
+        expect(
+          tester.element(
+            find.byKey(const ValueKey('navigation-threshold-content')),
+          ),
+          same(content),
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  for (final platform in [TargetPlatform.android, TargetPlatform.iOS]) {
+    testWidgets(
+      'phone protection remains active with a lower custom navigation breakpoint on $platform',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(844, 390);
+        tester.view.display.size = const Size(844, 390);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.display.resetSize);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: BiliTheme.light().copyWith(platform: platform),
+            home: const BiliAppShell(
+              location: '/',
+              navigationBarBreakpoint: 320,
+              child: SizedBox(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('workspace-bottom-navigation')),
+          findsOneWidget,
+        );
+        expect(tester.getSize(_sidebar).width, 0);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
   testWidgets(
     'back animation and playback return follow navigation layout and safe area',
     (tester) async {
@@ -24,6 +163,7 @@ void main() {
       addTearDown(tester.view.resetPhysicalSize);
       final mode = ValueNotifier(NavigationBarMode.automatic);
       addTearDown(mode.dispose);
+      var navigationBreakpoint = 600;
       final router = GoRouter(
         routes: [
           ShellRoute(
@@ -33,6 +173,7 @@ void main() {
                 location: state.uri.toString(),
                 navigationMode: WorkspaceNavigationMode.dualTabs,
                 navigationBarMode: value,
+                navigationBarBreakpoint: navigationBreakpoint,
                 pageBuilder: (_, tab) => Text('page ${tab.location.path}'),
                 child: child,
               ),
@@ -62,18 +203,25 @@ void main() {
       await tester.pumpAndSettle();
       router.go('/history');
       await tester.pumpAndSettle();
-      for (final (width, inset) in [
-        (390.0, 0.0),
-        (1280.0, 0.0),
-        (620.0, 20.0),
+      for (final (width, inset, breakpoint) in [
+        (390.0, 0.0, 600),
+        (1280.0, 0.0, 600),
+        (620.0, 20.0, 600),
+        (799.0, 0.0, 800),
+        (800.0, 0.0, 800),
+        (820.0, 20.0, 800),
       ]) {
         padding = inset;
+        navigationBreakpoint = breakpoint;
         tester.view.physicalSize = Size(width, 900);
         for (final value in NavigationBarMode.values) {
           mode.value = value;
           await tester.pumpAndSettle();
           final bottom =
-              value == NavigationBarMode.bottom || width - inset * 2 < 600;
+              value == NavigationBarMode.bottom ||
+              width - inset * 2 < 600 ||
+              (value == NavigationBarMode.automatic &&
+                  width - inset * 2 < breakpoint);
           expect(
             tester
                 .widget<PredictiveBackRegion>(find.byType(PredictiveBackRegion))
@@ -81,11 +229,11 @@ void main() {
             bottom,
           );
           expect(
-            find.byTooltip('返回播放'),
+            findMaterialTooltip('返回播放'),
             bottom ? findsOneWidget : findsNothing,
           );
           expect(
-            find.byTooltip('回到播放页'),
+            findMaterialTooltip('回到播放页'),
             bottom ? findsNothing : findsOneWidget,
           );
           expect(tester.takeException(), isNull);
@@ -151,12 +299,8 @@ void main() {
               bottom ? findsOneWidget : findsNothing,
             );
             expect(
-              tester
-                  .widget<PrimaryNavigationTransition>(
-                    find.byType(PrimaryNavigationTransition),
-                  )
-                  .enabled,
-              bottom,
+              find.byKey(const ValueKey('workspace-primary-content')),
+              findsOneWidget,
             );
             expect(_toggle, bottom ? findsNothing : findsOneWidget);
             expect(tester.element(draft), same(original));
@@ -213,7 +357,7 @@ void main() {
           final repository = _SettingsRepository(workspaceMode)
             ..failSave = failSave;
           final router = createBiliRouter(
-            initialLocation: '/settings',
+            initialLocation: '/settings?section=layout',
             playerBuilder: (_, detail, part) => const SizedBox(),
           );
           addTearDown(router.dispose);
@@ -236,7 +380,16 @@ void main() {
             ('侧边栏', NavigationBarMode.sidebar),
             ('自动', NavigationBarMode.automatic),
           ]) {
-            final choice = find.widgetWithText(ChoiceChip, label);
+            final group = find
+                .ancestor(
+                  of: find.text('导航栏模式'),
+                  matching: find.byType(SettingControlRow),
+                )
+                .first;
+            final choice = find.descendant(
+              of: group,
+              matching: find.widgetWithText(ChoiceChip, label),
+            );
             await tester.ensureVisible(choice);
             await tester.pumpAndSettle();
             await tester.tap(choice);

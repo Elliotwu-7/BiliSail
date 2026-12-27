@@ -17,7 +17,8 @@ class AndroidMuxBuildTests(unittest.TestCase):
     def test_android_cross_compile_targets(self):
         for target, arch, triple in [
             ("android-arm64", "aarch64", "aarch64-linux-android24"),
-            ("android-x86_64", "x86_64", "x86_64-linux-android24"),
+            ("android-armv7", "arm", "armv7a-linux-androideabi24"),
+            ("android-x64", "x86_64", "x86_64-linux-android24"),
         ]:
             with self.subTest(target=target), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "repo with spaces"
@@ -62,7 +63,7 @@ pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_text('fixture binary')
                 link_args = Path(tmp) / "link.json"
                 env = dict(os.environ, ANDROID_NDK_HOME=str(ndk),
                            MUX_CONFIG_ARGS=str(config_args), MUX_LINK_ARGS=str(link_args))
-                subprocess.run(["bash", str(build), target], env=env,
+                subprocess.run(["bash", str(build), target, "build", triple, arch], env=env,
                                check=True, capture_output=True, text=True)
                 config = json.loads(config_args.read_text())
                 link = json.loads(link_args.read_text())

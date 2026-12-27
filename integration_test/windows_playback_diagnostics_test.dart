@@ -2,7 +2,7 @@ import 'dart:io';
 
 import 'package:bilisail/core/logging/playback_diagnostic_log.dart';
 import 'package:bili_player/bili_player.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
@@ -57,6 +57,8 @@ void main() {
         events.any((event) => event.kind == PlayerDiagnosticKind.failed),
         isTrue,
       );
+      expect(events.every((event) => event.playerId != null), isTrue);
+      expect(events.map((event) => event.playerId).toSet(), hasLength(1));
       await log.flush();
       final files = await directory
           .list()

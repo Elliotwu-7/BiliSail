@@ -1,10 +1,15 @@
+import '../support/material_tooltip_finder.dart';
+
 import 'dart:async';
 import 'dart:io';
 
 import 'package:bilisail/app/workspace_playback_window.dart';
+import 'package:bilisail/core/input/shortcut_dispatcher.dart';
 import 'package:bilisail/core/platform/window_service.dart';
+import 'package:bilisail/domain/responsive_layout_settings.dart';
+import 'package:bilisail/shared/ui/responsive_layout_scope.dart';
 import 'package:bilisail/features/settings/domain/shortcut_settings.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -12,6 +17,63 @@ import '../support/native_window_events.dart';
 import '../support/window_service_fake.dart';
 
 void main() {
+  testWidgets('detached macOS playback dispatches the shared boss key', (
+    tester,
+  ) async {
+    var hides = 0;
+    await tester.pumpWidget(
+      WorkspacePlaybackWindow(
+        theme: ThemeData(),
+        shortcuts: const ShortcutSettings.defaults(
+          useAppleDefaults: true,
+          desktopShortcuts: true,
+        ).withActionEnabled(ShortcutAction.bossKey, true),
+        onBack: () {},
+        onClose: () {},
+        onActivateBrowser: () {},
+        onBossKey: () async {
+          hides++;
+          return CommandOutcome.completed;
+        },
+        child: const SizedBox.expand(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyQ);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+    expect(hides, 1);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+  testWidgets('detached playback navigator receives updated layout settings', (
+    tester,
+  ) async {
+    Widget build(int threshold) => WorkspacePlaybackWindow(
+      shortcuts: const ShortcutSettings.defaults(),
+      theme: ThemeData(),
+      responsiveLayout: ResponsiveLayoutSettings(
+        playbackSideBySideWidth: threshold,
+      ),
+      onBack: () {},
+      onClose: () {},
+      onActivateBrowser: () {},
+      child: Builder(
+        builder: (context) => Text(
+          'threshold ${ResponsiveLayoutScope.of(context).playbackSideBySideWidth}',
+        ),
+      ),
+    );
+    await tester.pumpWidget(build(900));
+    await tester.pumpAndSettle();
+    expect(find.text('threshold 900'), findsOneWidget);
+    await tester.pumpWidget(build(1200));
+    await tester.pumpAndSettle();
+    expect(find.text('threshold 1200'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Apple playback window uses configured tab shortcuts', (
     tester,
   ) async {
@@ -199,9 +261,9 @@ void main() {
               .height,
           44,
         );
-        await tester.tap(find.byTooltip('返回上一视频'));
+        await tester.tap(findMaterialTooltip('返回上一视频'));
         expect(backs, 3);
-        await tester.tap(find.byTooltip('回到主页'));
+        await tester.tap(findMaterialTooltip('回到主页'));
         expect(homes, 2);
       }
       await tester.pumpWidget(const SizedBox());

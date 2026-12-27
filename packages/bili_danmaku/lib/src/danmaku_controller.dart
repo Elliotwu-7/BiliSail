@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 
 import 'danmaku_text_style.dart';
+import 'danmaku_layers.dart';
 
 enum DanmakuMode { scroll, top, bottom }
 
@@ -14,6 +15,7 @@ final class DanmakuEvent {
     this.mode = DanmakuMode.scroll,
     this.color = const Color(0xFFFFFFFF),
     this.fontSize = 24,
+    this.isColorful = false,
   });
 
   final String id;
@@ -22,6 +24,7 @@ final class DanmakuEvent {
   final DanmakuMode mode;
   final Color color;
   final double fontSize;
+  final bool isColorful;
 }
 
 @immutable
@@ -47,10 +50,11 @@ final class _Active {
 
 /// Schedules by confirmed media time and animates by unscaled elapsed time.
 /// [monotonicNow] must not move backwards (e.g. Stopwatch.elapsed).
-final class DanmakuController extends ChangeNotifier {
+final class DanmakuController extends ChangeNotifier
+    implements LayeredDanmakuController {
   DanmakuController({
     required Duration Function() monotonicNow,
-    this.maxPending = 500,
+    this.maxPending,
     this.maxVisible = 120,
     this.maxTextLayouts = 256,
     this.maxAdmissionsPerFrame = 32,
@@ -58,10 +62,15 @@ final class DanmakuController extends ChangeNotifier {
     this.scrollDuration = const Duration(seconds: 8),
     this.fixedDuration = const Duration(seconds: 4),
   }) : assert(maxAdmissionsPerFrame > 0),
+       assert(maxVisible > 0),
+       assert(maxPending == null || maxPending >= 0),
        _now = monotonicNow;
 
   final Duration Function() _now;
-  final int maxPending;
+
+  /// Optional capacity for callers with an explicit count budget. The player
+  /// supplies a bounded time range instead, regardless of comment density.
+  final int? maxPending;
   final int maxVisible;
   final int maxTextLayouts;
 
@@ -79,7 +88,10 @@ final class DanmakuController extends ChangeNotifier {
   Duration get _displayPosition => position - _offset;
   double get _top => _topInset.clamp(0, _height - _bottomInset);
   double get _availableHeight => (_height - _bottomInset - _top) * _area;
-  int get _laneCount => (_availableHeight / _laneHeight).floor().clamp(0, 24);
+  // Rows follow the configured area. No more than maxVisible rows can be
+  // occupied, so the visible-item budget also bounds collision-index storage.
+  int get _laneCount =>
+      (_availableHeight / _laneHeight).floor().clamp(0, maxVisible);
   Duration get _scrollLifetime =>
       Duration(microseconds: (scrollDuration.inMicroseconds / _speed).round());
 
@@ -136,9 +148,13 @@ final class DanmakuController extends ChangeNotifier {
   int _visualRevision = 0;
 
   /// Changes to visible content or layout, separate from clock confirmations.
+  @override
   int get visualRevision => _visualRevision;
-  List<DanmakuEvent> _events = const [];
+  List<DanmakuEvent> _events = [];
+  Map<String, DanmakuEvent> _byId = {};
   int _next = 0;
+  int _sampleEnd = 0;
+  int _samplesLeft = 0;
   Duration _anchorPosition = Duration.zero;
   Duration _anchorTime = Duration.zero;
   Duration _anchorAnimation = Duration.zero;
@@ -154,7 +170,10 @@ final class DanmakuController extends ChangeNotifier {
   int dropped = 0;
 
   Duration get position => _estimate(_now());
+  double get playbackRate => _rate;
   int get pendingCount => _events.length - _next;
+  @visibleForTesting
+  int get retainedEventCount => _events.length;
   int get visibleCount => _active.length;
   int get textLayoutCount => _layouts.length;
   int get textLayoutBuildCount => _layouts.buildCount;
@@ -169,14 +188,21 @@ final class DanmakuController extends ChangeNotifier {
 
   /// Media history needed to rebuild after seeking or refresh visible items.
   Duration get requiredHistory {
-    final lifetime = _scrollLifetime > fixedDuration
-        ? _scrollLifetime
-        : fixedDuration;
+    final scroll = _scrollLifetime;
+    final lifetime = scroll > fixedDuration ? scroll : fixedDuration;
     var history = Duration(
       microseconds: (lifetime.inMicroseconds * _rate).ceil(),
     );
-    final at = _displayPosition;
+    final now = _now();
+    final at = _estimate(now) - _offset;
+    final animation = _animationAt(now);
     for (final item in _active) {
+      // A zero-sized or detached surface may receive clock confirmations
+      // without a paint frame to evict expired items.
+      final duration = item.event.mode == DanmakuMode.scroll
+          ? scroll
+          : fixedDuration;
+      if (animation - item.start >= duration) continue;
       final age = at - item.event.at;
       if (age > history) history = age;
     }
@@ -192,6 +218,7 @@ final class DanmakuController extends ChangeNotifier {
       now - _anchorTime < maxInterpolation;
 
   /// Finish bounded admission after a paused seek without advancing either clock.
+  @override
   bool get needsFrame => _needsFrameAt(_now());
 
   bool _needsFrameAt(Duration now) {
@@ -214,6 +241,7 @@ final class DanmakuController extends ChangeNotifier {
 
   /// Wake at the next arrival or fixed-text expiry between confirmed samples.
   /// Never extrapolate beyond the existing bounded interpolation window.
+  @override
   Duration? get nextFrameDelay {
     final now = _now();
     if (!_isAnimatingAt(now) ||
@@ -259,6 +287,7 @@ final class DanmakuController extends ChangeNotifier {
 
   Duration _animationAt(Duration now) => _anchorAnimation + _elapsed(now);
 
+  @override
   void setViewport({
     required double width,
     required double height,
@@ -287,22 +316,22 @@ final class DanmakuController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Holds only a bounded, sorted window supplied by the application layer.
+  bool _valid(DanmakuEvent event) =>
+      event.at >= Duration.zero &&
+      event.text.isNotEmpty &&
+      event.text.length <= 300 &&
+      event.fontSize.isFinite &&
+      event.fontSize > 0;
+
+  /// Reconcile an authoritative time window, including still-visible history.
   /// Set [sorted] only when the input is already in ascending media-time order.
   void replaceEvents(Iterable<DanmakuEvent> events, {bool sorted = false}) {
-    final previous = {for (final event in _events) event.id: event};
-    final ids = <String>{};
-    final ordered = events
-        .where(
-          (e) =>
-              e.at >= Duration.zero &&
-              e.text.isNotEmpty &&
-              e.text.length <= 300 &&
-              e.fontSize.isFinite &&
-              e.fontSize > 0 &&
-              ids.add(e.id),
-        )
-        .toList();
+    final previous = _byId;
+    final supplied = <String, DanmakuEvent>{};
+    for (final event in events) {
+      if (_valid(event)) supplied.putIfAbsent(event.id, () => event);
+    }
+    final ordered = supplied.values.toList();
     if (!sorted) ordered.sort((a, b) => a.at.compareTo(b.at));
     assert(
       !sorted ||
@@ -310,24 +339,27 @@ final class DanmakuController extends ChangeNotifier {
               .every((i) => ordered[i].at <= ordered[i + 1].at),
       'sorted events must be in media-time order',
     );
-    // Queue capacity limits future admission, not the lifetime of items that
-    // already have a lane. Still honor authoritative filtering/content changes.
-    final supplied = {for (final event in ordered) event.id: event};
-    if (ordered.length > maxPending) {
-      final pivot = _lowerBound(ordered, _displayPosition);
-      final from = (pivot - maxPending ~/ 4).clamp(
-        0,
-        ordered.length - maxPending,
-      );
-      _events = List.unmodifiable(ordered.sublist(from, from + maxPending));
-      dropped += ordered.length - maxPending;
-    } else {
-      _events = List.unmodifiable(ordered);
+    // The cursor records all processed IDs, including skipped bursts. Only
+    // materialize them when reconciling a replacement, never on a paint frame.
+    if (ordered.isNotEmpty) {
+      for (var i = 0; i < _next; i++) {
+        _consumedIds.add(_events[i].id);
+      }
     }
-    final available = {for (final event in _events) event.id: event};
+    final capacity = maxPending;
+    if (capacity != null && ordered.length > capacity) {
+      final pivot = _lowerBound(ordered, _displayPosition);
+      final from = (pivot - capacity ~/ 4).clamp(0, ordered.length - capacity);
+      _events = ordered.sublist(from, from + capacity);
+      _byId = {for (final event in _events) event.id: event};
+      dropped += ordered.length - capacity;
+    } else {
+      _events = ordered;
+      _byId = supplied;
+    }
     _consumedIds.removeWhere((id) {
       final oldEvent = previous[id];
-      final nextEvent = available[id];
+      final nextEvent = _byId[id];
       return oldEvent == null ||
           nextEvent == null ||
           !_sameEvent(oldEvent, nextEvent);
@@ -336,11 +368,52 @@ final class DanmakuController extends ChangeNotifier {
       final next = supplied[item.event.id];
       return next == null || !_sameEvent(item.event, next);
     });
+    if (ordered.isEmpty) {
+      // A new surface can paint before its first ticker frame. Clearing the
+      // event window must also discard both layers prepared for the old clip.
+      paintLayers.clear();
+    }
     // Active IDs may sit outside the trimmed queue. Keep them consumed until
     // they expire so a later refresh cannot admit a second copy.
     _consumedIds.addAll(_active.map((item) => item.event.id));
     _rewindTo(_displayPosition);
     notifyListeners();
+  }
+
+  /// Extend the sorted timeline without re-admitting history or changing lanes.
+  /// The caller advances [retainFrom] even for slices containing no events.
+  void appendEvents(
+    Iterable<DanmakuEvent> events, {
+    required Duration retainFrom,
+  }) {
+    final cut = _lowerBound(_events, retainFrom);
+    if (cut > 0) {
+      for (var i = 0; i < cut; i++) {
+        final id = _events[i].id;
+        _byId.remove(id);
+        _consumedIds.remove(id);
+      }
+      _events.removeRange(0, cut);
+      if (cut > _next) _samplesLeft = 0;
+      if (_samplesLeft > 0) _sampleEnd -= cut;
+      _next = (_next - cut).clamp(0, _events.length);
+    }
+    final capacity = maxPending;
+    var added = false;
+    for (final event in events) {
+      if (!_valid(event) || _byId.containsKey(event.id)) continue;
+      if (_events.isNotEmpty && event.at < _events.last.at) {
+        throw ArgumentError('Appended events must be in media-time order');
+      }
+      if (capacity != null && pendingCount >= capacity) {
+        dropped++;
+        continue;
+      }
+      _byId[event.id] = event;
+      _events.add(event);
+      added = true;
+    }
+    if (added) notifyListeners();
   }
 
   /// Release rebuildable pixels while retaining bounded text layout and media
@@ -353,12 +426,13 @@ final class DanmakuController extends ChangeNotifier {
   bool _sameEvent(DanmakuEvent a, DanmakuEvent b) =>
       a.text == b.text &&
       a.color == b.color &&
+      a.isColorful == b.isColorful &&
       a.fontSize == b.fontSize &&
       a.at == b.at &&
       a.mode == b.mode;
 
-  /// Pass the latest confirmed player position when phase or rate changes.
-  void sync({
+  /// Returns true if a clock discontinuity requires a new event window.
+  bool sync({
     required Duration confirmedPosition,
     required bool playing,
     required bool buffering,
@@ -386,8 +460,9 @@ final class DanmakuController extends ChangeNotifier {
     _buffering = buffering;
     _seeking = seeking;
     _rate = rate.isFinite && rate > 0 ? rate : 1;
-    if ((_anchorPosition - previousPosition).abs() >
-        const Duration(seconds: 2)) {
+    final discontinuity =
+        (_anchorPosition - previousPosition).abs() > const Duration(seconds: 2);
+    if (discontinuity) {
       _active.clear();
       _visualRevision++;
       _rasterProtectionDirty = true;
@@ -395,6 +470,7 @@ final class DanmakuController extends ChangeNotifier {
       _rewindTo(_anchorPosition - _offset);
     }
     notifyListeners();
+    return discontinuity;
   }
 
   /// Call only after the player confirms the new position.
@@ -416,10 +492,14 @@ final class DanmakuController extends ChangeNotifier {
 
   void _rewindTo(Duration position) {
     final earliest = position - requiredHistory;
+    _samplesLeft = 0;
     _next = _lowerBound(
       _events,
       earliest < Duration.zero ? Duration.zero : earliest,
     );
+    while (_next < _events.length && _consumedIds.contains(_events[_next].id)) {
+      _next++;
+    }
   }
 
   int _lowerBound(List<DanmakuEvent> events, Duration target) {
@@ -436,8 +516,12 @@ final class DanmakuController extends ChangeNotifier {
     return low;
   }
 
-  TextPainter _layout(DanmakuEvent event) =>
-      _layouts.layout(event.text, event.color, event.fontSize);
+  TextPainter _layout(DanmakuEvent event) => _layouts.layout(
+    event.text,
+    event.color,
+    event.fontSize,
+    isColorful: event.isColorful,
+  );
 
   void paintText(
     DanmakuEvent event,
@@ -451,7 +535,32 @@ final class DanmakuController extends ChangeNotifier {
     canvas,
     offset,
     pixelRatio: pixelRatio,
+    isColorful: event.isColorful,
   );
+
+  @override
+  late final paintLayers = DanmakuPaintLayers(_layouts);
+
+  /// Prepares both paint layers in one bounded admission pass.
+  @override
+  void preparePaintLayers() {
+    paintLayers.beginFrame();
+    try {
+      _visitFrame((event, x, y) {
+        paintLayers.add(
+          scrolling: event.mode == DanmakuMode.scroll,
+          text: event.text,
+          color: event.color,
+          fontSize: event.fontSize,
+          isColorful: event.isColorful,
+          x: x,
+          y: y,
+        );
+      });
+    } finally {
+      paintLayers.endFrame();
+    }
+  }
 
   void _clearLayouts() => _layouts.clear();
 
@@ -506,7 +615,12 @@ final class DanmakuController extends ChangeNotifier {
     if (_rasterProtectionDirty) {
       _layouts.protectRasters(
         _active.map(
-          (item) => (item.event.text, item.event.color, item.event.fontSize),
+          (item) => (
+            item.event.text,
+            item.event.color,
+            item.event.fontSize,
+            item.event.isColorful,
+          ),
         ),
       );
       _rasterProtectionDirty = false;
@@ -517,7 +631,7 @@ final class DanmakuController extends ChangeNotifier {
     for (final item in _active) {
       final ageMicros = atMicros - item.start.inMicroseconds;
       final x = item.event.mode == DanmakuMode.scroll
-          ? _width - (_width + item.width) * (ageMicros / scrollMicros)
+          ? _scrollX(item.width, ageMicros, scrollMicros)
           : (_width - item.width) / 2;
       final y = item.event.mode == DanmakuMode.bottom
           ? bottom - (item.lane + 1) * _laneHeight
@@ -527,14 +641,39 @@ final class DanmakuController extends ChangeNotifier {
   }
 
   void _admit(Duration mediaAt, Duration at) {
+    // Thin only an already-due backlog. Spread a screenful of candidates over
+    // the entire overdue range so a large seek or burst cannot starve later
+    // timestamps. Keep the same sample across bounded preparation frames.
+    if (_samplesLeft > 0 && _events[_sampleEnd - 1].at > mediaAt) {
+      // A small backwards clock correction can make a sample future again.
+      _samplesLeft = 0;
+    }
+    if (_samplesLeft == 0 &&
+        _next + maxVisible < _events.length &&
+        _events[_next + maxVisible].at <= mediaAt) {
+      _sampleEnd = _lowerBound(
+        _events,
+        mediaAt + const Duration(microseconds: 1),
+      );
+      _samplesLeft = maxVisible;
+    }
     final prepared = <(DanmakuEvent, Duration, double, double)>[];
     final texts = _mergeDuplicates
         ? {for (final item in _active) (item.event.mode, item.event.text)}
         : <(DanmakuMode, String)>{};
-    while (_next < _events.length && _events[_next].at <= mediaAt) {
+    // A subsequent burst may have become due during this sample. Give it its
+    // own budget on the next frame, even when the screen is already full.
+    final end = _samplesLeft > 0 ? _sampleEnd : _events.length;
+    while (_next < end && _events[_next].at <= mediaAt) {
       if (prepared.length >= maxAdmissionsPerFrame) break;
+      if (_samplesLeft > 0) {
+        final skip = (_sampleEnd - _next) ~/ _samplesLeft - 1;
+        _next += skip;
+        dropped += skip;
+        _samplesLeft--;
+      }
       final event = _events[_next++];
-      if (!_consumedIds.add(event.id)) continue;
+      if (_consumedIds.contains(event.id)) continue;
       if (_active.length >= (_maxOnScreen == 0 ? maxVisible : _maxOnScreen)) {
         dropped++;
         continue;
@@ -592,7 +731,10 @@ final class DanmakuController extends ChangeNotifier {
         dropped++;
         continue;
       }
-      final lane = _findLane(event, width, at, lanes[event.mode.index]);
+      final modeLanes = lanes[event.mode.index];
+      final lane = event.mode == DanmakuMode.scroll
+          ? _findScrollLane(width, start, at, modeLanes)
+          : modeLanes.indexWhere((items) => items.isEmpty);
       if (lane < 0) {
         dropped++;
         continue;
@@ -601,42 +743,44 @@ final class DanmakuController extends ChangeNotifier {
       _active.add(item);
       _visualRevision++;
       _rasterProtectionDirty = true;
-      lanes[event.mode.index][lane].add(item);
+      modeLanes[lane].add(item);
     }
   }
 
-  int _findLane(
-    DanmakuEvent event,
+  double _scrollX(double textWidth, int ageMicros, int lifetimeMicros) =>
+      _width - (_width + textWidth) * (ageMicros / lifetimeMicros);
+
+  int _findScrollLane(
     double textWidth,
+    Duration start,
     Duration at,
     List<List<_Active>> lanes,
   ) {
+    const gap = 8.0;
+    final lifetime = _scrollLifetime.inMicroseconds;
+    final age = at.inMicroseconds - start.inMicroseconds;
+    final x = _scrollX(textWidth, age, lifetime);
     for (var lane = 0; lane < lanes.length; lane++) {
       var free = true;
       for (final prior in lanes[lane]) {
-        if (event.mode != DanmakuMode.scroll) {
+        // Seek history is already in motion. A late segment can even put the
+        // new comment ahead of one already on screen.
+        final priorAge = at.inMicroseconds - prior.start.inMicroseconds;
+        final priorX = _scrollX(prior.width, priorAge, lifetime);
+        final priorLeads = priorAge >= age;
+        final frontTail = priorLeads ? priorX + prior.width : x + textWidth;
+        final backHead = priorLeads ? x : priorX;
+        if (backHead < frontTail + gap) {
           free = false;
           break;
         }
-        final oldSpeed =
-            (_width + prior.width) / _scrollLifetime.inMicroseconds;
-        final newSpeed = (_width + textWidth) / _scrollLifetime.inMicroseconds;
-        final elapsed = (at - prior.start).inMicroseconds;
-        final oldTailNow = _width - oldSpeed * elapsed + prior.width;
-        if (oldTailNow + 8 > _width) {
+        // The gap is linear until the leader's tail reaches x=0. At that
+        // instant the follower still has the age difference left to travel.
+        final backWidth = priorLeads ? textWidth : prior.width;
+        final backAgeAtExit = lifetime - (priorAge - age).abs();
+        if (_scrollX(backWidth, backAgeAtExit, lifetime) < gap) {
           free = false;
           break;
-        }
-        if (newSpeed > oldSpeed) {
-          final remaining = ((_scrollLifetime.inMicroseconds - elapsed).clamp(
-            0,
-            _scrollLifetime.inMicroseconds,
-          ));
-          if (_width - newSpeed * remaining <
-              oldTailNow - oldSpeed * remaining + 8) {
-            free = false;
-            break;
-          }
         }
       }
       if (free) return lane;
@@ -646,6 +790,7 @@ final class DanmakuController extends ChangeNotifier {
 
   @override
   void dispose() {
+    paintLayers.clear();
     _clearLayouts();
     super.dispose();
   }

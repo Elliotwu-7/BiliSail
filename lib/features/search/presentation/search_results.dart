@@ -1,18 +1,21 @@
-import 'package:flutter/material.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:go_router/go_router.dart';
+import 'package:material_ui/material_ui.dart';
 
-import '../../../core/platform/external_links.dart';
-import '../../../domain/user.dart';
-import '../../../shared/ui/app_cover_image.dart';
+import '../../../core/presentation/television_grid_focus.dart';
+import '../../../core/presentation/television_scope.dart';
+import '../../../shared/ui/paged_scroll_viewport.dart';
+import '../../../shared/ui/television_browse_card.dart';
+import '../../../shared/ui/catalog_card_cover.dart';
+import '../../../shared/ui/live_room_tile.dart';
+import '../../../shared/ui/responsive_card_grid.dart';
 import '../../../shared/ui/bili_badges.dart';
 import '../../../shared/ui/network_avatar.dart';
 import '../../../shared/ui/video_card.dart';
 import '../../../shared/ui/video_grid.dart';
 import '../../../shared/ui/highlighted_text.dart';
+import '../../../shared/ui/workspace_link.dart';
 import '../domain/search_result.dart';
 
-final class SearchResults extends ConsumerWidget {
+final class SearchResults extends StatelessWidget {
   const SearchResults({
     super.key,
     required this.items,
@@ -26,7 +29,7 @@ final class SearchResults extends ConsumerWidget {
   final ValueChanged<SearchCategory> onCategory;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  Widget build(BuildContext context) {
     // Partition models once per result update; card creation stays in builders.
     final users = items.whereType<SearchUserEntry>().toList(growable: false);
     final videos = items.whereType<SearchVideoEntry>().toList(growable: false);
@@ -37,7 +40,29 @@ final class SearchResults extends ConsumerWidget {
     );
     return SliverMainAxisGroup(
       slivers: [
-        if (users.isNotEmpty)
+        if (users.isNotEmpty && TelevisionScope.active(context)) ...[
+          _SliverResultGrid(
+            items: users,
+            itemBuilder: (context, user) => TelevisionBrowseCard(
+              identity: user.key,
+              label: user.name,
+              onOpen: () => context.openWorkspaceLink('/user/${user.id.value}'),
+              child: _UserCard(user: user, query: query, featured: false),
+            ),
+          ),
+          if (category == SearchCategory.all)
+            for (final user in users)
+              if (user.videos.isNotEmpty)
+                SliverVideoGrid(
+                  key: ValueKey(user.key),
+                  items: user.videos,
+                  highlightQuery: query,
+                  onOpen: (id) =>
+                      context.openWorkspaceLink('/video/${id.value}'),
+                  onOpenUser: (id) =>
+                      context.openWorkspaceLink('/user/${id.value}'),
+                ),
+        ] else if (users.isNotEmpty)
           SliverList.builder(
             itemCount: users.length,
             itemBuilder: (context, index) => Padding(
@@ -55,7 +80,6 @@ final class SearchResults extends ConsumerWidget {
             if (category == SearchCategory.all)
               SliverToBoxAdapter(child: _section(context, type)),
             _SliverResultGrid(
-              minWidth: 440,
               items: media
                   .where((item) => item.category == type)
                   .toList(growable: false),
@@ -67,9 +91,29 @@ final class SearchResults extends ConsumerWidget {
         if (lives.isNotEmpty) ...[
           if (category == SearchCategory.all)
             SliverToBoxAdapter(child: _section(context, SearchCategory.live)),
-          _SliverResultGrid(
-            items: lives,
-            itemBuilder: (context, item) => _LiveCard(item: item, query: query),
+          SliverResponsiveCardGrid(
+            itemCount: lives.length,
+            identityAt: (i) => lives[i].key,
+            itemBuilder: (context, index) {
+              final item = lives[index];
+              final author = item.authorId;
+              return LiveRoomTile(
+                key: ValueKey(item.key),
+                roomId: item.id,
+                title: item.title,
+                author: item.author,
+                coverUrl: item.coverUrl,
+                popularity: item.online?.toString() ?? '',
+                area: item.area,
+                isLive: item.isLive,
+                highlightQuery: query,
+                onOpen: () =>
+                    context.openWorkspaceLink('/live/${item.id.value}'),
+                onOpenAuthor: author == null
+                    ? null
+                    : () => context.openWorkspaceLink('/user/${author.value}'),
+              );
+            },
           ),
           const SliverToBoxAdapter(child: SizedBox(height: 28)),
         ],
@@ -78,18 +122,16 @@ final class SearchResults extends ConsumerWidget {
             SliverToBoxAdapter(
               child: _section(context, SearchCategory.article),
             ),
-          SliverList.builder(
-            itemCount: articles.length,
-            itemBuilder: (context, index) => Padding(
-              key: ValueKey(articles[index].key),
-              padding: const EdgeInsets.only(bottom: 18),
-              child: _ArticleCard(
-                item: articles[index],
-                query: query,
-                onOpen: () => _openArticle(context, ref, articles[index]),
-              ),
+          _SliverResultGrid(
+            items: articles,
+            itemBuilder: (context, item) => _ArticleCard(
+              item: item,
+              query: query,
+              onOpen: () =>
+                  context.openWorkspaceLink(item.readAddress.location),
             ),
           ),
+          const SliverToBoxAdapter(child: SizedBox(height: 24)),
         ],
         if (videos.isNotEmpty) ...[
           if (category == SearchCategory.all &&
@@ -97,10 +139,9 @@ final class SearchResults extends ConsumerWidget {
             SliverToBoxAdapter(child: _section(context, SearchCategory.video)),
           SliverVideoGrid(
             items: videos.map((item) => item.video).toList(growable: false),
-            showUpBadge: true,
             highlightQuery: query,
-            onOpen: (id) => context.go('/video/${id.value}'),
-            onOpenUser: (id) => context.go('/user/${id.value}'),
+            onOpen: (id) => context.openWorkspaceLink('/video/${id.value}'),
+            onOpenUser: (id) => context.openWorkspaceLink('/user/${id.value}'),
           ),
         ],
       ],
@@ -120,45 +161,27 @@ final class SearchResults extends ConsumerWidget {
       ],
     ),
   );
-
-  Future<void> _openArticle(
-    BuildContext context,
-    WidgetRef ref,
-    SearchArticleEntry item,
-  ) async {
-    final opened = await ref.read(externalLinkOpenerProvider)(item.id.url);
-    if (!opened && context.mounted) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('无法打开专栏，请检查系统浏览器')));
-    }
-  }
 }
 
-/// Search media/live keep their existing widths and natural card heights.
+/// Rows of results with a cover beside the text need wider columns.
 final class _SliverResultGrid<T extends SearchEntry> extends StatefulWidget {
-  const _SliverResultGrid({
-    required this.items,
-    required this.itemBuilder,
-    this.minWidth = 245,
-  });
+  const _SliverResultGrid({required this.items, required this.itemBuilder});
   final List<T> items;
   final Widget Function(BuildContext, T) itemBuilder;
-  final double minWidth;
   @override
   State<_SliverResultGrid<T>> createState() => _SliverResultGridState<T>();
 }
 
 final class _SliverResultGridState<T extends SearchEntry>
     extends State<_SliverResultGrid<T>> {
-  ({int columns, double width})? _previousLayout;
+  ({int columns, double width, bool tv})? _previousLayout;
   Widget? _rows;
 
   @override
   void didUpdateWidget(_SliverResultGrid<T> oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!identical(oldWidget.items, widget.items) ||
-        oldWidget.itemBuilder != widget.itemBuilder ||
-        oldWidget.minWidth != widget.minWidth) {
+        oldWidget.itemBuilder != widget.itemBuilder) {
       _rows = null;
     }
   }
@@ -167,19 +190,33 @@ final class _SliverResultGridState<T extends SearchEntry>
   Widget build(BuildContext context) => SliverLayoutBuilder(
     builder: (context, constraints) {
       const spacing = 20.0;
+      const minWidth = 440.0;
       final minimum = MediaQuery.textScalerOf(context)
-          .scale(widget.minWidth)
-          .clamp(widget.minWidth, widget.minWidth * 1.5);
+          .scale(minWidth)
+          .clamp(minWidth, minWidth * 1.5);
       final columns =
           ((constraints.crossAxisExtent + spacing) / (minimum + spacing))
               .floor()
               .clamp(1, 6);
       final width =
           (constraints.crossAxisExtent - (columns - 1) * spacing) / columns;
-      final layout = (columns: columns, width: width);
+      final tv = TelevisionScope.active(context);
+      final layout = (columns: columns, width: width, tv: tv);
       if (_rows != null && _previousLayout == layout) return _rows!;
       _previousLayout = layout;
-      return _rows = SliverList(
+      Widget cell(int index) {
+        final item = widget.items[index];
+        final child = widget.itemBuilder(context, item);
+        return tv
+            ? TelevisionGridCell(
+                key: ValueKey(index),
+                index: index,
+                child: child,
+              )
+            : child;
+      }
+
+      final rows = SliverList(
         delegate: SliverChildBuilderDelegate(
           (context, row) => Padding(
             padding: EdgeInsets.only(
@@ -196,10 +233,7 @@ final class _SliverResultGridState<T extends SearchEntry>
                       child: SizedBox(
                         key: ValueKey(widget.items[row * columns + column].key),
                         width: width,
-                        child: widget.itemBuilder(
-                          context,
-                          widget.items[row * columns + column],
-                        ),
+                        child: cell(row * columns + column),
                       ),
                     ),
               ],
@@ -209,6 +243,15 @@ final class _SliverResultGridState<T extends SearchEntry>
           addSemanticIndexes: false,
         ),
       );
+      return _rows = tv
+          ? TelevisionGridRegion(
+              columns: columns,
+              itemCount: widget.items.length,
+              identityAt: (index) => widget.items[index].key,
+              loadMore: () => PagedScrollViewport.requestMore(context),
+              child: rows,
+            )
+          : rows;
     },
   );
 }
@@ -225,7 +268,7 @@ final class _UserCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    void open() => context.go('/user/${user.id.value}');
+    void open() => context.openWorkspaceLink('/user/${user.id.value}');
     return DecoratedBox(
       decoration: BoxDecoration(
         color: featured
@@ -248,6 +291,10 @@ final class _UserCard extends StatelessWidget {
               children: [
                 InkWell(
                   onTap: open,
+                  onTertiaryTapUp: WorkspaceLinkScope.middleClick(
+                    context,
+                    open,
+                  ),
                   customBorder: const CircleBorder(),
                   child: NetworkAvatar(
                     url: user.avatarUrl,
@@ -267,6 +314,10 @@ final class _UserCard extends StatelessWidget {
                         children: [
                           InkWell(
                             onTap: open,
+                            onTertiaryTapUp: WorkspaceLinkScope.middleClick(
+                              context,
+                              open,
+                            ),
                             child: HighlightedText(
                               user.name,
                               query: query,
@@ -307,10 +358,10 @@ final class _UserCard extends StatelessWidget {
               const SizedBox(height: 20),
               VideoGrid(
                 items: user.videos,
-                showUpBadge: true,
                 highlightQuery: query,
-                onOpen: (id) => context.go('/video/${id.value}'),
-                onOpenUser: (id) => context.go('/user/${id.value}'),
+                onOpen: (id) => context.openWorkspaceLink('/video/${id.value}'),
+                onOpenUser: (id) =>
+                    context.openWorkspaceLink('/user/${id.value}'),
               ),
               const SizedBox(height: 12),
               Center(
@@ -335,16 +386,18 @@ final class _MediaCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     return _TapCard(
-      onTap: () => context.go('/pgc/season/${item.id.value}'),
+      entryKey: item.key,
+      label: item.title,
+      onTap: () => context.openWorkspaceLink('/pgc/season/${item.id.value}'),
+      opensWorkspaceLink: true,
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SizedBox(
             width: 108,
-            child: _Cover(
-              url: item.coverUrl,
+            child: AspectRatio(
               aspectRatio: 3 / 4,
-              badge: item.badge,
+              child: CatalogCardCover(url: item.coverUrl, badge: item.badge),
             ),
           ),
           const SizedBox(width: 16),
@@ -403,46 +456,6 @@ final class _MediaCard extends StatelessWidget {
   }
 }
 
-final class _LiveCard extends StatelessWidget {
-  const _LiveCard({required this.item, required this.query});
-  final SearchLiveEntry item;
-  final String query;
-  @override
-  Widget build(BuildContext context) => _TapCard(
-    onTap: () => context.go('/live/${item.id.value}'),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _Cover(
-          url: item.coverUrl,
-          left: '${compactCount(item.online)} 人气',
-          right: item.area,
-          badge: item.isLive == false
-              ? '未开播'
-              : item.isLive == true
-              ? '直播中'
-              : '直播',
-        ),
-        const SizedBox(height: 9),
-        HighlightedText(item.title, query: query, maxLines: 2),
-        const SizedBox(height: 6),
-        InkWell(
-          onTap: switch (item.authorId) {
-            final UserId id => () => context.go('/user/${id.value}'),
-            _ => null,
-          },
-          child: Text(
-            item.author,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: Theme.of(context).textTheme.bodySmall,
-          ),
-        ),
-      ],
-    ),
-  );
-}
-
 final class _ArticleCard extends StatelessWidget {
   const _ArticleCard({
     required this.item,
@@ -454,6 +467,8 @@ final class _ArticleCard extends StatelessWidget {
   final VoidCallback onOpen;
   @override
   Widget build(BuildContext context) => _TapCard(
+    entryKey: item.key,
+    label: item.title,
     onTap: onOpen,
     child: LayoutBuilder(
       builder: (context, constraints) {
@@ -464,7 +479,10 @@ final class _ArticleCard extends StatelessWidget {
             if (item.coverUrl != null) ...[
               SizedBox(
                 width: constraints.maxWidth < 500 ? 100 : 180,
-                child: _Cover(url: item.coverUrl),
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: CatalogCardCover(url: item.coverUrl),
+                ),
               ),
               const SizedBox(width: 16),
             ],
@@ -504,7 +522,7 @@ final class _ArticleCard extends StatelessWidget {
                   ),
                   const SizedBox(height: 5),
                   Text(
-                    '在浏览器阅读 ↗',
+                    '阅读专栏',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: theme.colorScheme.primary,
                     ),
@@ -520,140 +538,37 @@ final class _ArticleCard extends StatelessWidget {
 }
 
 final class _TapCard extends StatelessWidget {
-  const _TapCard({required this.onTap, required this.child});
+  const _TapCard({
+    required this.entryKey,
+    required this.label,
+    required this.onTap,
+    required this.child,
+    this.opensWorkspaceLink = false,
+  });
+  final Object entryKey;
+  final String label;
+  final bool opensWorkspaceLink;
   final VoidCallback onTap;
   final Widget child;
   @override
-  Widget build(BuildContext context) => Material(
-    color: Colors.transparent,
-    child: InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(6),
-      child: child,
-    ),
-  );
-}
-
-final class _Cover extends StatelessWidget {
-  const _Cover({
-    this.url,
-    this.left = '',
-    this.right = '',
-    this.badge = '',
-    this.aspectRatio = 16 / 9,
-  });
-  final Uri? url;
-  final String left, right, badge;
-  final double aspectRatio;
-  @override
   Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final source = url;
-    final fallback = ColoredBox(
-      color: theme.colorScheme.surfaceContainerHighest,
-      child: Center(
-        child: Icon(
-          Icons.image_outlined,
-          color: theme.colorScheme.onSurfaceVariant,
-        ),
+    final card = Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        onTertiaryTapUp: opensWorkspaceLink
+            ? WorkspaceLinkScope.middleClick(context, onTap)
+            : null,
+        borderRadius: BorderRadius.circular(6),
+        child: child,
       ),
     );
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(6),
-      child: AspectRatio(
-        aspectRatio: aspectRatio,
-        child: Stack(
-          fit: StackFit.expand,
-          children: [
-            if (source != null && source.host.isNotEmpty)
-              AppCoverImage(
-                url: source.toString(),
-                fit: BoxFit.cover,
-                excludeFromSemantics: true,
-                errorBuilder: (_, _, _) => fallback,
-              )
-            else
-              fallback,
-            if (left.isNotEmpty || right.isNotEmpty) ...[
-              const Align(
-                alignment: Alignment.bottomCenter,
-                child: SizedBox(
-                  height: 50,
-                  width: double.infinity,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        colors: [Colors.transparent, Color(0xB3000000)],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              Positioned(
-                left: 8,
-                right: 8,
-                bottom: 6,
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        left,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: Colors.white,
-                        ),
-                      ),
-                    ),
-                    if (right.isNotEmpty) ...[
-                      const SizedBox(width: 8),
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 100),
-                        child: Text(
-                          right,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 11,
-                            color: Colors.white,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ),
-            ],
-            if (badge.isNotEmpty)
-              Positioned(
-                top: 6,
-                right: 6,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: theme.colorScheme.primary,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    child: Text(
-                      badge,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: theme.colorScheme.onPrimary,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-          ],
-        ),
-      ),
+    if (!TelevisionScope.active(context)) return card;
+    return TelevisionBrowseCard(
+      identity: entryKey,
+      label: label,
+      onOpen: onTap,
+      child: card,
     );
   }
 }

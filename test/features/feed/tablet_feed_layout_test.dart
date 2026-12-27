@@ -2,19 +2,24 @@ import 'package:bilisail/app/shell.dart';
 import 'package:bilisail/app/theme.dart';
 import 'package:bilisail/domain/page_result.dart';
 import 'package:bilisail/domain/request_cancellation.dart';
+import 'package:bilisail/domain/responsive_layout_settings.dart';
 import 'package:bilisail/domain/video.dart';
 import 'package:bilisail/features/feed/application/feed_controller.dart';
 import 'package:bilisail/features/feed/domain/feed_repository.dart';
 import 'package:bilisail/features/feed/presentation/feed_screen.dart';
 import 'package:bilisail/features/settings/domain/app_settings.dart';
+import 'package:bilisail/shared/ui/responsive_layout_scope.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import '../../support/douyin_sans_test_font.dart';
+
 void main() {
   setUpAll(() async {
+    await loadDouyinSansTestFont();
     final fonts = FontLoader('HarmonyOS Sans');
     for (final weight in ['Regular', 'Medium', 'Bold']) {
       fonts.addFont(
@@ -28,11 +33,13 @@ void main() {
 
   for (final density in [1.0, 2.625]) {
     testWidgets(
-      'tablet recommendation grid retains data across resizing at density=$density',
+      'tablet grid retains data when the automatic sidebar resizes at density=$density',
       (tester) async {
         _configure(tester, density);
         final repository = _OfflineFeed();
-        await tester.pumpWidget(_app(repository));
+        await tester.pumpWidget(
+          _app(repository, sidebarStyle: SidebarStyle.automatic),
+        );
         await tester.pumpAndSettle();
         final feed = tester.element(find.byType(FeedScreen));
 
@@ -46,14 +53,17 @@ void main() {
           (const Size(960, 600), 3, 76.0),
           (const Size(1024, 600), 3, 76.0),
           (const Size(1180, 800), 3, 76.0),
-          (const Size(1280, 800), 3, 76.0),
-          (const Size(1391, 900), 3, 76.0),
-          (const Size(1392, 900), 4, 76.0),
+          (const Size(1231, 900), 3, 76.0),
+          (const Size(1232, 900), 4, 76.0),
+          (const Size(1280, 800), 4, 76.0),
           (const Size(1440, 900), 4, 76.0),
-          (const Size(1536, 960), 4, 76.0),
-          (const Size(1599, 1000), 4, 76.0),
-          (const Size(1600, 1000), 4, 164.0),
-          (const Size(1920, 1080), 5, 164.0),
+          (const Size(1511, 960), 4, 76.0),
+          (const Size(1512, 960), 5, 76.0),
+          (const Size(1536, 960), 5, 76.0),
+          (const Size(1599, 1000), 5, 76.0),
+          (const Size(1600, 1000), 5, 164.0),
+          (const Size(1800, 1000), 5, 164.0),
+          (const Size(1920, 1080), 6, 164.0),
           (const Size(600, 960), 3, 76.0),
         ]) {
           tester.view.physicalSize = size * density;
@@ -86,6 +96,58 @@ void main() {
     );
   }
 
+  testWidgets(
+    'phone recommendations fit two cards at 115% text with the compact gap',
+    (tester) async {
+      _configure(tester, 3.5);
+      tester.view.physicalSize = const Size(1216, 2640);
+      tester.platformDispatcher.textScaleFactorTestValue = 1.15;
+      final repository = _OfflineFeed();
+      await tester.pumpWidget(
+        ResponsiveLayoutScope(
+          settings: ResponsiveLayoutSettings(
+            cardCoverRatios: const {
+              CardCoverGroup.home: CardCoverRatio.standard,
+            },
+          ),
+          child: _app(repository),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final cards = find.byType(VideoCard);
+      final first = tester.getRect(cards.first);
+      final second = tester.getRect(cards.at(1));
+      expect(second.top, first.top);
+      expect(second.left - first.right, closeTo(6, .01));
+      expect(first.width, closeTo((1216 / 3.5 - 8 - 6) / 2, .01));
+      expect(tester.getTopLeft(cards.at(2)).dy, greaterThan(first.bottom));
+
+      tester.platformDispatcher.textScaleFactorTestValue = 1.2;
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(cards.at(1)).dy,
+        greaterThan(tester.getBottomLeft(cards.first).dy),
+      );
+      expect(repository.calls, 1);
+      expect(tester.takeException(), isNull);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.android),
+  );
+
+  testWidgets('wide tablet grid fits six columns with the default sidebar', (
+    tester,
+  ) async {
+    _configure(tester, 1);
+    tester.view.physicalSize = const Size(1800, 1000);
+    await tester.pumpWidget(_app(_OfflineFeed()));
+    await tester.pumpAndSettle();
+
+    final sidebar = find.byKey(const ValueKey('workspace-side-navigation'));
+    expect(tester.getSize(sidebar).width, 76);
+    _expectGrid(tester, 6, 1800);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
   testWidgets('enlarged text reduces columns only when cards need more room', (
     tester,
   ) async {
@@ -97,6 +159,8 @@ void main() {
       (800.0, 1.3, 3),
       (1024.0, 1.3, 3),
       (1280.0, 1.3, 3),
+      (1543.0, 1.3, 3),
+      (1544.0, 1.3, 4),
       (600.0, 2.0, 2),
       (800.0, 2.0, 2),
       (1024.0, 2.0, 3),
@@ -144,14 +208,18 @@ void _expectGrid(WidgetTester tester, int columns, double windowWidth) {
 
 String _title(int index) => '用于平板尺寸核查的长标题推荐视频 $index，包含中文与 English';
 
-Widget _app(_OfflineFeed repository) => ProviderScope(
+Widget _app(
+  _OfflineFeed repository, {
+  SidebarStyle sidebarStyle = AppSettings.defaultSidebarStyle,
+}) => ProviderScope(
   overrides: [feedRepositoryProvider.overrideWithValue(repository)],
   child: MaterialApp(
     theme: BiliTheme.light(),
-    home: const BiliAppShell(
+    home: BiliAppShell(
       location: '/',
       navigationMode: WorkspaceNavigationMode.dualTabs,
-      child: FeedScreen(),
+      sidebarStyle: sidebarStyle,
+      child: const FeedScreen(),
     ),
   ),
 );

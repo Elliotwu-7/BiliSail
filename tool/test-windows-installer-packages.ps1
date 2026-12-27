@@ -2,12 +2,14 @@ param(
   [Parameter(Mandatory)][string]$Wix,
   [Parameter(Mandatory)][string]$Msi,
   [Parameter(Mandatory)][string]$Bundle,
-  [Parameter(Mandatory)][string]$WorkingDirectory
+  [Parameter(Mandatory)][string]$WorkingDirectory,
+  [ValidateSet('x64', 'arm64')][string]$Architecture = 'x64'
 )
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'Windows installer package checks require a Windows host.' }
 . (Join-Path $PSScriptRoot 'windows-installers.ps1')
+. (Join-Path $PSScriptRoot 'windows-architecture.ps1')
 
 # Inspect the compiled packages, not just source XML. Never install the app or
 # change machine registration during CI; UI/device acceptance remains separate.
@@ -22,6 +24,7 @@ Invoke-WixCommand $Wix @('burn', 'extract', $Bundle, '-oba', $baDirectory)
 [xml]$burnXml = Get-Content -LiteralPath (Join-Path $baDirectory 'manifest.xml') -Raw
 [xml]$baXml = Get-Content -LiteralPath (Join-Path $baDirectory 'BootstrapperApplicationData.xml') -Raw
 [xml]$themeXml = Get-Content -LiteralPath (Join-Path $baDirectory 'thm.xml') -Raw
+Confirm-WindowsPayloadArchitecture $baDirectory $Architecture
 $checks = 0
 function Assert-PackageNode([xml]$Document, [string]$XPath, [string]$Message) {
   if (!$Document.SelectSingleNode($XPath)) { throw $Message }
@@ -31,17 +34,27 @@ function Assert-PackageNode([xml]$Document, [string]$XPath, [string]$Message) {
 Assert-PackageNode $msiXml "//*[local-name()='Property' and @Id='WIXUI_INSTALLDIR' and @Value='INSTALLFOLDER']" 'MSI directory UI is not bound to INSTALLFOLDER.'
 Assert-PackageNode $msiXml "//*[local-name()='Property' and @Id='INSTALLFOLDER' and @Secure='yes']" 'MSI directory choice cannot cross elevation.'
 Assert-PackageNode $msiXml "//*[local-name()='StandardDirectory' and @Id='ProgramFiles64Folder']/*[local-name()='Directory' and @Id='INSTALLFOLDER' and @Name='BiliSail']" 'MSI default directory changed.'
-Assert-PackageNode $msiXml "//*[local-name()='Dialog' and @Id='BiliSailInstallDirDlg']/*[local-name()='Control' and @Type='PathEdit' and @Property='WIXUI_INSTALLDIR' and @Indirect='yes']" 'MSI directory editor is missing.'
-Assert-PackageNode $msiXml "//*[local-name()='Dialog' and @Id='BiliSailInstallDirDlg']/*[local-name()='Control' and @Id='ChangeFolder']/*[local-name()='Publish' and @Event='DoAction' and @Value='BiliSailChooseInstallFolder']" 'MSI modern folder picker is unreachable.'
 Assert-PackageNode $msiXml "//*[local-name()='CustomAction' and @Id='BiliSailChooseInstallFolder' and @BinaryRef='BsInstallerUI' and @DllEntry='ChooseInstallFolder']" 'MSI modern folder picker is not embedded.'
-Assert-PackageNode $msiXml "//*[local-name()='Dialog' and @Id='BiliSailInstallDirDlg']/*[local-name()='Control' and @Id='ChangeFolder']/*[local-name()='Publish' and @Event='SetTargetPath' and @Value='INSTALLFOLDER' and contains(@Condition, 'BILISAIL_FOLDER_PICKED')]" 'MSI does not apply folder selections only after confirmation.'
+$folderPicked = 'BILISAIL_FOLDER_PICKED = "1"'
+$directoryDialogs = @{
+  BiliSailInstallDirDlg = 'BiliSailInstallDirRefreshDlg'
+  BiliSailInstallDirRefreshDlg = 'BiliSailInstallDirDlg'
+}
+foreach ($entry in $directoryDialogs.GetEnumerator()) {
+  $dialog = "//*[local-name()='Dialog' and @Id='$($entry.Key)']"
+  $browseEvents = "$dialog/*[local-name()='Control' and @Id='ChangeFolder']/*[local-name()='Publish']"
+  Assert-PackageNode $msiXml "$dialog/*[local-name()='Control' and @Type='PathEdit' and @Property='WIXUI_INSTALLDIR' and @Indirect='yes']" "MSI directory editor is missing on $($entry.Key)."
+  Assert-PackageNode $msiXml "$browseEvents[@Event='DoAction' and @Value='BiliSailChooseInstallFolder']" "MSI folder picker is unreachable from $($entry.Key)."
+  Assert-PackageNode $msiXml "$browseEvents[@Event='SetTargetPath' and @Value='INSTALLFOLDER' and @Condition='$folderPicked']" "MSI does not apply confirmed folder selections on $($entry.Key)."
+  Assert-PackageNode $msiXml "$browseEvents[@Event='NewDialog' and @Value='$($entry.Value)' and @Condition='$folderPicked']" "MSI does not refresh $($entry.Key) after a confirmed folder selection."
+  Assert-PackageNode $msiXml "$dialog/*[local-name()='Control' and @Id='Next']/*[local-name()='Publish' and @Event='NewDialog' and @Value='BiliSailVerifyReadyDlg']" "MSI installation confirmation is unreachable from $($entry.Key)."
+}
 if ($msiXml.SelectSingleNode("//*[local-name()='Dialog' and @Id='BrowseDlg']")) { throw 'MSI still embeds the legacy folder browser.' }
 $checks++
 
 # The first page now combines welcome and directory selection; confirmation
 # must remain reachable in both directions without a placeholder license page.
 Assert-PackageNode $msiXml "//*[local-name()='InstallUISequence']/*[local-name()='Show' and @Dialog='BiliSailInstallDirDlg']" 'MSI does not start with directory selection.'
-Assert-PackageNode $msiXml "//*[local-name()='Dialog' and @Id='BiliSailInstallDirDlg']/*[local-name()='Control' and @Id='Next']/*[local-name()='Publish' and @Event='NewDialog' and @Value='BiliSailVerifyReadyDlg']" 'MSI installation confirmation is unreachable.'
 Assert-PackageNode $msiXml "//*[local-name()='Dialog' and @Id='BiliSailVerifyReadyDlg']/*[local-name()='Control' and @Id='Back']/*[local-name()='Publish' and @Event='NewDialog' and @Value='BiliSailInstallDirDlg' and @Condition='NOT Installed']" 'MSI confirmation cannot return to directory selection.'
 Assert-PackageNode $msiXml "//*[local-name()='Dialog' and @Id='BiliSailVerifyReadyDlg']/*[local-name()='Control' and @Id='Folder' and @Text='[INSTALLFOLDER]']" 'MSI confirmation does not show its actual destination.'
 Assert-PackageNode $msiXml "//*[local-name()='Package' and @Language='1033']" 'MSI product language changed and could break the existing upgrade chain.'
@@ -53,11 +66,32 @@ foreach ($mode in @('Repair', 'Remove')) {
 foreach ($exit in @('success', 'error', 'cancel')) {
   Assert-PackageNode $msiXml "//*[local-name()='InstallUISequence']/*[local-name()='Show' and @OnExit='$exit' and starts-with(@Dialog, 'BiliSail')]" "MSI $exit exit page is missing."
 }
+$msiSuccess = "//*[local-name()='Dialog' and @Id='BiliSailExitDialog']"
+$msiInstall = 'NOT Installed AND NOT REMOVE AND NOT REINSTALL AND NOT ReplacedInUseFiles'
+$exeSuccess = "//*[local-name()='Page' and @Name='Success']"
+$exeInstall = 'WixBundleAction = 6 AND NOT WixStdBARestartRequired'
+Assert-PackageNode $msiXml "//*[local-name()='Package' and not(.//*[local-name()='Property' and @Id='CreateDesktopShortcut' and @Value])]" 'MSI desktop shortcut must start unchecked with an unset property.'
+Assert-PackageNode $msiXml "//*[local-name()='Property' and @Id='LaunchBiliSail' and @Value='1']" 'MSI launch must start checked.'
+foreach ($option in @('CreateDesktopShortcut', 'LaunchBiliSail')) {
+  Assert-PackageNode $msiXml "$msiSuccess/*[local-name()='Control' and @Type='CheckBox' and @Property='$option' and @CheckBoxValue='1' and @Hidden='yes' and @ShowCondition='$msiInstall']" "MSI $option is not bound to a successful installation."
+  $defaultValue = if ($option -eq 'CreateDesktopShortcut') { '0' } else { '1' }
+  Assert-PackageNode $burnXml "//*[local-name()='Variable' and @Id='$option' and @Type='numeric' and @Value='$defaultValue' and @Persisted='no']" "EXE $option must default to $defaultValue on each installation."
+  Assert-PackageNode $themeXml "$exeSuccess/*[local-name()='Checkbox' and @Name='$option' and @TabStop='yes' and @VisibleCondition='$exeInstall']" "EXE $option is not bound to a successful installation."
+}
+$finish = "$msiSuccess/*[local-name()='Control' and @Id='Finish']"
+Assert-PackageNode $msiXml "$finish/*[local-name()='Publish' and @Event='DoAction' and @Value='BiliSailFinishInstall' and @Condition='$msiInstall AND (CreateDesktopShortcut OR LaunchBiliSail)']/following-sibling::*[local-name()='Publish' and @Event='EndDialog' and @Value='Return']" 'MSI must apply the selected options before closing.'
+Assert-PackageNode $msiXml "$msiSuccess/*[local-name()='Control' and @Cancel='yes' and not(*[@Event='DoAction'])]/*[local-name()='Publish' and @Event='EndDialog' and @Value='Return']" 'Closing MSI without Finish must skip both actions.'
+Assert-PackageNode $msiXml "//*[local-name()='CustomAction' and @Id='BiliSailFinishInstall' and @BinaryRef='BsInstallerUI' and @DllEntry='FinishInstall' and @Return='ignore']" 'MSI finish handler is missing or can fail the installation.'
+Assert-PackageNode $msiXml "//*[local-name()='Package' and not(.//*[local-name()='Custom' and @Action='BiliSailFinishInstall'])]" 'MSI must never schedule finish options during a silent install.'
+$uninstall = 'REMOVE ~= "ALL" AND NOT UPGRADINGPRODUCTCODE'
+Assert-PackageNode $msiXml "//*[local-name()='CustomAction' and @Id='BiliSailRemoveDesktopShortcut' and @BinaryRef='BsInstallerUI' and @DllEntry='RemoveDesktopShortcut' and @Return='ignore']" 'MSI desktop shortcut cleanup is missing or can fail removal.'
+Assert-PackageNode $msiXml "//*[local-name()='InstallExecuteSequence']/*[local-name()='Custom' and @Action='BiliSailRemoveDesktopShortcut' and @After='InstallFinalize' and @Condition='$uninstall']" 'Desktop cleanup must only run after successful removal outside upgrades.'
+Assert-PackageNode $themeXml "$exeSuccess/*[local-name()='Button' and @Name='SuccessCloseButton']/*[local-name()='CloseWindowAction']" 'EXE finish must close after processing the selected actions.'
 # MSI paints bitmap controls over native buttons/edits even if they appear
 # behind text. Check the compiled rectangles to prevent an invisible installer.
 foreach ($dialog in $msiXml.SelectNodes("//*[local-name()='Dialog' and starts-with(@Id, 'BiliSail')]")) {
   foreach ($bitmap in $dialog.SelectNodes("*[local-name()='Control' and @Type='Bitmap']")) {
-    foreach ($control in $dialog.SelectNodes("*[local-name()='Control' and (@Type='PushButton' or @Type='PathEdit' or @Type='ProgressBar')]")) {
+    foreach ($control in $dialog.SelectNodes("*[local-name()='Control' and (@Type='PushButton' or @Type='PathEdit' or @Type='ProgressBar' or @Type='CheckBox')]")) {
       if ([int]$bitmap.X -lt ([int]$control.X + [int]$control.Width) -and
           ([int]$bitmap.X + [int]$bitmap.Width) -gt [int]$control.X -and
           [int]$bitmap.Y -lt ([int]$control.Y + [int]$control.Height) -and
@@ -95,6 +129,11 @@ $installer = New-Object -ComObject WindowsInstaller.Installer
 $database = $null
 try {
   $database = $installer.OpenDatabase($Msi, 0)
+  $summary = $database.SummaryInformation(0)
+  try {
+    $expectedTemplate = if ($Architecture -eq 'arm64') { 'Arm64;1033' } else { 'x64;1033' }
+    if ($summary.Property(7) -cne $expectedTemplate) { throw "MSI platform does not match $Architecture." }
+  } finally { [Runtime.InteropServices.Marshal]::FinalReleaseComObject($summary) | Out-Null }
   foreach ($action in @('RegisterProduct', 'RemoveFiles')) {
     $view = $database.OpenView(('SELECT `Action` FROM `InstallExecuteSequence` WHERE `Action` = ''{0}''' -f $action))
     $record = $null

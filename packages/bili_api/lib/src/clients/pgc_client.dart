@@ -1,15 +1,52 @@
 import '../api_client.dart';
 import '../models.dart';
 import '../models/pgc_models.dart';
+import '../mappers/dash_audio_parser.dart';
 
-/// Web Cookie PGC reads. Entitlement decisions remain with the playurl API.
+/// Web Cookie PGC metadata and follows. Playurl decides viewing entitlement.
 final class PgcClient {
   const PgcClient(this.api);
   final BiliApiClient api;
 
+  Future<bool> isFollowed(String seasonId, {ApiRequestContext? context}) async {
+    _validateId(seasonId);
+    const endpoint = 'pgc_follow_state';
+    final data = await api.requestJson(
+      Uri.https('api.bilibili.com', '/pgc/view/web/season/user/status', {
+        'season_id': seasonId,
+      }),
+      endpoint,
+      context: context,
+    );
+    return switch (data['follow']) {
+      true || 1 || '1' => true,
+      false || 0 || '0' => false,
+      _ => throw const ApiFailure(ApiFailureCategory.protocol, endpoint),
+    };
+  }
+
+  /// One explicit click sends one CSRF form; unknown results need a state read.
+  Future<void> setFollowed(
+    String seasonId,
+    bool followed, {
+    ApiRequestContext? context,
+  }) async {
+    _validateId(seasonId);
+    await api.submitForm(
+      followed ? '/pgc/web/follow/add' : '/pgc/web/follow/del',
+      'pgc_follow_write',
+      {'season_id': seasonId},
+      context: context,
+    );
+  }
+
+  // Require episodes for a detail page opened with a specific episode. Other
+  // callers can use the season metadata even when it has no episode list.
   Future<ApiPgcSeason> getSeason({
     String? seasonId,
     String? episodeId,
+    bool requireEpisodes = false,
+    bool course = false,
     ApiRequestContext? context,
   }) async {
     if (seasonId == null && episodeId == null) {
@@ -18,10 +55,12 @@ final class PgcClient {
     if (seasonId != null) _validateId(seasonId);
     if (episodeId != null) _validateId(episodeId);
     return api.requestPgcSeason(
-      Uri.https('api.bilibili.com', '/pgc/view/web/season', {
-        'season_id': ?seasonId,
-        'ep_id': ?episodeId,
-      }),
+      Uri.https(
+        'api.bilibili.com',
+        course ? '/pugv/view/web/season' : '/pgc/view/web/season',
+        {'season_id': ?seasonId, 'ep_id': ?episodeId},
+      ),
+      requireEpisodes: requireEpisodes,
       context: context,
     );
   }
@@ -29,28 +68,38 @@ final class PgcClient {
   Future<ApiPlayInfo> getPlayInfo(
     String episodeId, {
     int qn = 80,
+    String? courseCid,
     ApiRequestContext? context,
   }) async {
     _validateId(episodeId);
     if (qn < 1 || qn > 30000) throw ArgumentError.value(qn, 'qn');
-    const endpoint = 'pgc_playurl';
+    if (courseCid != null) _validateId(courseCid);
+    final endpoint = courseCid == null ? 'pgc_playurl' : 'course_playurl';
     late final Map<String, Object?> data;
     try {
       data = await api.requestJson(
-        Uri.https('api.bilibili.com', '/pgc/player/web/playurl', {
-          'ep_id': episodeId,
-          'qn': '$qn',
-          'fnver': '0',
-          'fnval': '4048',
-          'fourk': '1',
-          'module': 'bangumi',
-          'voice_balance': '1',
-        }),
+        Uri.https(
+          'api.bilibili.com',
+          courseCid == null
+              ? '/pgc/player/web/playurl'
+              : '/pugv/player/web/playurl',
+          {
+            'cid': ?courseCid,
+            'ep_id': episodeId,
+            'qn': '$qn',
+            'fnver': '0',
+            'fnval': '4048',
+            'fourk': '1',
+            if (courseCid == null) 'module': 'bangumi',
+            'voice_balance': '1',
+          },
+        ),
         endpoint,
         context: context,
       );
     } on ApiFailure catch (error) {
-      if (const {-10403, -10404}.contains(error.businessCode)) {
+      if (const {-10403, -10404}.contains(error.businessCode) ||
+          (courseCid != null && error.businessCode == -403)) {
         throw ApiFailure(
           ApiFailureCategory.permission,
           endpoint,
@@ -65,7 +114,7 @@ final class PgcClient {
         switch (innerCode) {
           -101 || -111 => ApiFailureCategory.authentication,
           -404 || 62002 || 62004 => ApiFailureCategory.notFound,
-          -412 || -352 => ApiFailureCategory.rateLimited,
+          -412 || -352 || -509 || -799 => ApiFailureCategory.rateLimited,
           _ => ApiFailureCategory.permission,
         },
         endpoint,
@@ -74,24 +123,26 @@ final class PgcClient {
     }
     final dash = _mapOrEmpty(data['dash']);
     if (dash.isEmpty) {
-      throw const ApiFailure(ApiFailureCategory.unavailable, endpoint);
+      throw ApiFailure(ApiFailureCategory.unavailable, endpoint);
     }
     final videos = _list(
       dash['video'],
       endpoint,
-    ).map((v) => _track(_map(v, endpoint))).toList();
-    final audios = _list(dash['audio'], endpoint)
-        .map((v) => _track(_map(v, endpoint)))
-        .where((v) => v.codecs.toLowerCase().startsWith('mp4a'))
-        .toList();
+    ).map((v) => _track(_map(v, endpoint), endpoint)).toList();
+    final audios = dashAudioEntries(
+      dash,
+      endpoint,
+    ).map((item) => _track(item, endpoint)).toList();
     if (videos.isEmpty || audios.isEmpty) {
-      throw const ApiFailure(ApiFailureCategory.unavailable, endpoint);
+      throw ApiFailure(ApiFailureCategory.unavailable, endpoint);
     }
     final seconds = _double(dash['duration']);
     final durationMs = seconds == null
         ? _int(data['timelength']) ?? 0
         : (seconds * 1000).round();
     return ApiPlayInfo(
+      pgcSkipSegments: _skipSegments(data, durationMs),
+      isDrm: data['is_drm'] == true || _int(data['is_drm']) == 1,
       duration: Duration(milliseconds: durationMs.clamp(0, 86400000)),
       dashVideo: List.unmodifiable(videos),
       loudness: ApiAudioLoudness.parse(data['volume']),
@@ -106,16 +157,53 @@ final class PgcClient {
     );
   }
 
-  static ApiMediaTrack _track(Map<String, Object?> data) {
-    const endpoint = 'pgc_playurl';
+  static List<ApiPgcSkipSegment> _skipSegments(
+    Map<String, Object?> data,
+    int durationMs,
+  ) {
+    // Optional metadata must never prevent an otherwise playable DASH source.
+    final raw = data['clip_info_list'];
+    if (raw is! List ||
+        data['is_preview'] == true ||
+        _int(data['is_preview']) == 1) {
+      return const [];
+    }
+    final result = <ApiPgcSkipSegment>[];
+    for (final entry in raw.take(64)) {
+      final clip = _mapOrEmpty(entry);
+      final type = switch (clip['clipType']) {
+        'CLIP_TYPE_OP' => ApiPgcSkipType.intro,
+        'CLIP_TYPE_ED' => ApiPgcSkipType.outro,
+        _ => null,
+      };
+      final start = _double(clip['start']);
+      final end = _double(clip['end']);
+      if (type == null ||
+          start == null ||
+          end == null ||
+          !start.isFinite ||
+          !end.isFinite ||
+          start < 0 ||
+          end <= start ||
+          end * 1000 > durationMs) {
+        continue;
+      }
+      final from = Duration(milliseconds: (start * 1000).round());
+      final to = Duration(milliseconds: (end * 1000).round());
+      if (to > from) result.add(ApiPgcSkipSegment(type, from, to));
+    }
+    return List.unmodifiable(result);
+  }
+
+  static ApiMediaTrack _track(Map<String, Object?> data, String endpoint) {
     final uri = _uri(data['baseUrl'] ?? data['base_url']);
     if (uri == null) {
-      throw const ApiFailure(ApiFailureCategory.protocol, endpoint);
+      throw ApiFailure(ApiFailureCategory.protocol, endpoint);
     }
     return ApiMediaTrack(
       id:
           _int(data['id']) ??
-          (throw const ApiFailure(ApiFailureCategory.protocol, endpoint)),
+          (throw ApiFailure(ApiFailureCategory.protocol, endpoint)),
       url: uri,
       backupUrls: List.unmodifiable(
         _list(

@@ -1,12 +1,19 @@
 import 'dart:async';
 
 import 'package:bilisail/domain/app_failure.dart';
+import 'package:bilisail/domain/comment_target.dart';
+import 'package:bilisail/domain/dynamic_post.dart';
+import 'package:bilisail/domain/recommendation_settings.dart';
 import 'package:bilisail/domain/request_cancellation.dart';
+import 'package:bilisail/domain/video.dart';
 import 'package:bilisail/features/feed/application/home_controller.dart';
 import 'package:bilisail/features/feed/domain/home_channel.dart';
 import 'package:bilisail/features/feed/domain/home_repository.dart';
+import 'package:bilisail/features/settings/application/settings_controller.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/memory_settings_repository.dart';
 
 const query = (
   channel: HomeChannel.dynamic,
@@ -50,6 +57,321 @@ final class Repository implements HomeRepository {
 }
 
 void main() {
+  test('only the recommended live list restarts on a guest switch', () async {
+    final account = Repository();
+    final guest = Repository();
+    final container = ProviderContainer(
+      overrides: [
+        settingsRepositoryProvider.overrideWithValue(
+          MemorySettingsRepository(),
+        ),
+        homeRepositoryProvider.overrideWithValue(account),
+        guestLiveRecommendationsProvider.overrideWithValue(guest),
+      ],
+    );
+    addTearDown(container.dispose);
+    await container.read(settingsControllerProvider.future);
+    HomeQuery live(String section, [String? area]) => (
+      channel: HomeChannel.live,
+      section: section,
+      scope: query.scope,
+      folderId: area,
+    );
+    final list = live('推荐');
+    for (final value in [
+      list,
+      live('我的关注'),
+      live('观看记录'),
+      live('全部分区'),
+      live('推荐', '1:2'),
+    ]) {
+      container.listen(homeControllerProvider(value), (_, _) {});
+    }
+    await _settle();
+    final settings = container.read(settingsControllerProvider.notifier);
+    await settings.setRecommendations(
+      RecommendationSettings(liveAsGuest: true),
+    );
+    await container.pump();
+    await _settle();
+    expect(guest.calls.single.query, list);
+    expect(account.calls, hasLength(5));
+    expect(
+      account.calls.where((e) => e.cancellation.isCancelled).single.query,
+      list,
+    );
+    final pending = guest.calls.single;
+    await settings.setRecommendations(
+      RecommendationSettings(homeAsGuest: true),
+    );
+    await container.pump();
+    await _settle();
+    expect(pending.cancellation.isCancelled, isTrue);
+    expect(account.calls, hasLength(6));
+    expect(account.calls.last.query, list);
+    account.calls.last.result.complete(const HomePage([], hasMore: false));
+    pending.result.complete(const HomePage([entry], hasMore: false));
+    await _settle();
+    expect(
+      container.read(homeControllerProvider(list)).items.requireValue,
+      isEmpty,
+    );
+  });
+
+  for (final channel in [HomeChannel.watchLater, HomeChannel.favorites]) {
+    test(
+      '${channel.name} rechecks the visible query without losing cards or playback origins on failure',
+      () async {
+        final value = (
+          channel: channel,
+          section: channel.sections.first,
+          scope: query.scope,
+          folderId: null,
+        );
+        final (container, repository, controller) = await _setup(value);
+        await controller.refreshOnReturn();
+        const first = VideoId('BV1234567890');
+        final provider = homeControllerProvider(value);
+        repository.calls.single.result.complete(
+          HomePage([_videoPost('1')], hasMore: true, nextCursor: 'old'),
+        );
+        await _settle();
+        final original = container.read(provider).items;
+        final pending = controller.refreshOnReturn();
+        await controller.refreshOnReturn();
+        await controller.loadMore();
+        expect(repository.calls, hasLength(2));
+        expect(repository.calls.last.page, 1);
+        expect(repository.calls.last.cursor, isNull);
+        expect(container.read(provider).items, same(original));
+        repository.calls.last.result.completeError(
+          const AppFailure(AppFailureKind.network, 'offline'),
+        );
+        await pending;
+        expect(container.read(provider).items, same(original));
+        if (channel == HomeChannel.favorites) {
+          expect(controller.queuePageFor(first)?.cursor, 'old');
+        }
+        final more = controller.loadMore();
+        final page = repository.calls.last;
+        expect((page.page, page.cursor), (2, 'old'));
+        final refresh = controller.refreshOnReturn();
+        expect(page.cancellation.isCancelled, isTrue);
+        repository.calls.last.result.complete(
+          HomePage([_videoPost('2', bvid: 'BV1234567891')], hasMore: false),
+        );
+        await refresh;
+        page.result.complete(HomePage([_videoPost('3')], hasMore: false));
+        await more;
+        expect(container.read(provider).items.requireValue.single.id, '2');
+        expect(container.read(provider).refreshing, isFalse);
+        expect(controller.queuePageFor(first), isNull);
+      },
+    );
+  }
+
+  for (final value in [
+    (
+      channel: HomeChannel.videoDynamic,
+      section: '最新视频',
+      scope: query.scope,
+      folderId: null,
+    ),
+    (
+      channel: HomeChannel.dynamic,
+      section: '视频',
+      scope: query.scope,
+      folderId: null,
+    ),
+  ]) {
+    for (final uploaderFirst in [false, true]) {
+      test(
+        '${value.channel.name} coauthored video prefers uploader ($uploaderFirst)',
+        () async {
+          final (container, repository, _) = await _setup(value);
+          final uploader = _videoPost('1', action: '投稿了视频');
+          final contributor = _videoPost('2');
+          repository.calls.single.result.complete(
+            HomePage([
+              if (uploaderFirst) uploader,
+              contributor,
+              if (!uploaderFirst) uploader,
+              _videoPost('3'),
+              _videoPost('4', bvid: 'BV1234567891'),
+            ], hasMore: false),
+          );
+          await _settle();
+          final items = container
+              .read(homeControllerProvider(value))
+              .items
+              .requireValue;
+          expect(items.map((item) => item.id), ['1', '4']);
+          // Keep the selected author's entire dynamic, including interaction IDs.
+          expect(items.first, same(uploader));
+          expect(
+            items.first.dynamicPost?.commentTarget,
+            const CommentTarget('42', CommentTargetType.video),
+          );
+        },
+      );
+    }
+  }
+  test(
+    'coauthored video merges across pages and refresh resets selection',
+    () async {
+      const value = (
+        channel: HomeChannel.videoDynamic,
+        section: '最新视频',
+        scope: 'user:1',
+        folderId: null,
+      );
+      final (container, repository, controller) = await _setup(value);
+      final contributor = _videoPost('1');
+      repository.calls.single.result.complete(
+        HomePage(
+          [contributor, _videoPost('2', bvid: 'BV1234567891')],
+          hasMore: true,
+          nextCursor: 'first',
+        ),
+      );
+      await _settle();
+      await _more(
+        controller,
+        repository,
+        HomePage(
+          [_videoPost('3'), _videoPost('4', action: '投稿了视频')],
+          hasMore: true,
+          nextCursor: 'second',
+        ),
+      );
+      expect(
+        container
+            .read(homeControllerProvider(value))
+            .items
+            .requireValue
+            .map((item) => item.id),
+        ['4', '2'],
+      );
+      // A later collaborator cannot replace the uploader or reorder its slot.
+      await _more(
+        controller,
+        repository,
+        HomePage([_videoPost('5')], hasMore: false),
+      );
+      expect(
+        container
+            .read(homeControllerProvider(value))
+            .items
+            .requireValue
+            .map((item) => item.id),
+        ['4', '2'],
+      );
+      final refresh = controller.refresh();
+      repository.calls.last.result.complete(
+        HomePage([contributor, _videoPost('6')], hasMore: false),
+      );
+      await refresh;
+      expect(container.read(homeControllerProvider(value)).items.requireValue, [
+        contributor,
+      ]);
+    },
+  );
+  test('coauthors without uploader keep first record but allow its metadata update', () async {
+    const value = (
+      channel: HomeChannel.videoDynamic,
+      section: '最新视频',
+      scope: 'user:1',
+      folderId: null,
+    );
+    final (container, repository, controller) = await _setup(value);
+    repository.calls.single.result.complete(
+      HomePage(
+        [for (var i = 0; i < 250; i++) _videoPost('$i')],
+        hasMore: true,
+        nextCursor: 'first',
+      ),
+    );
+    await _settle();
+    expect(
+      container
+          .read(homeControllerProvider(value))
+          .items
+          .requireValue
+          .single
+          .id,
+      '0',
+    );
+    final update = _videoPost('0', title: '更新后的标题');
+    await _more(
+      controller,
+      repository,
+      HomePage([_videoPost('251'), update], hasMore: false),
+    );
+    expect(container.read(homeControllerProvider(value)).items.requireValue, [
+      update,
+    ]);
+  });
+  test(
+    'all dynamics and favorites preserve distinct posts for the same video',
+    () async {
+      for (final value in [
+        query,
+        (
+          channel: HomeChannel.favorites,
+          section: '默认收藏夹',
+          scope: query.scope,
+          folderId: null,
+        ),
+      ]) {
+        final (container, repository, _) = await _setup(value);
+        final items = [_videoPost('1'), _videoPost('2', action: '投稿了视频')];
+        repository.calls.single.result.complete(
+          HomePage(items, hasMore: false),
+        );
+        await _settle();
+        expect(
+          container.read(homeControllerProvider(value)).items.requireValue,
+          items,
+        );
+      }
+    },
+  );
+  test(
+    'video dynamic preserves reposts and entries without a valid BVID',
+    () async {
+      const value = (
+        channel: HomeChannel.videoDynamic,
+        section: '最新视频',
+        scope: 'user:1',
+        folderId: null,
+      );
+      final (container, repository, _) = await _setup(value);
+      final repost = HomeEntry(
+        id: '2',
+        title: '转发附言',
+        kind: HomeEntryKind.video,
+        bvid: 'BV1234567890',
+        dynamicPost: DynamicPost(
+          id: '2',
+          original: DynamicPost(id: '1'),
+        ),
+      );
+      final items = [
+        _videoPost('1'),
+        repost,
+        _videoPost('3', bvid: ''),
+        _videoPost('4', bvid: ''),
+        _videoPost('5', bvid: 'invalid'),
+        _videoPost('6', bvid: 'invalid'),
+      ];
+      repository.calls.single.result.complete(HomePage(items, hasMore: false));
+      await _settle();
+      expect(
+        container.read(homeControllerProvider(value)).items.requireValue,
+        items,
+      );
+    },
+  );
   test(
     'favorite paging retains distinct folder types and caps loaded media',
     () async {
@@ -90,75 +412,64 @@ void main() {
       expect(repository.calls, hasLength(2));
     },
   );
-  for (final (channel, firstPageSize) in [
-    for (final channel in [HomeChannel.dynamic, HomeChannel.videoDynamic])
-      for (final size in [190, 250]) (channel, size),
-  ]) {
-    test(
-      '${channel.name} media stays bounded from $firstPageSize initial entries',
-      () async {
+  for (final channel in [HomeChannel.dynamic, HomeChannel.videoDynamic]) {
+    for (final section in channel.sections) {
+      test('${channel.name}/$section pages past 200 entries', () async {
         final value = (
           channel: channel,
-          section: channel.sections.first,
+          section: section,
           scope: query.scope,
           folderId: null,
         );
-        final repository = Repository();
-        final container = ProviderContainer(
-          overrides: [homeRepositoryProvider.overrideWithValue(repository)],
+        final (container, repository, controller) = await _setup(value);
+        const pageSize = 20;
+        const lastPage = 12;
+        HomePage result(int page) => HomePage(
+          List.generate(pageSize, (i) {
+            final id = (page - 1) * pageSize + i + 1;
+            return channel == HomeChannel.videoDynamic || section == '视频'
+                ? _videoPost('$id', bvid: 'BV${'$id'.padLeft(10, '0')}')
+                : HomeEntry(
+                    id: '$id',
+                    title: '动态',
+                    kind: HomeEntryKind.dynamic,
+                  );
+          }),
+          hasMore: page < lastPage,
+          nextCursor: page < lastPage ? 'offset:$page' : null,
         );
-        addTearDown(container.dispose);
-        final sub = container.listen(homeControllerProvider(value), (_, _) {});
-        addTearDown(sub.close);
-        await Future<void>.delayed(Duration.zero);
-        List<HomeEntry> entries(int start, int count) => List.generate(
-          count,
-          (i) => HomeEntry(
-            id: '${start + i}',
-            title: '动态',
-            kind: HomeEntryKind.dynamic,
-          ),
-        );
-        repository.calls.single.result.complete(
-          HomePage(
-            entries(1, firstPageSize),
-            hasMore: true,
-            nextCursor: 'next',
-          ),
-        );
-        await Future<void>.delayed(Duration.zero);
-        final controller = container.read(
-          homeControllerProvider(value).notifier,
-        );
-        if (firstPageSize < HomeController.maxDynamicEntries) {
-          final pending = controller.loadMore();
-          repository.calls.last.result.complete(
-            HomePage(entries(185, 50), hasMore: true, nextCursor: 'later'),
-          );
-          await pending;
+
+        repository.calls.single.result.complete(result(1));
+        await _settle();
+        for (var page = 2; page <= lastPage; page++) {
+          expect(container.read(homeControllerProvider(value)).hasMore, isTrue);
+          await _more(controller, repository, result(page));
+          expect(repository.calls.last.page, page);
+          expect(repository.calls.last.cursor, 'offset:${page - 1}');
         }
         final state = container.read(homeControllerProvider(value));
         expect(
-          state.items.requireValue.length,
-          HomeController.maxDynamicEntries,
+          state.items.requireValue.map((item) => item.id),
+          List.generate(lastPage * pageSize, (i) => '${i + 1}'),
         );
-        expect(state.items.requireValue.last.id, '200');
-        expect(state.limitReached, isTrue);
+        expect(state.limitReached, isFalse);
         expect(state.hasMore, isFalse);
-        final calls = repository.calls.length;
         await controller.loadMore();
-        expect(repository.calls.length, calls);
+        expect(repository.calls, hasLength(lastPage));
+
         final refresh = controller.refresh();
+        expect(repository.calls.last.page, 1);
+        expect(repository.calls.last.cursor, isNull);
         repository.calls.last.result.complete(
           const HomePage([entry], hasMore: false),
         );
         await refresh;
         expect(
-          container.read(homeControllerProvider(value)).limitReached,
-          isFalse,
+          container.read(homeControllerProvider(value)).items.requireValue,
+          [entry],
         );
-      },
-    );
+      });
+    }
   }
   test('refresh cancels old read and ignores late responses', () async {
     final repository = Repository();
@@ -243,38 +554,31 @@ void main() {
       );
     },
   );
-  test(
-    'duplicates on the first page do not consume the dynamic capacity',
-    () async {
-      final (container, repository, controller) = await _setup();
-      repository.calls.single.result.complete(
-        HomePage(List.filled(250, entry), hasMore: true, nextCursor: 'first'),
-      );
-      await _settle();
-      expect(container.read(homeControllerProvider(query)).items.requireValue, [
+  test('dynamics deduplicate first-page and later entries by ID', () async {
+    final (container, repository, controller) = await _setup();
+    repository.calls.single.result.complete(
+      HomePage(List.filled(250, entry), hasMore: true, nextCursor: 'first'),
+    );
+    await _settle();
+    expect(container.read(homeControllerProvider(query)).items.requireValue, [
+      entry,
+    ]);
+    final more = controller.loadMore();
+    repository.calls.last.result.complete(
+      const HomePage([
         entry,
-      ]);
-      expect(
-        container.read(homeControllerProvider(query)).limitReached,
-        isFalse,
-      );
-      final more = controller.loadMore();
-      repository.calls.last.result.complete(
-        const HomePage([
-          entry,
-          HomeEntry(id: '2', title: '第二条', kind: HomeEntryKind.dynamic),
-          HomeEntry(id: '2', title: '更新', kind: HomeEntryKind.dynamic),
-        ], hasMore: false),
-      );
-      await more;
-      final items = container
-          .read(homeControllerProvider(query))
-          .items
-          .requireValue;
-      expect(items.map((item) => item.id), ['1', '2']);
-      expect(items.last.title, '更新');
-    },
-  );
+        HomeEntry(id: '2', title: '第二条', kind: HomeEntryKind.dynamic),
+        HomeEntry(id: '2', title: '更新', kind: HomeEntryKind.dynamic),
+      ], hasMore: false),
+    );
+    await more;
+    final items = container
+        .read(homeControllerProvider(query))
+        .items
+        .requireValue;
+    expect(items.map((item) => item.id), ['1', '2']);
+    expect(items.last.title, '更新');
+  });
   test('concurrent pagination calls make a single cursor request', () async {
     final (container, repository, controller) = await _setup();
     repository.calls.single.result.complete(
@@ -604,6 +908,25 @@ void main() {
 }
 
 Future<void> _settle() => Future<void>.delayed(Duration.zero);
+
+HomeEntry _videoPost(
+  String id, {
+  String bvid = 'BV1234567890',
+  String action = '与他人联合创作',
+  String title = '合作视频',
+}) => HomeEntry(
+  id: id,
+  title: title,
+  kind: HomeEntryKind.video,
+  bvid: bvid,
+  authorMid: id,
+  authorName: '作者$id',
+  dynamicPost: DynamicPost(
+    id: id,
+    actionText: action,
+    commentTarget: const CommentTarget('42', CommentTargetType.video),
+  ),
+);
 
 Future<(ProviderContainer, Repository, HomeController)> _setup([
   HomeQuery value = query,

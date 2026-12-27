@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:ui';
 import 'dart:io';
@@ -15,7 +16,7 @@ import 'package:bilisail/features/playback/data/api_playback_repository.dart';
 import 'package:bilisail/domain/request_cancellation.dart';
 import 'package:bilisail/domain/video.dart';
 import 'package:bilisail/features/playback/presentation/playback_timeline_bar.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -30,6 +31,211 @@ const _chapters = [
 ];
 
 void main() {
+  testWidgets(
+    'progress reuses chapter labels and track boundaries until content or duration changes',
+    (tester) async {
+      final harness = _Harness()..keyByGeneration = false;
+      addTearDown(harness.trend.dispose);
+      await tester.pumpWidget(harness.build());
+      List<double> boundaries() {
+        final slider = find.byKey(const ValueKey('playback-timeline-slider'));
+        final shape =
+            SliderTheme.of(tester.element(slider)).trackShape
+                as ChapterSliderTrackShape;
+        return shape.boundaries;
+      }
+
+      final first = tester.widget<Text>(find.text('开场'));
+      final original = boundaries();
+      expect(original, [0, 1 / 3, 1]);
+      harness.position = const Duration(seconds: 23);
+      await tester.pumpWidget(harness.build());
+      expect(tester.widget<Text>(find.text('开场')), same(first));
+      expect(boundaries(), same(original));
+      harness.duration = const Duration(seconds: 40);
+      await tester.pumpWidget(harness.build());
+      expect(boundaries(), [0, .5, 1]);
+      harness.chapters = List.generate(
+        200,
+        (i) => VideoChapter(
+          title: 'section $i',
+          start: Duration(milliseconds: i * 200),
+          end: Duration(milliseconds: (i + 1) * 200),
+        ),
+      );
+      harness.rtl = true;
+      await tester.pumpWidget(harness.build());
+      expect(boundaries(), hasLength(201));
+      expect(find.text('开场'), findsNothing);
+      harness.chapters = const [];
+      await tester.pumpWidget(harness.build());
+      expect(boundaries(), [0, 1]);
+      expect(
+        find.byKey(const ValueKey('playback-chapters-menu')),
+        findsNothing,
+      );
+    },
+  );
+
+  for (final width in [560.0, 800.0]) {
+    testWidgets('reserved height follows chapters, curve and width $width', (
+      tester,
+    ) async {
+      final harness = _Harness()
+        ..width = width
+        ..chapters = const [];
+      addTearDown(harness.trend.dispose);
+      Future<void> expectHeight() async {
+        await tester.pumpWidget(harness.build());
+        final size = tester.getSize(find.byType(PlaybackTimelineBar));
+        expect(
+          size.height,
+          PlaybackTimelineBar.heightFor(
+            width: size.width,
+            duration: harness.duration,
+            chapters: harness.chapters,
+            trend: harness.trend.value,
+          ),
+        );
+        expect(tester.takeException(), isNull);
+      }
+
+      await expectHeight();
+      harness.trend.value = HighEnergyTrend(
+        step: const Duration(seconds: 1),
+        span: harness.duration,
+        points: const [HighEnergyPoint(0, 0), HighEnergyPoint(1, 1)],
+      );
+      await expectHeight();
+      harness.chapters = _chapters;
+      await expectHeight();
+      harness.chapters = const [];
+      harness.duration = const Duration(minutes: 30);
+      await expectHeight();
+    });
+  }
+
+  testWidgets('new seek and drag survive older seek completion', (
+    tester,
+  ) async {
+    final harness = _Harness()..position = const Duration(seconds: 5);
+    final first = Completer<void>();
+    final second = Completer<void>();
+    harness.seek = (position) =>
+        position.inSeconds == 20 ? first.future : second.future;
+    await tester.pumpWidget(harness.build());
+    final slider = find.byKey(const ValueKey('playback-timeline-slider'));
+    void start(double value) {
+      final bar = tester.widget<Slider>(slider);
+      bar.onChangeStart!(bar.value);
+      bar.onChanged!(value);
+    }
+
+    start(20000);
+    tester.widget<Slider>(slider).onChangeEnd!(20000);
+    await tester.pump();
+    expect(tester.widget<Slider>(slider).value, 20000);
+    start(40000);
+    first.complete();
+    await tester.pump();
+    expect(tester.widget<Slider>(slider).value, 40000);
+    tester.widget<Slider>(slider).onChangeEnd!(40000);
+    await tester.pump();
+    expect(tester.widget<Slider>(slider).value, 40000);
+    harness.position = const Duration(seconds: 21);
+    await tester.pumpWidget(harness.build());
+    expect(tester.widget<Slider>(slider).value, 40000);
+    harness.position = const Duration(seconds: 40);
+    second.complete();
+    await tester.pumpWidget(harness.build());
+    expect(tester.widget<Slider>(slider).value, 40000);
+    harness.position = const Duration(seconds: 41);
+    await tester.pumpWidget(harness.build());
+    expect(tester.widget<Slider>(slider).value, 41000);
+    expect(harness.seeks, const [Duration(seconds: 20), Duration(seconds: 40)]);
+  });
+
+  testWidgets('older seek cannot clear a newer pending seek', (tester) async {
+    final harness = _Harness();
+    final first = Completer<void>();
+    final second = Completer<void>();
+    harness.seek = (position) =>
+        position.inSeconds == 20 ? first.future : second.future;
+    await tester.pumpWidget(harness.build());
+    final slider = find.byKey(const ValueKey('playback-timeline-slider'));
+    for (final value in [20000.0, 40000.0]) {
+      final bar = tester.widget<Slider>(slider);
+      bar.onChangeStart!(bar.value);
+      bar.onChanged!(value);
+      bar.onChangeEnd!(value);
+      await tester.pump();
+    }
+    first.complete();
+    await tester.pump();
+    expect(tester.widget<Slider>(slider).value, 40000);
+    harness.position = const Duration(seconds: 40);
+    second.complete();
+    await tester.pumpWidget(harness.build());
+    expect(tester.widget<Slider>(slider).value, 40000);
+  });
+
+  testWidgets('chapter selection keeps target until confirmation', (
+    tester,
+  ) async {
+    final harness = _Harness();
+    final gate = Completer<void>();
+    harness.seek = (_) => gate.future;
+    await tester.pumpWidget(harness.build());
+    await tester.tap(find.byKey(const ValueKey('playback-chapters-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(PopupMenuItem<VideoChapter>, '主要内容'));
+    await tester.pumpAndSettle();
+    final slider = find.byKey(const ValueKey('playback-timeline-slider'));
+    expect(harness.seeks, const [Duration(seconds: 20)]);
+    expect(tester.widget<Slider>(slider).value, 20000);
+    harness.position = const Duration(seconds: 20);
+    gate.complete();
+    await tester.pumpWidget(harness.build());
+    expect(tester.widget<Slider>(slider).value, 20000);
+  });
+
+  for (final change in ['source', 'disabled', 'dispose']) {
+    testWidgets('pending seek is invalidated on $change', (tester) async {
+      final harness = _Harness()..keyByGeneration = false;
+      final gate = Completer<void>();
+      harness.seek = (_) => gate.future;
+      await tester.pumpWidget(harness.build());
+      final slider = find.byKey(const ValueKey('playback-timeline-slider'));
+      final bar = tester.widget<Slider>(slider);
+      bar.onChangeStart!(0);
+      bar.onChanged!(40000);
+      bar.onChangeEnd!(40000);
+      await tester.pump();
+      expect(tester.widget<Slider>(slider).value, 40000);
+      if (change == 'dispose') {
+        await tester.pumpWidget(const SizedBox());
+      } else {
+        if (change == 'source') {
+          harness.generation++;
+          harness.position = const Duration(seconds: 5);
+        } else {
+          harness.duration = Duration.zero;
+        }
+        await tester.pumpWidget(harness.build());
+        expect(
+          tester.widget<Slider>(slider).value,
+          change == 'source' ? 5000 : 0,
+        );
+      }
+      gate.complete();
+      await tester.pump();
+      if (change == 'source') {
+        expect(tester.widget<Slider>(slider).value, 5000);
+      }
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('chapter titles reuse measurement across progress, hover and '
       'width changes; typography and source changes invalidate', (
     tester,
@@ -421,6 +627,28 @@ void main() {
     await mouse.removePointer();
   });
 
+  testWidgets('scaled preview respects the player inset at the edge', (
+    tester,
+  ) async {
+    final harness = _Harness(width: 400, trackInset: 48);
+    await tester.pumpWidget(
+      Transform.scale(scale: 1.5, child: harness.build()),
+    );
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    final track = tester.getRect(
+      find.byKey(const ValueKey('playback-timeline-slider')),
+    );
+    await mouse.moveTo(Offset(track.left + 1, track.center.dy));
+    await tester.pump();
+    final preview = tester.getTopLeft(
+      find.byKey(const ValueKey('playback-seek-preview')),
+    );
+    final player = tester.getTopLeft(find.byKey(harness.player));
+    expect(preview.dx - player.dx, closeTo(8 * 1.5, 0.01));
+    await mouse.removePointer();
+  });
+
   testWidgets(
     'drag seeks once on release and source replacement cancels drag',
     (tester) async {
@@ -533,15 +761,18 @@ final class _SpriteTransport implements ApiTransport {
 }
 
 class _Harness {
-  _Harness({this.width = 600, this.textScale = 1});
+  _Harness({this.width = 600, this.textScale = 1, this.trackInset = 0});
   final player = GlobalKey();
   final seeks = <Duration>[];
   int previews = 0, generation = 1;
   double width, textScale;
+  final double trackInset;
   Duration duration = const Duration(seconds: 60);
   Duration position = Duration.zero;
   List<VideoChapter> chapters = _chapters;
   bool rtl = false;
+  bool keyByGeneration = true;
+  Future<void> Function(Duration)? seek;
   final trend = ValueNotifier<HighEnergyTrend?>(null);
 
   Widget build() => MaterialApp(
@@ -560,11 +791,11 @@ class _Harness {
                 child: Stack(
                   children: [
                     Positioned(
-                      left: 0,
+                      left: trackInset,
                       right: 0,
                       bottom: 40,
                       child: PlaybackTimelineBar(
-                        key: ValueKey(generation),
+                        key: ValueKey(keyByGeneration ? generation : 0),
                         position: position,
                         duration: duration,
                         buffered: const Duration(seconds: 45),
@@ -572,7 +803,10 @@ class _Harness {
                         highEnergy: trend,
                         sourceGeneration: generation,
                         playerBoundsKey: player,
-                        onSeek: seeks.add,
+                        onSeek: (position) async {
+                          seeks.add(position);
+                          await seek?.call(position);
+                        },
                         onPreviewRequest: () => previews++,
                       ),
                     ),

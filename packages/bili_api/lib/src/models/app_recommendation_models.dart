@@ -1,15 +1,16 @@
 import '../models.dart';
 
-enum ApiAppFeedbackKind { dislike, feedback }
+enum ApiAppRecommendationLoadReason {
+  initial(0),
+  tabClick(5),
+  pullDown(6),
+  refreshButton(7),
+  loadMore(8),
+  identityChanged(21);
 
-final class ApiAppFeedbackReason {
-  const ApiAppFeedbackReason({
-    required this.id,
-    required this.name,
-    required this.kind,
-  });
-  final String id, name;
-  final ApiAppFeedbackKind kind;
+  const ApiAppRecommendationLoadReason(this.flush);
+  final int flush;
+  bool get pull => this != loadMore;
 }
 
 final class ApiAppRecommendation {
@@ -17,9 +18,27 @@ final class ApiAppRecommendation {
     required this.video,
     required this.aid,
     required this.reasons,
+    required this.cardGoto,
+    required this.param,
+    this.navigationUri,
+    this.liveRoomId,
+    this.trackId,
+    this.responsePosition,
+    this.cardTrackId,
+    this.reportFields = const {},
+    this.clickTrackId,
+    this.goto,
+    this.cardType,
   });
   final ApiVideoSummary video;
-  final String aid;
+  final String? aid;
+  final String cardGoto, param;
+  final Uri? navigationUri;
+  final String? liveRoomId;
+  final String? trackId, goto, cardType, cardTrackId, clickTrackId;
+  final int? responsePosition;
+
+  final Map<String, String> reportFields;
   final List<ApiAppFeedbackReason> reasons;
 }
 

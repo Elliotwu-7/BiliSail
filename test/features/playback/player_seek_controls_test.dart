@@ -1,10 +1,15 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
+import 'package:bilisail/core/presentation/app_image_provider.dart';
+import 'package:bilisail/core/storage/image_byte_cache.dart';
 import 'package:bilisail/features/playback/domain/playback_timeline.dart';
 import 'package:bilisail/features/playback/presentation/player_seek_controls.dart';
+import 'package:bilisail/shared/ui/app_network_image.dart';
 import 'package:bilisail/shared/ui/storyboard_thumbnail.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -16,8 +21,15 @@ void main() {
     final drag = await tester.startGesture(const Offset(100, 100));
     await drag.moveBy(const Offset(100, 0));
     await tester.pump();
-    expect(state.preview.value, const Duration(seconds: 90));
-    expect(find.text('01:30 / 10:00'), findsOneWidget);
+    expect(state.preview.value, const Duration(milliseconds: 81500));
+    expect(find.text('01:21 / 10:00'), findsOneWidget);
+    expect(find.byType(Icon), findsNothing);
+    expect(
+      tester
+          .getSize(find.byKey(const ValueKey('player-swipe-seek-preview')))
+          .height,
+      lessThan(30),
+    );
     final card = tester.getRect(
       find.byKey(const ValueKey('player-swipe-seek-preview')),
     );
@@ -28,12 +40,12 @@ void main() {
     state.position = const Duration(seconds: 65);
     await drag.moveBy(const Offset(-40, 0));
     await tester.pump();
-    expect(state.preview.value, const Duration(seconds: 78));
+    expect(state.preview.value, const Duration(milliseconds: 72900));
     expect(state.requests, 1);
     expect(state.seeks, isEmpty);
     await drag.up();
     await tester.pump();
-    expect(state.seeks, [const Duration(seconds: 78)]);
+    expect(state.seeks, [const Duration(milliseconds: 72900)]);
     expect(state.preview.value, isNull);
     expect(
       find.byKey(const ValueKey('player-swipe-seek-preview')),
@@ -83,12 +95,12 @@ void main() {
       await drag.moveBy(const Offset(.1, 0));
       await tester.pump();
     }
-    expect(state.preview.value, const Duration(seconds: 69));
+    expect(state.preview.value, const Duration(milliseconds: 66450));
     expect(state.requests, 1);
     expect(state.seeks, isEmpty);
     expect(builds, before);
     await drag.up();
-    expect(state.seeks, [const Duration(seconds: 69)]);
+    expect(state.seeks, [const Duration(milliseconds: 66450)]);
   });
 
   testWidgets('returning to the anchor does not send a redundant seek', (
@@ -117,7 +129,7 @@ void main() {
         await first.moveBy(const Offset(100, 0));
         await first.up();
         await tester.pump();
-        expect(state.preview.value, const Duration(seconds: 90));
+        expect(state.preview.value, const Duration(milliseconds: 81500));
         expect(
           find.byKey(const ValueKey('player-swipe-seek-preview')),
           findsNothing,
@@ -133,7 +145,7 @@ void main() {
         await tester.pump();
         firstSeek.complete();
         await tester.pump();
-        expect(state.preview.value, const Duration(seconds: 78));
+        expect(state.preview.value, const Duration(milliseconds: 72900));
         expect(
           find.byKey(const ValueKey('player-swipe-seek-preview')),
           releaseSecond ? findsNothing : findsOneWidget,
@@ -146,8 +158,8 @@ void main() {
         await tester.pump();
         expect(state.preview.value, isNull);
         expect(state.seeks, [
-          const Duration(seconds: 90),
-          const Duration(seconds: 78),
+          const Duration(milliseconds: 81500),
+          const Duration(milliseconds: 72900),
         ]);
       },
     );
@@ -163,7 +175,7 @@ void main() {
       await drag.moveBy(const Offset(100, 0));
       await drag.up();
       await tester.pump();
-      expect(state.preview.value, const Duration(seconds: 90));
+      expect(state.preview.value, const Duration(milliseconds: 81500));
       switch (action) {
         case 'source':
           await tester.pumpWidget(_app(state, generation: 2));
@@ -183,7 +195,7 @@ void main() {
       pendingSeek.complete();
       await tester.pump();
       if (action != 'dispose') expect(state.preview.value, isNull);
-      expect(state.seeks, [const Duration(seconds: 90)]);
+      expect(state.seeks, [const Duration(milliseconds: 81500)]);
       expect(tester.takeException(), isNull);
       if (action == 'background') {
         tester.binding.handleAppLifecycleStateChanged(
@@ -211,7 +223,7 @@ void main() {
       expect(state.requests, 0);
       expect(state.seeks, isEmpty);
       await tester.dragFrom(const Offset(100, 100), const Offset(80, 0));
-      expect(state.seeks, [const Duration(seconds: 84)]);
+      expect(state.seeks, [const Duration(milliseconds: 77200)]);
     },
   );
 
@@ -330,10 +342,94 @@ void main() {
   }
 
   testWidgets(
+    'shows only time until the current sprite loads, including sheet changes',
+    (tester) async {
+      final first = _ManualImageCompleter();
+      final second = _ManualImageCompleter();
+      final cache = _imageCache(first);
+      cache.decoded.putIfAbsent(
+        AppImageProvider(
+          cache: cache,
+          url: 'https://i0.hdslb.com/second.jpg',
+          cacheWidth: 1280,
+          cacheHeight: 1280,
+        ),
+        () => second,
+      );
+      final storyboard = VideoStoryboard(
+        columns: 1,
+        rows: 1,
+        tileWidth: 160,
+        tileHeight: 90,
+        images: [
+          Uri.parse('https://i0.hdslb.com/test.jpg'),
+          Uri.parse('https://i0.hdslb.com/second.jpg'),
+        ],
+        times: const [Duration.zero, Duration(seconds: 50)],
+      );
+      final state = _State()..position = const Duration(seconds: 10);
+      await tester.pumpWidget(
+        _app(state, storyboard: storyboard, cache: cache),
+      );
+      final drag = await tester.startGesture(const Offset(100, 100));
+      await drag.moveBy(const Offset(100, 0));
+      await tester.pumpAndSettle();
+
+      void expectOnlyTime(String text) {
+        expect(find.text(text), findsOneWidget);
+        expect(find.byType(RawImage), findsNothing);
+        expect(find.byType(Icon), findsNothing);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('player-swipe-seek-preview')))
+              .height,
+          lessThan(30),
+        );
+      }
+
+      expect(first.hasListeners, isTrue);
+      expectOnlyTime('00:31 / 10:00');
+      final image = await tester.runAsync(
+        () => createTestImage(width: 160, height: 90),
+      );
+      if (image == null) throw StateError('Missing image');
+      first.show(image);
+      await tester.pumpAndSettle();
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(
+        tester.getSize(find.byType(StoryboardThumbnail)).height,
+        closeTo(56.25, .01),
+      );
+      expect(find.text('00:31 / 10:00'), findsOneWidget);
+
+      await drag.moveBy(const Offset(100, 0));
+      await tester.pumpAndSettle();
+      expect(second.hasListeners, isTrue);
+      expectOnlyTime('00:53 / 10:00');
+      second.fail();
+      await tester.pumpAndSettle();
+      expectOnlyTime('00:53 / 10:00');
+
+      await drag.moveBy(const Offset(-100, 0));
+      await tester.pump();
+      expect(find.byType(RawImage), findsOneWidget);
+      expect(find.text('00:31 / 10:00'), findsOneWidget);
+      expect(state.requests, 1);
+      expect(state.seeks, isEmpty);
+      await drag.up();
+      expect(state.seeks, [const Duration(milliseconds: 31500)]);
+      await tester.pumpWidget(const SizedBox());
+      expect(tester.takeException(), isNull);
+      await cache.close();
+    },
+  );
+
+  testWidgets(
     'late storyboard uses the current target without restarting drag',
     (tester) async {
+      final cache = await _loadedImageCache(tester);
       final state = _State();
-      await tester.pumpWidget(_app(state));
+      await tester.pumpWidget(_app(state, cache: cache));
       final drag = await tester.startGesture(const Offset(100, 100));
       await drag.moveBy(const Offset(100, 0));
       await tester.pump();
@@ -346,7 +442,9 @@ void main() {
         images: [Uri.parse('https://i0.hdslb.com/test.jpg')],
         times: const [Duration.zero, Duration(seconds: 80)],
       );
-      await tester.pumpWidget(_app(state, storyboard: storyboard));
+      await tester.pumpWidget(
+        _app(state, storyboard: storyboard, cache: cache),
+      );
       final thumbnail = tester.widget<StoryboardThumbnail>(
         find.byType(StoryboardThumbnail),
       );
@@ -359,11 +457,12 @@ void main() {
       final image = tester.getRect(find.byType(StoryboardThumbnail));
       expect(time.left, closeTo(image.left, .01));
       expect(time.right, closeTo(image.right, .01));
-      expect(find.text('01:30 / 10:00'), findsOneWidget);
+      expect(find.text('01:21 / 10:00'), findsOneWidget);
       expect(state.requests, 1);
       await drag.up();
-      expect(state.seeks, [const Duration(seconds: 90)]);
+      expect(state.seeks, [const Duration(milliseconds: 81500)]);
       await tester.pumpWidget(const SizedBox());
+      await cache.close();
     },
   );
 
@@ -371,6 +470,7 @@ void main() {
     testWidgets('preview fits $size while preserving image proportions', (
       tester,
     ) async {
+      final cache = await _loadedImageCache(tester);
       final state = _State();
       final storyboard = VideoStoryboard(
         columns: 1,
@@ -386,6 +486,7 @@ void main() {
           width: size.width,
           height: size.height,
           storyboard: storyboard,
+          cache: cache,
         ),
       );
       final drag = await tester.startGesture(Offset(20, size.height / 2));
@@ -409,6 +510,7 @@ void main() {
       expect(tester.takeException(), isNull);
       await drag.up();
       await tester.pumpWidget(const SizedBox());
+      await cache.close();
     });
   }
 
@@ -442,6 +544,39 @@ class _State {
   Completer<void>? nextSeek;
 }
 
+class _ManualImageCompleter extends ImageStreamCompleter {
+  void show(ui.Image image) => setImage(ImageInfo(image: image));
+
+  void fail() => reportError(exception: StateError('Sprite load failed'));
+}
+
+AppImageCache _imageCache(ImageStreamCompleter completer) {
+  final cache = AppImageCache(
+    ImageByteCache(
+      directory: () async => throw const FileSystemException('No disk in test'),
+      loader: (_, _) async => throw StateError('Unexpected image request'),
+    ),
+  );
+  cache.decoded.putIfAbsent(
+    AppImageProvider(
+      cache: cache,
+      url: 'https://i0.hdslb.com/test.jpg',
+      cacheWidth: 1280,
+      cacheHeight: 1280,
+    ),
+    () => completer,
+  );
+  return cache;
+}
+
+Future<AppImageCache> _loadedImageCache(WidgetTester tester) async {
+  final image = await tester.runAsync(
+    () => createTestImage(width: 320, height: 90),
+  );
+  if (image == null) throw StateError('Missing image');
+  return _imageCache(_ManualImageCompleter()..show(image));
+}
+
 Widget _app(
   _State state, {
   bool enabled = true,
@@ -451,34 +586,38 @@ Widget _app(
   double height = 200,
   double textScale = 1,
   VideoStoryboard? storyboard,
+  AppImageCache? cache,
   Widget? picture,
-}) => MaterialApp(
-  home: MediaQuery(
-    data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
-    child: Scaffold(
-      body: Align(
-        alignment: Alignment.topLeft,
-        child: SizedBox(
-          width: width,
-          height: height,
-          child: PlayerSeekControls(
-            enabled: enabled,
-            sourceGeneration: generation,
-            position: () => state.position,
-            duration: duration,
-            preview: state.preview,
-            onSeek: (position) async {
-              state.seeks.add(position);
-              final gate = state.nextSeek;
-              state.nextSeek = null;
-              if (gate != null) await gate.future;
-            },
-            onPreviewRequest: () => state.requests++,
-            storyboard: storyboard,
-            child: picture ?? const ColoredBox(color: Colors.blue),
+}) {
+  final app = MaterialApp(
+    home: MediaQuery(
+      data: MediaQueryData(textScaler: TextScaler.linear(textScale)),
+      child: Scaffold(
+        body: Align(
+          alignment: Alignment.topLeft,
+          child: SizedBox(
+            width: width,
+            height: height,
+            child: PlayerSeekControls(
+              enabled: enabled,
+              sourceGeneration: generation,
+              position: () => state.position,
+              duration: duration,
+              preview: state.preview,
+              onSeek: (position) async {
+                state.seeks.add(position);
+                final gate = state.nextSeek;
+                state.nextSeek = null;
+                if (gate != null) await gate.future;
+              },
+              onPreviewRequest: () => state.requests++,
+              storyboard: storyboard,
+              child: picture ?? const ColoredBox(color: Colors.blue),
+            ),
           ),
         ),
       ),
     ),
-  ),
-);
+  );
+  return cache == null ? app : AppImageCacheScope(cache: cache, child: app);
+}

@@ -75,6 +75,14 @@ android {
     compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
+    // Test and production launchers coexist, including local Release builds.
+    sourceSets.getByName("main").res.srcDir(
+        if (isDevelopmentBuild) "src/tvDevelopment/res" else "src/tvProduction/res",
+    )
+    if (!isDevelopmentBuild && !usePreviewSigning) {
+        sourceSets.getByName("release").manifest.srcFile("src/directRelease/AndroidManifest.xml")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -116,11 +124,6 @@ android {
     }
 }
 
-dependencies {
-    testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
-}
-
 // Debug builds need no release credentials; release builds must never silently
 // switch to a new debug key when the fixed signing configuration is missing.
 tasks.matching { it.name == "preReleaseBuild" }.configureEach {
@@ -139,5 +142,27 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+apply(from = rootProject.file("patches/media_kit/android-audio.gradle"))
+
+dependencies {
+    implementation("androidx.media3:media3-exoplayer:1.9.2")
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
+}
+
+// The CI cache writer builds one APK. Resolve all Android release engine JARs
+// using the Flutter plugin's pinned dependencies without building another APK.
+tasks.register("warmFlutterReleaseEngines") {
+    val modules = setOf("arm64_v8a_release", "armeabi_v7a_release", "x86_64_release")
+    val engines = configurations["releaseApi"].dependencies.filter {
+        it.group == "io.flutter" && it.name in modules
+    }
+    val artifacts = configurations.detachedConfiguration(*engines.toTypedArray())
+    doLast {
+        check(engines.map { it.name }.toSet() == modules) { "Expected all Flutter Android release engines" }
+        artifacts.resolve().forEach { logger.lifecycle("Cached ${it.name}") }
+    }
 }
 

@@ -59,6 +59,139 @@ Map<String, Object?> post({
 };
 void main() {
   for (final home in [true, false]) {
+    test(
+      '${home ? 'home' : 'space'} keeps direct and forwarded avatar pendants',
+      () async {
+        final item = post(id: '2');
+        final modules = item['modules'] as Map<String, Object?>;
+        item['modules'] = <String, Object?>{
+          ...modules,
+          'module_author': <String, Object?>{
+            ...modules['module_author'] as Map<String, Object?>,
+            'pendant': {
+              'image': '//i0.hdslb.com/static.png',
+              'image_enhance': '//i0.hdslb.com/animated.webp',
+            },
+          },
+        };
+        final api = BiliApiClient(
+          transport: DynamicTransport([post(id: '1', original: item), item]),
+        );
+        final posts = home
+            ? (await HomeClient(api).load(
+                channel: 'dynamic',
+                section: '全部',
+                page: 1,
+              )).items.map((e) => e.dynamicPost!).toList()
+            : (await ProfileClient(
+                api,
+              ).loadDynamics('2')).items.map((e) => e.dynamicPost!).toList();
+        expect(posts.first.authorPendantUrl, isNull);
+        expect(
+          posts.first.original?.authorPendantUrl.toString(),
+          'https://i0.hdslb.com/animated.webp',
+        );
+        expect(
+          posts.last.authorPendantUrl.toString(),
+          'https://i0.hdslb.com/animated.webp',
+        );
+      },
+    );
+
+    for (final type in [
+      'DYNAMIC_TYPE_LIVE',
+      'DYNAMIC_TYPE_LIVE_RCMD',
+      'DYNAMIC_TYPE_SUBSCRIPTION_NEW',
+    ]) {
+      for (final forwarded in [true, false]) {
+        test(
+          '${home ? 'home' : 'space'} $type ${forwarded ? 'original' : 'direct'} has a live room link',
+          () async {
+            const roomId = '900719925474099312345';
+            final recommendation = {
+              'content': jsonEncode({
+                'live_play_info': {
+                  'room_id': roomId,
+                  'cover': '//i0.hdslb.com/live.png',
+                },
+              }),
+            };
+            final live = {
+              ...post(
+                major: {
+                  if (type == 'DYNAMIC_TYPE_LIVE')
+                    'live': {'id': roomId, 'desc_first': '直播分区'}
+                  else if (type == 'DYNAMIC_TYPE_LIVE_RCMD')
+                    'live_rcmd': recommendation
+                  else
+                    'subscription_new': {'live_rcmd': recommendation},
+                },
+              ),
+              'type': type,
+            };
+            final api = BiliApiClient(
+              transport: DynamicTransport([
+                forwarded ? post(id: '1', original: live) : live,
+              ]),
+            );
+            final entry = home
+                ? (await HomeClient(api).load(
+                    channel: 'dynamic',
+                    section: '全部',
+                    page: 1,
+                  )).items.single.dynamicPost
+                : (await ProfileClient(
+                    api,
+                  ).loadDynamics('2')).items.single.dynamicPost;
+            final value = forwarded ? entry?.original : entry;
+            expect(value?.typeLabel, '直播');
+            expect(value?.linkTitle, '直播间');
+            expect(
+              value?.linkUrl.toString(),
+              'https://live.bilibili.com/$roomId',
+            );
+            if (type == 'DYNAMIC_TYPE_LIVE') {
+              expect(value?.linkDescription, '直播分区');
+            }
+          },
+        );
+      }
+    }
+  }
+  test(
+    'invalid room IDs and malformed recommendation JSON do not invent live links',
+    () async {
+      for (final major in [
+        {
+          'live': {'id': 12.0, 'title': '无效直播'},
+        },
+        {
+          'live': {'id': '0', 'title': '无效直播'},
+        },
+        {
+          'live_rcmd': {'content': 'invalid json'},
+        },
+        {
+          'live_rcmd': {
+            'content': jsonEncode({
+              'live_play_info': {'room_id': -1},
+            }),
+          },
+        },
+        {
+          'live_rcmd': {'content': 'x' * 65537},
+        },
+      ]) {
+        final value = (await ProfileClient(
+          BiliApiClient(
+            transport: DynamicTransport([post(id: '12', major: major)]),
+          ),
+        ).loadDynamics('2')).items.single.dynamicPost;
+        expect(value?.linkUrl.toString(), 'https://t.bilibili.com/12');
+      }
+    },
+  );
+  for (final home in [true, false]) {
     for (final opus in [true, false]) {
       test(
         '${home ? 'home' : 'space'} ${opus ? 'opus' : 'draw'} keeps valid picture ratios',
@@ -305,11 +438,16 @@ void main() {
                 'text': '链接',
                 'jump_url': 'file:///secret',
               },
+              {
+                'type': 'RICH_TEXT_NODE_TYPE_WEB',
+                'text': 'UP主空间',
+                'jump_url': 'bilibili://space/9007199254740993',
+              },
             ],
             major: {
               'draw': {
                 'items': List.generate(
-                  12,
+                  20,
                   (i) => {'src': '//i0.hdslb.com/$i.jpg'},
                 ),
               },
@@ -328,7 +466,7 @@ void main() {
               ).loadDynamics('2')).items.single.dynamicPost!;
         expect(p.id, '900719925474099312345');
         expect(p.authorId, '900719925474099312346');
-        expect(p.text, '前[大][坏]未知@用户#话题#链接');
+        expect(p.text, '前[大][坏]未知@用户#话题#链接UP主空间');
         expect(p.spans[1].kind, ApiDynamicTextKind.emoji);
         expect(p.spans[1].emojiSize, 2);
         expect(p.spans[1].imageUrl?.scheme, 'https');
@@ -336,7 +474,11 @@ void main() {
         expect(p.spans[4].userId, '123');
         expect(p.spans[5].userId, isNull);
         expect(p.spans[6].linkUrl, isNull);
-        expect(p.imageUrls.length, 9);
+        expect(
+          p.spans[7].linkUrl,
+          Uri.parse('bilibili://space/9007199254740993'),
+        );
+        expect(p.imageUrls.length, 18);
         expect(p.likeCount, isNull);
         expect(p.commentCount, 4);
         expect(() => p.imageUrls.clear(), throwsUnsupportedError);

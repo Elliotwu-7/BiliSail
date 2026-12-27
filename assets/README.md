@@ -1,5 +1,11 @@
 # 本地视觉资源来源
 
+## 抖音美好体
+
+按用户指定原样复制 [`DouyinSansBold.ttf`](fonts/douyin_sans/DouyinSansBold.ttf)。文件版本为 1.01，SHA-256 为 `fbecfacdfac33982774e301073a8d357a09c698cd3134bb6ddec0f5bfc268fa1`，与[字节跳动官方仓库的字体文件](https://github.com/bytedance/fonts/blob/327565b61501d7a6d4902ed6ce417a7bd2ae54e6/DouyinSans/DouyinSansBold.ttf)一致。Flutter 字体族名为 `Douyin Sans`，唯一字型按字体的字重元数据注册为 400。
+
+字体使用 SIL Open Font License 1.1。[上游版权声明与许可证](https://github.com/bytedance/fonts/blob/327565b61501d7a6d4902ed6ce417a7bd2ae54e6/DouyinSans/OFL.txt)随应用打包，并在许可证页展示。仓库内的 [OFL.txt](fonts/douyin_sans/OFL.txt)整理了换行与行尾空白，保留版权声明和许可证全文。
+
 ## HarmonyOS Sans
 
 按用户指定，从 `C:\Users\14562\Desktop\HarmonyOS+Sans\HarmonyOS Sans\HarmonyOS_Sans_SC` 采用 `HarmonyOS_Sans_SC_Regular.ttf`、`HarmonyOS_Sans_SC_Medium.ttf`、`HarmonyOS_Sans_SC_Bold.ttf`，版本均为 1.0，分别注册 400、500、700 字重，应用字体族名为 `HarmonyOS Sans`。简体中文版本已核对中英文界面示例字符无缺字；字体文件原样复制，不做裁剪或修改。
@@ -24,7 +30,7 @@ SHA-256 见 [来源哈希](fonts/alibaba_puhuiti/source_hashes.json)。用户目
 
 视觉参考取自 [Bilibili 官网](https://www.bilibili.com/)及其[官方下载中心](https://app.bilibili.com/)公开加载的图标，官网原图没有内置到应用。参考 URL、采用范围、生成提示词、最终 SHA-256 与浅色／深色多尺寸预览见 [品牌资源说明](branding/README.md)。本记录不表示取得 Bilibili 品牌授权。
 
-Windows ICO、Android 各密度 PNG 和 macOS AppIcon PNG 由品牌原图等比缩放生成；复现命令：`uv run --with pillow==12.3.0 python tool/generate_app_icons.py`。MSIX 打包沿用 `tool/build-release.ps1`，从同一原图生成普通及两种主题的 unplated 资源。生成工具仅为开发工具，不新增应用运行依赖。
+Windows ICO、Android 各密度 PNG 和 macOS AppIcon PNG 由品牌原图等比缩放生成；复现命令：`uv run --with pillow==12.3.0 --with resvg-py==0.5.0 python tool/generate_app_icons.py`。2026-10-30 增加可选粉红小电视，使用固定提交的 Simple Icons Bilibili SVG（CC0），保留源图、许可、1254px 渲染图与平台尺寸；不提供蓝色版本，详见[品牌说明](branding/README.md#可选图标2026-10-30)。MSIX 打包沿用 `tool/build-release.ps1`，从默认品牌原图生成普通及两种主题的 unplated 资源。生成工具仅为开发工具，不新增应用运行依赖。
 
 ## UWP 业务图标
 

@@ -6,6 +6,7 @@ import 'package:flutter/widgets.dart';
 
 import '../../core/presentation/app_image_provider.dart';
 import '../../core/presentation/workspace_activity.dart';
+import '../../core/presentation/television_scope.dart';
 import '../../core/storage/image_byte_cache.dart';
 
 final class AppImageCacheScope extends InheritedNotifier<AppImageCache> {
@@ -129,7 +130,9 @@ final class AppNetworkImage extends StatefulWidget {
     this.semanticLabel,
     this.cacheWidth,
     this.cacheHeight,
-  });
+    this.maxRetries = 0,
+    this.viewerOriginal,
+  }) : assert(maxRetries >= 0);
   final String url;
   final double? width, height;
   final BoxFit? fit;
@@ -140,6 +143,13 @@ final class AppNetworkImage extends StatefulWidget {
   final bool excludeFromSemantics;
   final String? semanticLabel;
   final int? cacheWidth, cacheHeight;
+  // The untransformed source for an image that opens in the shared viewer.
+  final Uri? viewerOriginal;
+
+  /// Additional attempts for failed valid URLs, paused outside the viewport.
+  ///
+  /// The budget belongs to this widget's URL, decode size and cache scope.
+  final int maxRetries;
 
   @override
   State<AppNetworkImage> createState() => _AppNetworkImageState();
@@ -151,12 +161,19 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
   StreamSubscription<void>? _capacitySubscription;
   AppImageCache? _waitingCache;
   bool _active = true;
+  bool _economy = false;
   bool _visible = false;
   ImageLoadPriority _priority = ImageLoadPriority.prefetch;
   bool _visibilityChecked = false;
   bool _retryScheduled = false;
+  Timer? _loadRetryTimer;
+  ({Object error, StackTrace? stack})? _loadFailure;
+  int _loadRetries = 0;
   bool _hasFrame = false;
+  int? _trimRevision;
   ImageProvider<Object>? _provider;
+  (AppImageCache?, int?, String, int?, int?, Uri?)? _providerConfiguration;
+  Widget? _image;
   _RetainedImageProvider? _source;
   int _attempt = 0;
   RenderBox? _visibilityBox;
@@ -167,6 +184,9 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
   void didChangeDependencies() {
     super.didChangeDependencies();
     final wasActive = _active;
+    final economy = TelevisionScope.maybeOf(context)?.economy == true;
+    if (_economy != economy) _visibilityChecked = false;
+    _economy = economy;
     _active =
         TickerMode.valuesOf(context).enabled &&
         WorkspaceActivity.isVisible(context);
@@ -180,7 +200,12 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
     if (!_active) {
       _visible = false;
       _stopWaiting();
+      _cancelLoadRetry();
       _source?.releaseDemand();
+      if (_economy) {
+        _hasFrame = false;
+        _releaseSource();
+      }
       _imageVisibilityChecks.pending.remove(this);
     } else if (!wasActive ||
         resized ||
@@ -193,12 +218,15 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
   @override
   void didUpdateWidget(AppNetworkImage oldWidget) {
     super.didUpdateWidget(oldWidget);
+    _image = null;
     // Configuration updates do not reparent the element. Scroll dependencies
     // and activate/deactivate own ancestry changes; layout owns size changes.
     if (oldWidget.url != widget.url ||
         oldWidget.cacheWidth != widget.cacheWidth ||
-        oldWidget.cacheHeight != widget.cacheHeight) {
+        oldWidget.cacheHeight != widget.cacheHeight ||
+        oldWidget.viewerOriginal != widget.viewerOriginal) {
       _stopWaiting();
+      _resetLoadRetries();
       _hasFrame = false;
       _provider = null;
       _releaseSource();
@@ -208,6 +236,7 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
     if (oldWidget.width != widget.width || oldWidget.height != widget.height) {
       _scheduleVisibilityCheck();
     }
+    if (oldWidget.maxRetries != widget.maxRetries) _resetLoadRetries();
   }
 
   bool _syncScrollPositions() {
@@ -306,12 +335,12 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
           // transforming axis-aligned bounds would overestimate rotated images.
           final bounds = MatrixUtils.transformRect(transform, paintBounds);
           final viewportBounds = geometry.bounds(entry.viewport);
-          final viewport = viewportBounds.inflate(160);
+          final viewport = viewportBounds.inflate(_economy ? 80 : 160);
           if (!bounds.overlaps(viewport)) visible = false;
           if (!bounds.overlaps(viewportBounds)) inViewport = false;
           // Keep a ready frame during page swipes, but release it for inner
           // scrolling or outer vertical clipping.
-          if (entry.insidePage
+          if (entry.insidePage || _economy
               ? !bounds.overlaps(viewport)
               : bounds.bottom <= viewport.top ||
                     bounds.top >= viewport.bottom) {
@@ -349,6 +378,7 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
     _priority = priority;
     _source?.setPriority(priority);
     if (!visible) {
+      _cancelLoadRetry();
       _source?.releaseDemand();
       if (!_hasFrame && _source?.hasCachedFrame != true) {
         _releaseSource();
@@ -363,11 +393,52 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
         (_hasFrame || _source?.hasCachedFrame == true);
     if (visible != _visible || releaseFrame) {
       if (!visible) _stopWaiting();
-      setState(() {
-        _visible = visible;
-        if (releaseFrame) _hasFrame = false;
-      });
+      _visible = visible;
+      // A ready frame already stays on screen during page swipes/restoration.
+      // Demand/geometry changes alone do not change its rendered subtree.
+      if (!_hasFrame || releaseFrame) {
+        setState(() {
+          if (releaseFrame) _hasFrame = false;
+        });
+      }
     }
+    if (visible) _scheduleLoadRetry();
+  }
+
+  void _cancelLoadRetry() {
+    _loadRetryTimer?.cancel();
+    _loadRetryTimer = null;
+  }
+
+  void _resetLoadRetries() {
+    _cancelLoadRetry();
+    _loadFailure = null;
+    _loadRetries = 0;
+  }
+
+  void _scheduleLoadRetry() {
+    if (_loadRetryTimer != null ||
+        _loadFailure == null ||
+        !_active ||
+        !_visible ||
+        _loadRetries >= widget.maxRetries) {
+      return;
+    }
+    // Keep transient CDN failures bounded without immediately replaying a burst
+    // of failed covers. Queue admission has its separate capacity listener.
+    final delay = Duration(milliseconds: 500 * (1 << _loadRetries));
+    _loadRetryTimer = Timer(delay, () {
+      _loadRetryTimer = null;
+      if (!mounted || !_active || !_visible || _loadFailure == null) return;
+      setState(() {
+        ++_loadRetries;
+        _loadFailure = null;
+        _hasFrame = false;
+        // A new Image state and lease must not reuse the failed completer.
+        _releaseSource();
+        ++_attempt;
+      });
+    });
   }
 
   void _stopWaiting() {
@@ -420,13 +491,23 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
   }
 
   void _releaseSource() {
+    _image = null;
     _source?.release();
     _source = null;
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final cache = AppImageCacheScope.maybeOf(context);
+  ImageProvider<Object>? _resolveProvider(AppImageCache? cache) {
+    final configuration = (
+      cache,
+      cache?.bytes.generation,
+      widget.url,
+      widget.cacheWidth,
+      widget.cacheHeight,
+      widget.viewerOriginal,
+    );
+    if (_providerConfiguration == configuration) return _provider;
+    _resetLoadRetries();
+    _providerConfiguration = configuration;
     final source = Uri.tryParse(widget.url);
     final normalized = source != null && source.scheme == 'http'
         ? source.replace(scheme: 'https').toString()
@@ -437,12 +518,7 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
         uri.userInfo.isNotEmpty ||
         uri.host.isEmpty) {
       _provider = null;
-      return widget.errorBuilder?.call(
-            context,
-            const ImageLoadCancelled(),
-            StackTrace.empty,
-          ) ??
-          const SizedBox.shrink();
+      return null;
     }
     final provider = cache == null || !ImageByteCache.isPublicImageUri(uri)
         ? ResizeImage.resizeIfNeeded(
@@ -458,13 +534,33 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
             url: normalized,
             cacheWidth: widget.cacheWidth,
             cacheHeight: widget.cacheHeight,
+            viewerOriginal: widget.viewerOriginal,
           );
+    return _provider = provider;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cache = AppImageCacheScope.maybeOf(context);
+    if (!_active && _trimRevision != cache?.trimRevision) {
+      _hasFrame = false;
+      _releaseSource();
+    }
+    _trimRevision = cache?.trimRevision;
+    final provider = _resolveProvider(cache);
+    if (provider == null) {
+      return widget.errorBuilder?.call(
+            context,
+            const ImageLoadCancelled(),
+            StackTrace.empty,
+          ) ??
+          const SizedBox.shrink();
+    }
     if (_source case final previous? when previous.provider != provider) {
       _releaseSource();
       _hasFrame = false;
       ++_attempt;
     }
-    _provider = provider;
     // Cached pixels can appear in the first build of a lazy-list child. The
     // first layout still releases an offscreen frame, preventing permanent
     // leases outside the viewport or loading any uncached hidden image.
@@ -494,6 +590,23 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
   }
 
   Widget _buildImage(_RetainedImageProvider retained, AppImageCache? cache) {
+    if (_loadFailure case final failure?) {
+      return _buildLoadError(context, failure.error, failure.stack);
+    }
+    return _image ??= _createImage(retained, cache);
+  }
+
+  Widget _buildLoadError(
+    BuildContext context,
+    Object error,
+    StackTrace? stack,
+  ) {
+    final builder = widget.errorBuilder;
+    if (builder != null) return builder(context, error, stack);
+    Error.throwWithStackTrace(error, stack ?? StackTrace.current);
+  }
+
+  Widget _createImage(_RetainedImageProvider retained, AppImageCache? cache) {
     final image = Image(
       key: ValueKey(_attempt),
       image: retained.image,
@@ -509,14 +622,20 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
           _waitForCapacity(cache);
           return _placeholder(context);
         }
-        final builder = widget.errorBuilder;
-        if (builder != null) return builder(context, error, stack);
-        Error.throwWithStackTrace(error, stack ?? StackTrace.current);
+        if (widget.maxRetries > 0 && identical(_source, retained)) {
+          _loadFailure = (error: error, stack: stack);
+          _scheduleLoadRetry();
+        }
+        return _buildLoadError(context, error, stack);
       },
       loadingBuilder: widget.loadingBuilder,
       frameBuilder: (context, child, frame, synchronous) {
         _hasFrame = frame != null;
-        if (_hasFrame) retained.releaseDemand();
+        if (_hasFrame) {
+          _loadFailure = null;
+          _cancelLoadRetry();
+          retained.releaseDemand();
+        }
         return widget.frameBuilder?.call(context, child, frame, synchronous) ??
             child;
       },
@@ -529,6 +648,7 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
 
   @override
   void deactivate() {
+    _cancelLoadRetry();
     _imageVisibilityChecks.pending.remove(this);
     for (final position in _positions) {
       _imageScrollObservers[position]?.remove(this);
@@ -549,6 +669,7 @@ final class _AppNetworkImageState extends State<AppNetworkImage> {
 
   @override
   void dispose() {
+    _cancelLoadRetry();
     _stopWaiting();
     _releaseSource();
     super.dispose();

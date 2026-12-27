@@ -1,3 +1,4 @@
+import 'package:bilisail/shared/ui/workspace_link.dart';
 import 'package:bilisail/features/video/application/video_author_controller.dart';
 
 import '../../support/follow_repository_fake.dart';
@@ -5,6 +6,8 @@ import '../../support/follow_repository_fake.dart';
 import 'dart:async';
 
 import 'package:bilisail/domain/app_failure.dart';
+import 'package:bilisail/domain/dynamic_post.dart';
+import 'package:bilisail/core/platform/external_links.dart';
 
 import 'package:bilisail/domain/request_cancellation.dart';
 import 'package:bilisail/domain/user.dart';
@@ -15,7 +18,7 @@ import 'package:bilisail/features/auth/domain/auth_repository.dart';
 import 'package:bilisail/features/profile/application/profile_controller.dart';
 import 'package:bilisail/features/profile/domain/profile_repository.dart';
 import 'package:bilisail/features/profile/presentation/profile_screen.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
@@ -52,6 +55,149 @@ void main() {
     container.dispose();
     auth.stream.close();
   });
+  testWidgets('space dynamic and forwarded live cards open the room callback', (
+    tester,
+  ) async {
+    final opened = <RoomId>[], browser = <Uri>[];
+    final live = DynamicPost(
+      id: '91',
+      linkTitle: '空间直播间',
+      linkUrl: Uri.parse('https://live.bilibili.com/12'),
+    );
+    for (final forwarded in [false, true]) {
+      repo.items = [
+        ProfileEntry(
+          id: '90',
+          kind: ProfileEntryKind.dynamic,
+          title: '',
+          dynamicPost: forwarded ? DynamicPost(id: '90', original: live) : live,
+        ),
+      ];
+      repo.hasMore = false;
+      controller.select(ProfileSection.dynamics);
+      await controller.load(refresh: true);
+      await tester.pumpWidget(
+        UncontrolledProviderScope(
+          container: container,
+          child: ProviderScope(
+            overrides: [
+              workspaceContentLinksProvider.overrideWithValue(
+                WorkspaceContentLinks((location) {
+                  opened.add(RoomId(Uri.parse(location).pathSegments.last));
+                }),
+              ),
+              webLinkOpenerProvider.overrideWithValue((uri) async {
+                browser.add(uri);
+                return true;
+              }),
+            ],
+            child: MaterialApp(
+              home: Scaffold(
+                body: ProfileScreen(
+                  id: id,
+                  initialSection: ProfileSection.dynamics,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('空间直播间'));
+      await tester.tap(find.text('空间直播间'));
+      await tester.pumpAndSettle();
+    }
+    expect(opened, [const RoomId('12'), const RoomId('12')]);
+    expect(browser, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+  test(
+    'details failure preserves the basic card and list; retry recovers',
+    () async {
+      repo.detailsFailure = const AppFailure(AppFailureKind.network, '资料失败');
+      await controller.loadDetails();
+      expect(state().detailsMessage, '资料失败');
+      expect(state().profile?.name, '个人主页');
+      expect(state().current.items, [entry]);
+      repo.detailsFailure = null;
+      await controller.loadDetails();
+      expect(state().details?.gender, '保密');
+      expect(state().detailsMessage, isNull);
+    },
+  );
+  test('details refresh and account change reject late enrichment', () async {
+    final pending = repo.detailsPending = Completer<ProfileSpaceDetails>();
+    final old = controller.loadDetails();
+    final read = repo.detailsRead;
+    repo.detailsPending = null;
+    await controller.loadDetails();
+    expect(read?.isCancelled, true);
+    pending.complete(const ProfileSpaceDetails(gender: '旧资料'));
+    await old;
+    expect(state().details?.gender, '保密');
+    final accountPending = repo.detailsPending =
+        Completer<ProfileSpaceDetails>();
+    final accountRead = controller.loadDetails();
+    final cancellation = repo.detailsRead;
+    repo.detailsPending = null;
+    repo.epoch++;
+    auth.emit(const AuthState());
+    await Future<void>.delayed(Duration.zero);
+    expect(cancellation?.isCancelled, true);
+    accountPending.complete(const ProfileSpaceDetails(gender: '上个账号资料'));
+    await accountRead;
+    expect(state().details?.gender, '保密');
+  });
+  test(
+    'collections keep an independent folder path and cancel old archives',
+    () async {
+      controller.openFolder(
+        const ProfileEntry(
+          id: '55',
+          kind: ProfileEntryKind.folder,
+          title: '收藏夹',
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final pending = repo.pending = Completer<ProfilePage>();
+      controller.openCollection(
+        const ProfileEntry(
+          id: 'season:1',
+          kind: ProfileEntryKind.collection,
+          title: '旧合集',
+          collection: ProfileCollectionId('1', isSeries: false),
+        ),
+      );
+      final read = repo.read;
+      repo.pending = null;
+      repo.items = const [];
+      controller.openCollection(
+        const ProfileEntry(
+          id: 'series:1',
+          kind: ProfileEntryKind.collection,
+          title: '新系列',
+          collection: ProfileCollectionId('1', isSeries: true),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(read?.isCancelled, true);
+      pending.complete(const ProfilePage(items: [entry], hasMore: false));
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        state().collection,
+        const ProfileCollectionId('1', isSeries: true),
+      );
+      expect(state().current.items, isEmpty);
+      expect(state().folderId, '55');
+      expect(repo.collection, state().collection);
+      controller.closeCollection();
+      await Future<void>.delayed(Duration.zero);
+      expect(state().collection, isNull);
+      expect(state().folderId, '55');
+      controller.select(ProfileSection.folders);
+      expect(state().folderTitle, '收藏夹');
+    },
+  );
   test('refresh cancels pagination and ignores its late response', () async {
     final pending = Completer<ProfilePage>();
     repo.pending = pending;
@@ -65,6 +211,59 @@ void main() {
     await pagination;
     expect(state().current.items, isEmpty);
   });
+  test(
+    'collection sorting restarts paging and ignores the old order',
+    () async {
+      const original = ProfileCollectionOrder.original;
+      const reversed = ProfileCollectionOrder.reversed;
+      controller.openCollection(
+        const ProfileEntry(
+          id: 'season:1',
+          kind: ProfileEntryKind.collection,
+          title: '测试合集',
+          collection: ProfileCollectionId('1', isSeries: false),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      final pending = repo.pending = Completer<ProfilePage>();
+      final oldPage = controller.load();
+      final oldRead = repo.read;
+      repo.pending = null;
+      const first = ProfileEntry(
+        id: 'first',
+        kind: ProfileEntryKind.video,
+        title: '新顺序首屏',
+      );
+      repo.items = const [first];
+
+      controller.sortCollection(reversed);
+      await Future<void>.delayed(Duration.zero);
+      expect(oldRead?.isCancelled, isTrue);
+      expect(state().collectionOrder, reversed);
+      expect(state().current.page, 1);
+      expect(state().current.items, [first]);
+      pending.complete(const ProfilePage(items: [entry], hasMore: false));
+      await oldPage;
+      expect(state().current.items, [first]);
+      expect(state().current.hasMore, isTrue);
+
+      const second = ProfileEntry(
+        id: 'second',
+        kind: ProfileEntryKind.video,
+        title: '新顺序续页',
+      );
+      repo.items = const [second];
+      await controller.load();
+      controller.sortCollection(reversed);
+      expect(state().current.items, [first, second]);
+      expect(repo.collectionReads, [
+        (1, original.name),
+        (2, original.name),
+        (1, reversed.name),
+        (2, reversed.name),
+      ]);
+    },
+  );
   test('new sort and search supersede old query response', () async {
     final pending = Completer<ProfilePage>();
     repo.pending = pending;
@@ -285,11 +484,18 @@ void main() {
     expect(find.text('此列表不可见'), findsOneWidget);
     expect(find.text('个人主页'), findsOneWidget);
     repo.failure = null;
+    repo.hasMore = false;
     await tester.tap(find.text('重试'));
     await tester.pumpAndSettle();
     expect(find.text('用户甲'), findsOneWidget);
   });
-  for (final section in [ProfileSection.following, ProfileSection.followers]) {
+  for (final section in [
+    ProfileSection.following,
+    ProfileSection.followers,
+    ProfileSection.folders,
+    ProfileSection.bangumi,
+    ProfileSection.cinema,
+  ]) {
     testWidgets(
       'hidden ${section.name} is a privacy state and can be refreshed',
       (tester) async {
@@ -316,7 +522,14 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        final label = section == ProfileSection.following ? '关注' : '粉丝';
+        final label = switch (section) {
+          ProfileSection.following => '关注',
+          ProfileSection.followers => '粉丝',
+          ProfileSection.folders => '收藏夹',
+          ProfileSection.bangumi => '追番',
+          ProfileSection.cinema => '追剧',
+          _ => throw StateError('Unexpected section'),
+        };
         expect(find.text('该用户未公开$label列表'), findsOneWidget);
         expect(find.byIcon(Icons.visibility_off_outlined), findsOneWidget);
         expect(find.text('重试'), findsNothing);
@@ -369,6 +582,10 @@ void main() {
     await tester.tap(find.text('用户甲'));
     expect(opened, const UserId('9'));
     expect(tester.takeException(), isNull);
+    if (find.byType(TextField).evaluate().isEmpty) {
+      await tester.tap(find.byKey(const ValueKey('profile-search-toggle')));
+      await tester.pumpAndSettle();
+    }
     await tester.enterText(find.byType(TextField), '关键词');
     await tester.testTextInput.receiveAction(TextInputAction.search);
     await tester.pumpAndSettle();
@@ -462,7 +679,7 @@ void main() {
         expect(find.byType(ProfileVideoCard), findsNothing);
         expect(find.byType(VideoCard).evaluate().length, lessThan(30));
         final rect = tester.getRect(find.byType(VideoCard).first);
-        expect(rect.width, closeTo(width == 1920 ? 361.6 : 343, .1));
+        expect(rect.width, closeTo(width == 1920 ? 298 : 343, .1));
         await tester.tap(find.text('收藏作者').first);
         expect(author, const UserId('9'));
         await tester.tap(find.text('收藏视频').first);
@@ -491,7 +708,21 @@ void main() {
   });
 }
 
-class _Repo implements ProfileRepository {
+class _Repo implements ProfileRepository, ProfileDetailsRepository {
+  AppFailure? detailsFailure;
+  Completer<ProfileSpaceDetails>? detailsPending;
+  RequestCancellation? detailsRead;
+  ProfileCollectionId? collection;
+  @override
+  Future<ProfileSpaceDetails> loadDetails(
+    UserId id, {
+    required RequestCancellation cancellation,
+  }) async {
+    detailsRead = cancellation;
+    if (detailsFailure case final error?) throw error;
+    return detailsPending?.future ?? const ProfileSpaceDetails(gender: '保密');
+  }
+
   ProfileLiveRoom? liveRoom;
   AppFailure? liveFailure;
   Completer<ProfileLiveRoom?>? livePending;
@@ -511,6 +742,7 @@ class _Repo implements ProfileRepository {
 
   int epoch = 0;
   int listReads = 0;
+  final collectionReads = <(int, String)>[];
   bool isHidden = false;
   bool hasMore = true;
   List<ProfileEntry> items = const [entry];
@@ -544,9 +776,12 @@ class _Repo implements ProfileRepository {
     String order = 'pubdate',
     String keyword = '',
     String? folderId,
+    ProfileCollectionId? collection,
     required RequestCancellation cancellation,
   }) async {
     listReads++;
+    this.collection = collection;
+    if (collection != null) collectionReads.add((page, order));
     read = cancellation;
     this.keyword = keyword;
     if (failure case final error?) throw error;

@@ -1,7 +1,7 @@
 import 'dart:io';
 
 import 'package:bili_player/bili_player.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
@@ -9,7 +9,7 @@ void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized().framePolicy =
       LiveTestWidgetsFlutterBindingFramePolicy.fullyLive;
 
-  testWidgets('Windows DASH keeps a rolling five-minute forward buffer', (
+  testWidgets('media_kit rolling 16-second VOD cache with hysteresis', (
     tester,
   ) async {
     initializePlayerBackend();
@@ -67,7 +67,7 @@ void main() {
         // Native buffering can stop reading before the response completes.
       }
     });
-    final engine = MediaKitEngine();
+    final PlayerEngine engine = MediaKitEngine();
     addTearDown(() async {
       await engine.dispose();
       await server.close(force: true);
@@ -86,7 +86,10 @@ void main() {
       audio: track('/audio.m4a'),
     );
     await engine.open(source, const OpenOptions(play: true, volume: 0));
-    expect(engine.inspectDiagnostics().hasDecodedAudio, isTrue);
+    if (engine case final MediaKitEngine native) {
+      expect(native.inspectDiagnostics().hasDecodedAudio, isTrue);
+    }
+    expect(engine.currentSnapshot.videoDimensions, isNotNull);
     await _until(
       tester,
       () =>
@@ -95,23 +98,43 @@ void main() {
     await engine.pause();
 
     Future<Duration> checkWindow(String stage) async {
-      await _until(
-        tester,
-        () =>
-            engine.currentSnapshot.buffered - engine.currentSnapshot.position >=
-            const Duration(seconds: 299),
-      );
+      final information = engine as PlayerInformationSource;
+      double nativeSeconds = 0;
+      final watch = Stopwatch()..start();
+      while (watch.elapsed < const Duration(seconds: 15)) {
+        nativeSeconds =
+            (await information.inspectPlaybackInformation())?.cacheSeconds ?? 0;
+        if (nativeSeconds >= 10) break;
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+      expect(nativeSeconds, greaterThanOrEqualTo(10));
       await tester.pump(const Duration(milliseconds: 600));
+      nativeSeconds =
+          (await information.inspectPlaybackInformation())?.cacheSeconds ?? 0;
       final snapshot = engine.currentSnapshot;
       final ahead = snapshot.buffered - snapshot.position;
-      // The window bounds demuxed timestamps; allow decoder/frame rounding.
-      expect(ahead, lessThanOrEqualTo(const Duration(milliseconds: 300500)));
+      final nativeAhead = Duration(
+        microseconds: (nativeSeconds * 1000000).round(),
+      );
+      // The timeline follows native demuxer time, without a byte-cache proxy
+      // or MP4 index. mpv reports its main demuxer.
+      expect(nativeAhead, greaterThanOrEqualTo(const Duration(seconds: 10)));
+      expect(
+        nativeAhead,
+        lessThanOrEqualTo(const Duration(milliseconds: 16800)),
+      );
+      expect(ahead, greaterThanOrEqualTo(const Duration(seconds: 10)));
+      expect(ahead, lessThanOrEqualTo(const Duration(milliseconds: 16800)));
+      expect(
+        ahead,
+        lessThanOrEqualTo(nativeAhead + const Duration(milliseconds: 500)),
+      );
       expect(snapshot.buffered, lessThan(snapshot.duration));
       debugPrint(
-        'PLAYER_BUFFER $stage positionMs=${snapshot.position.inMilliseconds} '
-        'bufferedMs=${snapshot.buffered.inMilliseconds} aheadMs=${ahead.inMilliseconds}',
+        'PLAYER_BUFFER backend=media_kit $stage positionMs=${snapshot.position.inMilliseconds} '
+        'bufferedMs=${snapshot.buffered.inMilliseconds} aheadMs=${ahead.inMilliseconds} nativeAheadMs=${nativeAhead.inMilliseconds}',
       );
-      return snapshot.buffered;
+      return snapshot.position + nativeAhead;
     }
 
     final firstBuffer = await checkWindow('initial');
@@ -120,7 +143,7 @@ void main() {
     await engine.play();
     await _until(
       tester,
-      () => engine.currentSnapshot.position >= const Duration(seconds: 4),
+      () => engine.currentSnapshot.position >= const Duration(seconds: 8),
     );
     await engine.pause();
     final advancedBuffer = await checkWindow('advanced');
@@ -138,24 +161,37 @@ void main() {
     );
     await engine.pause();
     await checkWindow('seek');
-    expect(engine.inspectDiagnostics().hasDecodedVideo, isTrue);
-    expect(engine.inspectDiagnostics().hasDecodedAudio, isTrue);
+    if (engine case final MediaKitEngine native) {
+      expect(native.inspectDiagnostics().hasDecodedVideo, isTrue);
+    }
+    if (engine case final MediaKitEngine native) {
+      expect(native.inspectDiagnostics().hasDecodedAudio, isTrue);
+    }
+    expect(engine.currentSnapshot.videoDimensions, isNotNull);
     expect(rangeRequests, containsAll(['/video.mp4', '/audio.m4a']));
 
     await engine.open(
-      DashVideoSource(track('/short.mp4')),
+      DashPairSource(
+        video: track('/short.mp4'),
+        audio: null,
+        isIntentionallySilent: true,
+      ),
       const OpenOptions(volume: 0),
     );
     await _until(
       tester,
-      () => engine.currentSnapshot.buffered >= const Duration(seconds: 58),
+      () => engine.currentSnapshot.buffered >= const Duration(seconds: 15),
     );
     expect(
       engine.currentSnapshot.duration,
-      lessThan(const Duration(minutes: 5)),
+      lessThan(const Duration(minutes: 2)),
     );
     expect(engine.currentSnapshot.phase, PlaybackPhase.paused);
     expect(tester.takeException(), isNull);
+    // Release the real Video/Focus subtree before the integration binding
+    // verifies that no semantics handles remain alive.
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
   });
 }
 

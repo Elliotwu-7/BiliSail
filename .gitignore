@@ -49,9 +49,13 @@ app.*.map.json
 
 # Local package/tool output; application and package lockfiles are retained.
 **/.dart_tool/
+**/.gradle/
 **/build/
 **/.flutter-plugins-dependencies
 /artifacts/
+/output/
 
 promo-video/
-paseo.json
+
+# Local release skill and its helpers; never publish to the repository.
+/.agents/skills/bilisail-release/

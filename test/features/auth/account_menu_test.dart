@@ -1,3 +1,5 @@
+import '../../support/material_tooltip_finder.dart';
+
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -8,7 +10,7 @@ import 'package:bilisail/features/auth/domain/account_overview.dart';
 import 'package:bilisail/features/auth/domain/auth_repository.dart';
 import 'package:bilisail/features/auth/presentation/account_button.dart';
 import 'package:bilisail/features/auth/presentation/account_menu.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -98,6 +100,7 @@ void main() {
     double scale = 1,
     EdgeInsets safeArea = EdgeInsets.zero,
     bool settleOpen = true,
+    AccountMessageIndicator indicator = const AccountMessageIndicator(count: 3),
   }) async {
     await tester.pumpWidget(
       ProviderScope(
@@ -113,9 +116,7 @@ void main() {
               coins: 9,
             ),
           ),
-          accountMessageIndicatorProvider.overrideWithValue(
-            const AccountMessageIndicator(count: 3),
-          ),
+          accountMessageIndicatorProvider.overrideWithValue(indicator),
         ],
         child: RepaintBoundary(
           key: const ValueKey('preview'),
@@ -141,10 +142,26 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('我的账号'));
+    await tester.tap(findMaterialTooltip('我的账号'));
     if (settleOpen) await tester.pumpAndSettle();
   }
 
+  testWidgets('the avatar and My Messages both show a dot without a number', (
+    tester,
+  ) async {
+    await mount(
+      tester,
+      (_) {},
+      indicator: const AccountMessageIndicator(dot: true),
+    );
+    for (final type in [AccountButton, AccountMenu]) {
+      final badge = tester.widget<Badge>(
+        find.descendant(of: find.byType(type), matching: find.byType(Badge)),
+      );
+      expect(badge.isLabelVisible, isTrue);
+      expect(badge.label, isNull);
+    }
+  });
   testWidgets(
     'account panel shows metadata, destinations and closes before navigation',
     (tester) async {
@@ -162,6 +179,7 @@ void main() {
         '我的收藏',
         '历史记录',
         '直播中心',
+        '设置',
         '退出登录',
       ]) {
         expect(find.text(label), findsOneWidget);
@@ -172,6 +190,19 @@ void main() {
       expect(find.byType(AccountMenu), findsNothing);
     },
   );
+  testWidgets(
+    'signed-in avatar closes the account panel before opening settings',
+    (tester) async {
+      final routes = <String>[];
+      await mount(tester, routes.add);
+      await tester.ensureVisible(find.text('设置'));
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      expect(routes, ['/settings']);
+      expect(find.byType(AccountMenu), findsNothing);
+    },
+  );
+
   testWidgets('statistics navigate to corresponding profile sections', (
     tester,
   ) async {
@@ -199,17 +230,31 @@ void main() {
     final panel = tester.getRect(find.byType(Drawer));
     expect(panel, const Rect.fromLTWH(72, 0, 288, 600));
     expect(
-      tester.getTopLeft(find.byTooltip('关闭')).dy,
+      tester.getTopLeft(findMaterialTooltip('关闭')).dy,
       greaterThanOrEqualTo(24),
     );
     await tester.ensureVisible(find.text('退出登录'));
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(tester.getBottomLeft(find.text('退出登录')).dy, lessThanOrEqualTo(580));
-    expect(find.byTooltip('关闭').hitTestable(), findsOneWidget);
+    expect(findMaterialTooltip('关闭').hitTestable(), findsOneWidget);
     await tester.tap(find.text('退出登录'));
     await tester.pumpAndSettle();
-    expect(auth.current.isSignedIn, false);
+    expect(auth.current.isSignedIn, isTrue);
+    expect(find.text('确认退出').hitTestable(), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(auth.current.isSignedIn, isTrue);
+    expect(find.byType(AccountMenu), findsOneWidget);
+    expect(find.text('确认退出'), findsNothing);
+
+    await tester.tap(find.text('退出登录'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('确认退出'));
+    await tester.pumpAndSettle();
+    expect(auth.current.isSignedIn, isFalse);
+    expect(find.byType(AccountMenu), findsNothing);
+    expect(findMaterialTooltip('登录'), findsOneWidget);
   });
   testWidgets('account panel slides in from the right at full height', (
     tester,
@@ -231,7 +276,7 @@ void main() {
       await mount(tester, routes.add);
       switch (action) {
         case 'close':
-          await tester.tap(find.byTooltip('关闭'));
+          await tester.tap(findMaterialTooltip('关闭'));
         case 'barrier':
           await tester.tapAt(const Offset(20, 300));
         case 'escape':
@@ -260,7 +305,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('退出登录').hitTestable(), findsOneWidget);
-      await tester.tap(find.byTooltip('关闭'));
+      await tester.tap(findMaterialTooltip('关闭'));
       await tester.pumpAndSettle();
       expect(find.byType(AccountMenu), findsNothing);
     });
@@ -270,7 +315,7 @@ void main() {
     auth.emit(const AuthState());
     await tester.pumpAndSettle();
     expect(find.byType(AccountMenu), findsNothing);
-    expect(find.byTooltip('登录'), findsOneWidget);
+    expect(findMaterialTooltip('登录'), findsOneWidget);
   });
   for (final size in [const Size(900, 720), const Size(390, 844)]) {
     testWidgets('account panel visual preview at $size', (tester) async {

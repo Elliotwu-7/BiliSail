@@ -1,18 +1,156 @@
 import 'package:bilisail/domain/request_cancellation.dart';
 import 'package:bilisail/domain/dynamic_post.dart';
+import 'package:bilisail/domain/responsive_layout_settings.dart';
+import 'package:bilisail/shared/ui/responsive_layout_scope.dart';
 import 'package:bilisail/shared/ui/dynamic_post_card.dart';
 import 'package:bilisail/features/feed/application/home_controller.dart';
 import 'package:bilisail/features/feed/domain/home_channel.dart';
 import 'package:bilisail/features/feed/domain/home_repository.dart';
 import 'package:bilisail/features/feed/presentation/home_content.dart';
 import 'package:bilisail/features/feed/presentation/home_feed_cards.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:bilisail/shared/ui/video_card.dart';
 import 'package:bilisail/shared/ui/bili_badges.dart';
 
+import '../../support/material_tooltip_finder.dart';
+
 void main() {
+  testWidgets('wide live recommendations expand child areas before filtering', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final repository = _Repository();
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [homeRepositoryProvider.overrideWithValue(repository)],
+        child: MaterialApp(
+          theme: ThemeData(visualDensity: VisualDensity.compact),
+          home: const Scaffold(
+            body: HomeContent(
+              channel: HomeChannel.live,
+              section: '推荐直播',
+              isSignedIn: false,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final game = find.widgetWithText(TextButton, '单机');
+    final music = find.widgetWithText(TextButton, '演奏');
+    final parent = find.text('游戏');
+    final parentRect = tester.getRect(parent);
+    final room = find.byType(LiveRoomCard).first;
+    final initialTop = tester.getTopLeft(room).dy;
+    final initialCalls = repository.calls.length;
+    expect(game, findsNothing);
+    expect(music, findsNothing);
+
+    await tester.tap(findMaterialTooltip('展开分区'));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(parent), parentRect);
+    expect(game.hitTestable(), findsOneWidget);
+    expect(music.hitTestable(), findsOneWidget);
+    expect(
+      tester.getTopLeft(game).dy,
+      greaterThan(tester.getBottomLeft(parent).dy),
+    );
+    expect(
+      tester.getTopLeft(room).dy,
+      greaterThan(tester.getBottomLeft(music).dy),
+    );
+
+    tester.view.physicalSize = const Size(599, 900);
+    await tester.pumpAndSettle();
+    expect(game, findsNothing);
+    expect(music, findsNothing);
+    expect(parent.hitTestable(), findsOneWidget);
+    tester.view.physicalSize = const Size(600, 900);
+    await tester.pumpAndSettle();
+    expect(game.hitTestable(), findsOneWidget);
+    expect(music.hitTestable(), findsOneWidget);
+
+    await tester.tap(findMaterialTooltip('收起分区'));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(parent), parentRect);
+    expect(game, findsNothing);
+    expect(music, findsNothing);
+    expect(tester.getTopLeft(room).dy, initialTop);
+    expect(repository.calls, hasLength(initialCalls));
+
+    await tester.tap(findMaterialTooltip('展开分区'));
+    await tester.pumpAndSettle();
+    await tester.tap(music);
+    await tester.pumpAndSettle();
+    expect(repository.calls.skip(initialCalls).map((q) => q.folderId), [
+      '3:31',
+    ]);
+    expect(game, findsNothing);
+    expect(music.hitTestable(), findsOneWidget);
+
+    await tester.tap(findMaterialTooltip('收起分区'));
+    await tester.pumpAndSettle();
+    expect(music.hitTestable(), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, '全部').last);
+    await tester.pumpAndSettle();
+    expect(repository.calls.last.folderId, '3');
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final (channel, group) in [
+    (HomeChannel.videoDynamic, CardCoverGroup.videoDynamic),
+    (HomeChannel.live, CardCoverGroup.home),
+    (HomeChannel.favorites, CardCoverGroup.mine),
+    (HomeChannel.watchLater, CardCoverGroup.mine),
+  ]) {
+    testWidgets('${channel.name} grid tracks its own cover ratio', (
+      tester,
+    ) async {
+      final settings = ValueNotifier(const ResponsiveLayoutSettings.defaults());
+      addTearDown(settings.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [homeRepositoryProvider.overrideWithValue(_Repository())],
+          child: MaterialApp(
+            home: ValueListenableBuilder(
+              valueListenable: settings,
+              builder: (context, value, child) =>
+                  ResponsiveLayoutScope(settings: value, child: child!),
+              child: Scaffold(
+                body: HomeContent(
+                  channel: channel,
+                  section: channel.sections.first,
+                  isSignedIn: true,
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      for (final changed in CardCoverGroup.values) {
+        settings.value = ResponsiveLayoutSettings(
+          cardCoverRatios: {changed: CardCoverRatio.standard},
+        );
+        await tester.pumpAndSettle();
+        final card = find
+            .byType(channel == HomeChannel.live ? LiveRoomCard : VideoCard)
+            .first;
+        final cover = find
+            .descendant(of: card, matching: find.byType(AspectRatio))
+            .first;
+        expect(
+          tester.getSize(cover).aspectRatio,
+          closeTo(changed == group ? 4 / 3 : 16 / 9, .001),
+        );
+      }
+    });
+  }
+
   for (final width in [375.0, 1920.0]) {
     testWidgets('dynamic is a centered single column at $width', (
       tester,
@@ -185,7 +323,7 @@ void main() {
           expect(a.dy, b.dy);
           await tester.tap(find.text('游戏'));
           await tester.pumpAndSettle();
-          await tester.tap(find.widgetWithText(ChoiceChip, '单机'));
+          await tester.tap(find.widgetWithText(TextButton, '单机'));
           await tester.pumpAndSettle();
           expect(repository.calls.last.folderId, '2:21');
           expect(tester.takeException(), isNull);
@@ -215,6 +353,14 @@ final class _Repository implements HomeRepository {
           kind: HomeEntryKind.folder,
           children: [
             HomeEntry(id: '2:21', title: '单机', kind: HomeEntryKind.folder),
+          ],
+        ),
+        HomeEntry(
+          id: '3',
+          title: '音乐',
+          kind: HomeEntryKind.folder,
+          children: [
+            HomeEntry(id: '3:31', title: '演奏', kind: HomeEntryKind.folder),
           ],
         ),
       ], hasMore: false);

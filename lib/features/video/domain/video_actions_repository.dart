@@ -2,6 +2,18 @@ import '../../../domain/request_cancellation.dart';
 import '../../../domain/video.dart';
 
 typedef VideoActionTarget = ({VideoId id, String aid});
+typedef VideoTripleResult = ({bool liked, int coinsAdded, bool favorited});
+
+typedef VideoCoinCaptchaProof = ({
+  String challenge,
+  String validate,
+  String seccode,
+});
+typedef VideoCoinCaptchaSolver = Future<VideoCoinCaptchaProof?> Function(
+  String gt,
+  String challenge,
+  RequestCancellation cancellation,
+);
 
 final class VideoInteraction {
   const VideoInteraction({
@@ -12,6 +24,7 @@ final class VideoInteraction {
   final bool liked;
   final int coins;
   final bool favorited;
+  bool get hasTriple => liked && coins > 0 && favorited;
   VideoInteraction copyWith({bool? liked, int? coins, bool? favorited}) =>
       VideoInteraction(
         liked: liked ?? this.liked,
@@ -25,10 +38,19 @@ final class FavoriteFolder {
     required this.id,
     required this.title,
     required this.containsVideo,
+    this.isDefault = false,
   });
   final String id;
   final String title;
   final bool containsVideo;
+  final bool isDefault;
+
+  FavoriteFolder withVideo() => FavoriteFolder(
+    id: id,
+    title: title,
+    containsVideo: true,
+    isDefault: isDefault,
+  );
 }
 
 final class UnknownWriteOutcome implements Exception {
@@ -50,11 +72,17 @@ abstract interface class VideoActionsRepository {
     bool liked,
     RequestCancellation cancellation,
   );
+  Future<VideoTripleResult> triple(
+    VideoActionTarget target,
+    RequestCancellation cancellation, {
+    VideoCoinCaptchaSolver? solveCaptcha,
+  });
   Future<void> coin(
     VideoActionTarget target,
     int count,
-    RequestCancellation cancellation,
-  );
+    RequestCancellation cancellation, {
+    VideoCoinCaptchaSolver? solveCaptcha,
+  });
   Future<void> favorite(
     VideoActionTarget target,
     List<String> add,
@@ -65,13 +93,14 @@ abstract interface class VideoActionsRepository {
     VideoActionTarget target,
     RequestCancellation cancellation,
   );
-  Future<void> sendDanmaku(
+  Future<String?> sendDanmaku(
     VideoActionTarget target,
     String cid,
     String message,
     Duration position,
     int mode,
     int color,
-    RequestCancellation cancellation,
-  );
+    RequestCancellation cancellation, {
+    bool colorful = false,
+  });
 }

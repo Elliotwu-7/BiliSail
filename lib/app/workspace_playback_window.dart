@@ -1,7 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../core/input/input_stroke.dart';
 import '../core/input/shortcut_dispatcher.dart';
@@ -9,8 +8,12 @@ import '../core/platform/playback_window_chrome.dart';
 import '../core/platform/window_service.dart';
 import '../core/presentation/app_input_host.dart';
 import '../core/presentation/input_scope.dart';
+import '../core/presentation/window_orientation_host.dart';
 import '../features/settings/domain/shortcut_settings.dart';
 import '../shared/ui/app_notice.dart';
+import '../shared/ui/responsive_layout_scope.dart';
+import '../domain/responsive_layout_settings.dart';
+import '../domain/wheel_scroll_animation.dart';
 import '../shared/ui/smooth_scroll_behavior.dart';
 import 'shortcut_coordinator.dart';
 
@@ -20,21 +23,37 @@ class WorkspacePlaybackWindow extends StatefulWidget {
   const WorkspacePlaybackWindow({
     super.key,
     required this.child,
+    this.title = '哔帆 · 播放',
     required this.shortcuts,
     required this.onBack,
     required this.onClose,
     required this.onActivateBrowser,
+    this.onBossKey,
     this.onHome,
     required this.theme,
+    this.responsiveLayout = const ResponsiveLayoutSettings.defaults(),
+    this.wheelScrollAnimation = defaultWheelScrollAnimation,
+    this.wheelDampingRatio = 1.3,
+    this.chromiumScrollCurve = ChromiumScrollCurve.easeInOut,
+    this.wheelScrollDistanceMultiplier = 1,
+    this.wheelScrollDurationMultiplier = defaultWheelScrollDurationMultiplier,
   });
 
   final Widget child;
+  final String title;
   final ShortcutSettings shortcuts;
   final VoidCallback onBack;
   final VoidCallback onClose;
   final VoidCallback onActivateBrowser;
+  final Future<CommandOutcome> Function()? onBossKey;
   final VoidCallback? onHome;
   final ThemeData theme;
+  final ResponsiveLayoutSettings responsiveLayout;
+  final WheelScrollAnimation wheelScrollAnimation;
+  final double wheelDampingRatio;
+  final ChromiumScrollCurve chromiumScrollCurve;
+  final double wheelScrollDistanceMultiplier;
+  final double wheelScrollDurationMultiplier;
 
   @override
   State<WorkspacePlaybackWindow> createState() =>
@@ -42,7 +61,10 @@ class WorkspacePlaybackWindow extends StatefulWidget {
 }
 
 class _WorkspacePlaybackWindowState extends State<WorkspacePlaybackWindow> {
-  final _input = ShortcutCoordinator();
+  late final _input = ShortcutCoordinator(
+    onBossKey: () async =>
+        await widget.onBossKey?.call() ?? CommandOutcome.noOp,
+  );
   final _backOwner = Object();
   WindowService? _window;
   Timer? _captionTimer;
@@ -125,6 +147,7 @@ class _WorkspacePlaybackWindowState extends State<WorkspacePlaybackWindow> {
     _captionTimer?.cancel();
     final previous = _window;
     _window = window;
+    if (window != null) window.onMiniPlayerClose = widget.onClose;
     _scheduleWindowTheme();
     if (previous != null) _unbindBack(previous);
     if (window == null) return;
@@ -180,7 +203,9 @@ class _WorkspacePlaybackWindowState extends State<WorkspacePlaybackWindow> {
       case ShortcutAction.closeTab:
         // The workspace handles page-local detail before media history/close.
         widget.onBack();
-      case ShortcutAction.nextTab || ShortcutAction.previousTab:
+      case ShortcutAction.nextTab ||
+          ShortcutAction.previousTab ||
+          ShortcutAction.switchPlaybackWindow:
         widget.onActivateBrowser();
     }
     return CommandOutcome.completed;
@@ -190,8 +215,9 @@ class _WorkspacePlaybackWindowState extends State<WorkspacePlaybackWindow> {
   Widget build(BuildContext context) {
     _input.configure(widget.shortcuts);
     final window = WindowServiceScope.maybeOf(context);
+    final orientation = WindowOrientationHost.orientationOf(context);
     return MaterialApp(
-      title: '哔帆 · 播放',
+      title: widget.title,
       theme: widget.theme,
       debugShowCheckedModeBanner: false,
       locale: const Locale('zh', 'CN'),
@@ -199,33 +225,57 @@ class _WorkspacePlaybackWindowState extends State<WorkspacePlaybackWindow> {
       localizationsDelegates: GlobalMaterialLocalizations.delegates,
       scrollBehavior: const SmoothScrollBehavior(),
       navigatorObservers: [_input.routes],
-      builder: (context, child) => AppInputHost<Object>(
-        dispatcher: _input,
-        routes: _input.routes,
-        onEditingChanged: window == null
-            ? null
-            : (active) => window.setTextInputActive(active),
-        child: AppNoticeHost(
-          child: CommandTargetScope<Object>(
-            scope: CommandScope.workspace,
-            commands: {
-              for (final command in <Object>[
-                ShortcutAction.closeTab,
-                ShortcutAction.nextTab,
-                ShortcutAction.previousTab,
-              ])
-                command: (stroke) => _command(command, stroke),
-            },
-            child: child ?? const SizedBox.shrink(),
+      builder: (context, child) {
+        final content = SmoothScrollScope(
+          animation: widget.wheelScrollAnimation,
+          dampingRatio: widget.wheelDampingRatio,
+          chromiumCurve: widget.chromiumScrollCurve,
+          distanceMultiplier: widget.wheelScrollDistanceMultiplier,
+          durationMultiplier: widget.wheelScrollDurationMultiplier,
+          child: AppInputHost<Object>(
+            dispatcher: _input,
+            routes: _input.routes,
+            onEditingChanged: window == null
+                ? null
+                : (active) => window.setTextInputActive(active),
+            child: WindowShortcutTarget(
+              window: window,
+              child: AppNoticeHost(
+                child: CommandTargetScope<Object>(
+                  scope: CommandScope.workspace,
+                  commands: {
+                    for (final command in <Object>[
+                      ShortcutAction.closeTab,
+                      ShortcutAction.nextTab,
+                      ShortcutAction.previousTab,
+                      ShortcutAction.switchPlaybackWindow,
+                    ])
+                      command: (stroke) => _command(command, stroke),
+                  },
+                  child: ResponsiveLayoutScope(
+                    settings: widget.responsiveLayout,
+                    child: child ?? const SizedBox.shrink(),
+                  ),
+                ),
+              ),
+            ),
           ),
-        ),
-      ),
+        );
+        return window == null
+            ? content
+            : WindowOrientationHost(
+                window: window,
+                orientation: orientation,
+                child: content,
+              );
+      },
       home: Scaffold(
         body: SafeArea(
           child: Column(
             children: [
               if (window != null && window.hasCustomPlaybackTitleBar)
                 PlaybackWindowChrome(
+                  title: widget.title,
                   window: window,
                   onBack: _nativeBack,
                   onHome: _nativeHome,

@@ -1,8 +1,11 @@
+import '../../support/material_tooltip_finder.dart';
+
 import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:bilisail/app/theme.dart';
+import 'package:bilisail/core/network/api_requests.dart';
 import 'package:bilisail/core/presentation/workspace_activity.dart';
 import 'package:bilisail/domain/app_failure.dart';
 import 'package:bilisail/domain/request_cancellation.dart';
@@ -12,11 +15,14 @@ import 'package:bilisail/features/auth/domain/account_overview.dart';
 import 'package:bilisail/features/auth/domain/auth_repository.dart';
 import 'package:bilisail/features/auth/presentation/account_screen.dart';
 import 'package:bilisail/shared/ui/network_avatar.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import '../../support/douyin_sans_test_font.dart';
+import '../../support/television_test_host.dart';
 
 const _overview = AccountOverview(
   level: 5,
@@ -52,6 +58,7 @@ void main() {
 
   setUpAll(() async {
     // Geometry assertions use the same font metrics as the shipped theme.
+    await loadDouyinSansTestFont();
     await (FontLoader('HarmonyOS Sans')..addFont(
           rootBundle.load(
             'assets/fonts/harmonyos_sans/HarmonyOS_Sans_SC_Regular.ttf',
@@ -86,12 +93,14 @@ void main() {
     bool settle = true,
     NavigatorObserver? observer,
     bool dark = false,
+    bool tv = false,
   }) async {
     await tester.pumpWidget(
       ProviderScope(
         retry: (_, _) => null,
         overrides: [
           authRepositoryProvider.overrideWithValue(auth),
+          sessionEpochProvider.overrideWithValue(() => auth.epoch),
           accountOverviewRepositoryProvider.overrideWithValue(overview),
           accountMessageIndicatorProvider.overrideWith(
             (_) => throw StateError('the account page must not load messages'),
@@ -106,7 +115,10 @@ void main() {
             builder: (context, child) => MediaQuery(
               data: MediaQuery.of(context)
                   .copyWith(textScaler: TextScaler.linear(scale)),
-              child: child ?? const SizedBox.shrink(),
+              child: withTelevisionScope(
+                child ?? const SizedBox.shrink(),
+                enabled: tv,
+              ),
             ),
             home: Scaffold(
               body: ValueListenableBuilder(
@@ -162,6 +174,26 @@ void main() {
     await tester.tap(finder);
     await tester.pumpAndSettle();
   }
+
+  testWidgets('TV moves from account stats to the selected tab and back', (
+    tester,
+  ) async {
+    viewport(tester, const Size(646, 450));
+    await mount(tester, tv: true, onNavigate: (_) {});
+    final stats = Focus.of(tester.element(find.text('动态')));
+    stats.requestFocus();
+    await tester.pumpAndSettle();
+    expect(stats.hasPrimaryFocus, isTrue);
+    await pressRemote(tester, LogicalKeyboardKey.arrowDown);
+    expect(Focus.of(tester.element(find.text('历史记录'))).hasPrimaryFocus, isTrue);
+    await pressRemote(tester, LogicalKeyboardKey.arrowRight);
+    await pressRemote(tester);
+    expect(activities[AccountContentTab.watchLater]?.$1, isTrue);
+    await pressRemote(tester, LogicalKeyboardKey.arrowUp);
+    expect(stats.hasPrimaryFocus, isTrue);
+    await pressRemote(tester, LogicalKeyboardKey.arrowDown);
+    expect(Focus.of(tester.element(find.text('稍后再看'))).hasPrimaryFocus, isTrue);
+  });
 
   _ContentProbeState probe(WidgetTester tester, AccountContentTab tab) =>
       tester.state<_ContentProbeState>(
@@ -466,16 +498,40 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('新账号'), findsOneWidget);
     expect(find.text('downloads version 1 count 0'), findsOneWidget);
-    await tester.tap(find.text('退出登录'));
+    final logout = tester.getCenter(find.text('退出登录'));
+    await tester.tapAt(logout);
+    await tester.tapAt(logout);
     await tester.pumpAndSettle();
+    expect(auth.signOutCalls, 0);
+    expect(find.text('确认退出'), findsOneWidget);
+    await tester.tap(find.text('确认退出'));
+    await tester.pumpAndSettle();
+    expect(auth.signOutCalls, 1);
     expect(auth.current.isSignedIn, isFalse);
     expect(find.byKey(const ValueKey('account-balances')), findsNothing);
     expect(find.text('登录账号'), findsOneWidget);
     expect(probe(tester, AccountContentTab.downloads), same(downloads));
     expect(find.text('downloads version 1 count 0'), findsOneWidget);
-    expect(observer.pops, 0);
+    expect(observer.pops, 1); // Only the confirmation dialog.
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'logout confirmation expires when the same account signs in again',
+    (tester) async {
+      await mount(tester);
+      await tester.tap(find.text('退出登录'));
+      await tester.pumpAndSettle();
+      final account = auth.current;
+      auth.emit(const AuthState());
+      auth.emit(account);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认退出'));
+      await tester.pumpAndSettle();
+      expect(auth.signOutCalls, 0);
+      expect(auth.current.isSignedIn, isTrue);
+    },
+  );
 
   testWidgets('avatar and name retain the personal profile destination', (
     tester,
@@ -486,6 +542,23 @@ void main() {
     await tester.pump();
     expect(routes, ['/user/1']);
     expect(find.byType(AccountScreen), findsOneWidget);
+  });
+
+  testWidgets('retained profile actions use the latest navigation callback', (
+    tester,
+  ) async {
+    final first = <String>[];
+    final current = <String>[];
+    await mount(tester, onNavigate: first.add);
+    await mount(tester, onNavigate: current.add);
+    await tester.tap(find.byType(NetworkAvatar));
+    await tester.pump();
+    expect(first, isEmpty);
+    expect(current, ['/user/1']);
+    await tester.tap(find.byKey(const ValueKey('account-statistic-关注')));
+    await tester.pump();
+    expect(current.last, '/user/1?section=following');
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -538,7 +611,7 @@ void main() {
         throw const AppFailure(AppFailureKind.network, '账号资料暂时不可用');
     await mount(tester);
     expect(find.text('等级 —'), findsOneWidget);
-    final retry = find.byTooltip('账号资料暂时不可用，重试账号资料');
+    final retry = findMaterialTooltip('账号资料暂时不可用，重试账号资料');
     expect(retry, findsOneWidget);
     await select(tester, AccountContentTab.downloads);
     expect(find.text('downloads version 1 count 0'), findsOneWidget);
@@ -621,7 +694,7 @@ void main() {
       );
       await mount(tester, scale: 2);
       expectBalanceAlignment(tester);
-      expect(find.byTooltip(auth.current.userName ?? ''), findsOneWidget);
+      expect(findMaterialTooltip(auth.current.userName ?? ''), findsOneWidget);
       expect(
         tester.widget<Text>(find.text(auth.current.userName ?? '')).maxLines,
         1,
@@ -789,6 +862,8 @@ class _ContentProbeState extends State<_ContentProbe> {
 
 class _AuthRepository implements AuthRepository {
   final changesController = StreamController<AuthState>.broadcast(sync: true);
+  int epoch = 0;
+  int signOutCalls = 0;
   AuthState state = const AuthState(
     status: AuthStatus.signedIn,
     mid: '1',
@@ -801,6 +876,7 @@ class _AuthRepository implements AuthRepository {
   Stream<AuthState> get changes => changesController.stream;
 
   void emit(AuthState next) {
+    if (state.mid != next.mid) epoch++;
     state = next;
     changesController.add(next);
   }
@@ -812,7 +888,10 @@ class _AuthRepository implements AuthRepository {
   @override
   void cancelSignIn() {}
   @override
-  Future<void> signOut() async => emit(const AuthState());
+  Future<void> signOut() async {
+    signOutCalls++;
+    emit(const AuthState());
+  }
 }
 
 class _OverviewRepository implements AccountOverviewRepository {

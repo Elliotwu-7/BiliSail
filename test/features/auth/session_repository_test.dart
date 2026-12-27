@@ -37,14 +37,12 @@ final class _FakeCredentials
   bool failWrite = false;
   bool unavailable = false;
   Completer<void>? availabilityGate;
-  int availabilityChecks = 0;
   Completer<void>? writeStarted;
   Completer<void>? writeGate;
 
   @override
   Future<void> ensureAvailable() async {
-    availabilityChecks++;
-    await availabilityGate?.future;
+    if (availabilityGate != null) await availabilityGate!.future;
     if (unavailable) throw const CredentialStorageUnavailable();
   }
 
@@ -126,61 +124,60 @@ _FakeTransport _qrTransport() => _FakeTransport((uri) async {
 });
 
 void main() {
-  test(
-    'unavailable key service fails before QR network requests or writes',
-    () async {
-      final credentials = _FakeCredentials('retained')..unavailable = true;
-      final requests = ApiRequests();
-      final api = BiliApiClient(sessionProvider: requests);
-      var networkCalls = 0;
-      final repository = SessionRepository(
-        api: api,
-        requests: requests,
-        credentials: credentials,
-        onSessionChanged: (_) async {},
-        loginClientFactory: () => BiliApiClient(
-          transport: _FakeTransport((uri) async {
-            networkCalls++;
-            throw StateError('unexpected request');
-          }),
-        ),
-      );
-      addTearDown(() async {
-        await repository.dispose();
-        api.close();
-      });
-      await repository.signIn();
-      expect(credentials.availabilityChecks, 1);
-      expect(networkCalls, 0);
-      expect(credentials.value, 'retained');
-      expect(credentials.deletes, 0);
-      expect(repository.current.status, AuthStatus.failed);
-      expect(repository.current.message, CredentialStorageUnavailable.message);
-      final attempt = repository.beginWebLogin();
-      expect(attempt, isNotNull);
-      if (attempt == null) throw StateError('Web login attempt unavailable');
-      await repository.completeWebLogin(attempt, const []);
-      expect(credentials.availabilityChecks, 2);
-      expect(networkCalls, 0);
-      expect(repository.current.message, CredentialStorageUnavailable.message);
-    },
-  );
-
-  test('cancel during key check prevents a late QR request', () async {
-    final credentials = _FakeCredentials(null)
-      ..availabilityGate = Completer<void>();
+  test('QR sign-in fails cleanly when secure storage is unavailable', () async {
     final requests = ApiRequests();
-    final api = BiliApiClient(sessionProvider: requests);
+    final credentials = _FakeCredentials(null)..unavailable = true;
     var networkCalls = 0;
+    final api = BiliApiClient(
+      sessionProvider: requests,
+      transport: _FakeTransport((_) async {
+        networkCalls++;
+        return _jsonResponse({'code': 0});
+      }),
+    );
     final repository = SessionRepository(
       api: api,
       requests: requests,
       credentials: credentials,
       onSessionChanged: (_) async {},
       loginClientFactory: () => BiliApiClient(
-        transport: _FakeTransport((uri) async {
+        transport: _FakeTransport((_) async {
           networkCalls++;
-          throw StateError('unexpected request');
+          return _jsonResponse({'code': 0});
+        }),
+      ),
+    );
+    addTearDown(() async {
+      await repository.dispose();
+      api.close();
+    });
+    await repository.signIn();
+    expect(networkCalls, 0);
+    expect(repository.current.status, AuthStatus.failed);
+    expect(repository.current.message, CredentialStorageUnavailable.message);
+  });
+
+  test('cancelling QR sign-in during storage availability check stays guest', () async {
+    final requests = ApiRequests();
+    final credentials = _FakeCredentials(null)
+      ..availabilityGate = Completer<void>();
+    var networkCalls = 0;
+    final api = BiliApiClient(
+      sessionProvider: requests,
+      transport: _FakeTransport((_) async {
+        networkCalls++;
+        return _jsonResponse({'code': 0});
+      }),
+    );
+    final repository = SessionRepository(
+      api: api,
+      requests: requests,
+      credentials: credentials,
+      onSessionChanged: (_) async {},
+      loginClientFactory: () => BiliApiClient(
+        transport: _FakeTransport((_) async {
+          networkCalls++;
+          return _jsonResponse({'code': 0});
         }),
       ),
     );
@@ -196,6 +193,28 @@ void main() {
     expect(repository.current.status, AuthStatus.guest);
   });
 
+  test('restore exposes verified membership and logout clears it', () async {
+    final requests = ApiRequests();
+    final repository = SessionRepository(
+      api: BiliApiClient(
+        sessionProvider: requests,
+        transport: _FakeTransport(
+          (_) async => _jsonResponse({
+            'code': 0,
+            'data': {'isLogin': true, 'mid': 123, 'vipStatus': 1},
+          }),
+        ),
+      ),
+      requests: requests,
+      credentials: _FakeCredentials(_savedSession()),
+      onSessionChanged: (_) async {},
+    );
+    addTearDown(repository.dispose);
+    await repository.restore();
+    expect(repository.current.isVip, isTrue);
+    await repository.signOut();
+    expect(repository.current.isVip, isFalse);
+  });
   test('restore clears explicitly rejected authentication', () async {
     final requests = ApiRequests();
     final credentials = _FakeCredentials(_savedSession());

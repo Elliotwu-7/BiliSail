@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:bili_api/bili_api.dart';
 import 'package:bilisail/core/storage/credential_store.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
 
@@ -43,7 +43,7 @@ void main() {
         );
         final client = MessageClient(api);
         final counts = await client.unread();
-        debugPrint('message_unread: categories=${counts.length}');
+        debugPrint('message_unread: categories=${counts.sections.length}');
         final sessions = await client.sessions();
         debugPrint(
           'message_sessions: count=${sessions.items.length}, hasMore=${sessions.hasMore}',

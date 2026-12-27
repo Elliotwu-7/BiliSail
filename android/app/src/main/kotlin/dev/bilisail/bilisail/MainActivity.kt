@@ -2,49 +2,223 @@ package dev.bilisail.bilisail
 
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.Bundle
 import android.content.res.Configuration
-import io.flutter.embedding.android.FlutterActivity
+import com.ryanheise.audioservice.AudioServiceActivity
+import com.ryanheise.audioservice.AudioServicePlugin
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineCache
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.util.ViewUtils
 
-class MainActivity : FlutterActivity() {
+class MainActivity : AudioServiceActivity() {
+    private var applicationExit: MethodChannel? = null
+    private var share: MethodChannel? = null
+    private var playerBattery: MethodChannel? = null
+    private var confirmedExit = false
     private var downloadStorage: DownloadStorageHandler? = null
     private var imageExport: ImageExportHandler? = null
+    private var logExport: LogExportHandler? = null
+    private var surfaceBenchmarks: SurfaceBenchmarkViews? = null
     private var windowBrightness: WindowBrightnessHandler? = null
+    private var systemMediaVolume: SystemMediaVolumeHandler? = null
     private var mobileWindow: MobileWindowHandler? = null
+    private var appIcon: AppIconHandler? = null
+    private var textInputSettings: TextInputSettingsHandler? = null
+    private var pictureInPicture: PictureInPictureHandler? = null
+    private var appRequestDevice: AppRequestDeviceHandler? = null
+    private var appUpdate: AppUpdateHandler? = null
     private var carMedia: CarMediaBridge? = null
     private var credentialStorage: CredentialStorageHandler? = null
     private var lkStoreUpdateChecker: LkStoreUpdateChecker? = null
     private var pendingLkStoreUpdate: LkStoreUpdateChecker.UpdatePrompt? = null
     private var lkStoreUpdateDialog: AlertDialog? = null
-    private var activityResumed = false
+    private var lkStoreUpdateResumed = false
 
-    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
-        super.configureFlutterEngine(flutterEngine)
-        downloadStorage = DownloadStorageHandler(this, flutterEngine.dartExecutor.binaryMessenger)
-        imageExport = ImageExportHandler(this, flutterEngine.dartExecutor.binaryMessenger)
-        windowBrightness = WindowBrightnessHandler(this, flutterEngine.dartExecutor.binaryMessenger)
-        mobileWindow = MobileWindowHandler(this, flutterEngine.dartExecutor.binaryMessenger)
-        carMedia = CarMediaBridge(this, flutterEngine.dartExecutor.binaryMessenger)
-        credentialStorage = CredentialStorageHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         scheduleLkStoreUpdateCheck()
     }
 
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        share = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "bilisail/share")
+        share?.setMethodCallHandler { call, result ->
+            val text = call.argument<String>("text")
+            if (call.method != "shareText") {
+                result.notImplemented()
+            } else if (text.isNullOrBlank() || isFinishing || isDestroyed) {
+                result.success(false)
+            } else {
+                val send = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, text)
+                }
+                try {
+                    startActivity(Intent.createChooser(send, null))
+                    result.success(true)
+                } catch (_: android.content.ActivityNotFoundException) {
+                    result.success(false)
+                } catch (_: SecurityException) {
+                    result.success(false)
+                }
+            }
+        }
+        applicationExit = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "bilisail/application_exit")
+        applicationExit?.setMethodCallHandler { call, result ->
+            if (call.method == "finishTask") {
+                finishTaskAfterCleanup(flutterEngine)
+                result.success(null)
+            } else {
+                result.notImplemented()
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 29 &&
+            !flutterEngine.plugins.has(HdrVideoSurfaces::class.java)) {
+            flutterEngine.plugins.add(HdrVideoSurfaces())
+        }
+        if (!flutterEngine.plugins.has(DownloadExecutionPlugin::class.java)) {
+            flutterEngine.plugins.add(DownloadExecutionPlugin())
+        }
+        if (!flutterEngine.plugins.has(PlaybackAudioPlugin::class.java)) {
+            flutterEngine.plugins.add(PlaybackAudioPlugin())
+        }
+        if (!flutterEngine.plugins.has(CastMulticastPlugin::class.java)) {
+            flutterEngine.plugins.add(CastMulticastPlugin())
+        }
+        if (!flutterEngine.plugins.has(DeviceCapabilitiesPlugin::class.java)) {
+            flutterEngine.plugins.add(DeviceCapabilitiesPlugin())
+        }
+        if (!flutterEngine.plugins.has(PassportWebFocusPlugin::class.java)) {
+            flutterEngine.plugins.add(PassportWebFocusPlugin())
+        }
+        updateDisplayMetrics(flutterEngine)
+        val icons = AppIconHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        appIcon = icons
+        textInputSettings = TextInputSettingsHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        appRequestDevice = AppRequestDeviceHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        appUpdate = AppUpdateHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        downloadStorage = DownloadStorageHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        playerBattery = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "bilisail/player_battery")
+        playerBattery?.setMethodCallHandler { call, result ->
+            if (call.method != "read") {
+                result.notImplemented()
+            } else {
+                // Query the sticky intent once. No receiver survives a hidden toolbar.
+                val state = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                val level = state?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val scale = state?.getIntExtra(BatteryManager.EXTRA_SCALE, -1) ?: -1
+                val charging = state?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) == BatteryManager.BATTERY_STATUS_CHARGING
+                result.success(if (scale > 0 && level in 0..scale) mapOf(
+                    "percent" to (100L * level / scale).toInt(), "charging" to charging
+                ) else null)
+            }
+        }
+        imageExport = ImageExportHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        logExport = LogExportHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        if (applicationContext.packageName.endsWith(".test")) {
+            surfaceBenchmarks = SurfaceBenchmarkViews(flutterEngine)
+        }
+        windowBrightness = WindowBrightnessHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        systemMediaVolume = SystemMediaVolumeHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        mobileWindow = MobileWindowHandler(this, flutterEngine.dartExecutor.binaryMessenger, icons::setTaskTitle)
+        pictureInPicture = PictureInPictureHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+        carMedia = CarMediaBridge(this, flutterEngine.dartExecutor.binaryMessenger)
+        credentialStorage = CredentialStorageHandler(this, flutterEngine.dartExecutor.binaryMessenger)
+    }
+
+    private fun finishTaskAfterCleanup(engine: FlutterEngine) {
+        confirmedExit = true
+        // A launcher tap can arrive before onDestroy. Never hand the isolate
+        // with closed Dart dependencies to another Activity.
+        val cache = FlutterEngineCache.getInstance()
+        val id = AudioServicePlugin.getFlutterEngineId()
+        if (cache.get(id) === engine) cache.remove(id)
+        finishAndRemoveTask()
+    }
+
+    override fun shouldDestroyEngineWithHost(): Boolean =
+        confirmedExit || super.shouldDestroyEngineWithHost()
+
     override fun onResume() {
+        updateDisplayMetrics(flutterEngine)
         super.onResume()
-        activityResumed = true
+        lkStoreUpdateResumed = true
+        maybeShowPendingLkStoreUpdateDialog()
         mobileWindow?.setResumed(true)
-        maybeShowPendingLkStoreUpdate()
+        pictureInPicture?.visibility(resumed = true)
     }
 
     override fun onPause() {
-        activityResumed = false
+        lkStoreUpdateResumed = false
+        pictureInPicture?.visibility(resumed = false)
         mobileWindow?.setResumed(false)
         super.onPause()
     }
 
+    override fun onDestroy() {
+        lkStoreUpdateDialog?.dismiss()
+        lkStoreUpdateDialog = null
+        pendingLkStoreUpdate = null
+        super.onDestroy()
+    }
+
+    private fun scheduleLkStoreUpdateCheck() {
+        val checker = LkStoreUpdateChecker(applicationContext)
+        lkStoreUpdateChecker = checker
+        Thread({
+            val prompt = checker.checkForUpdate() ?: return@Thread
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                pendingLkStoreUpdate = prompt
+                maybeShowPendingLkStoreUpdateDialog()
+            }
+        }, "bilisail.lkstore-update").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun maybeShowPendingLkStoreUpdateDialog() {
+        if (!lkStoreUpdateResumed || isFinishing || isDestroyed) return
+        if (lkStoreUpdateDialog?.isShowing == true) return
+        val prompt = pendingLkStoreUpdate ?: return
+        pendingLkStoreUpdate = null
+        val checker = lkStoreUpdateChecker ?: return
+        lkStoreUpdateDialog = LkStoreUpdateChecker.showUpdateDialog(this, prompt) { dismissedVersionCode ->
+            checker.markDismissed(dismissedVersionCode)
+        }
+    }
+
+    override fun onStop() {
+        pictureInPicture?.visibility(resumed = false, stopped = true)
+        super.onStop()
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        (flutterEngine?.plugins?.get(DeviceCapabilitiesPlugin::class.java) as? DeviceCapabilitiesPlugin)
+            ?.configurationChanged()
+        updateDisplayMetrics(flutterEngine)
         mobileWindow?.reapplyFullScreen()
+    }
+
+    override fun onMultiWindowModeChanged(active: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(active, newConfig)
+        mobileWindow?.reportMultiWindowMode(active)
+    }
+
+    override fun onPictureInPictureModeChanged(active: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(active, newConfig)
+        pictureInPicture?.changed(active)
+    }
+
+    private fun updateDisplayMetrics(engine: FlutterEngine?) {
+        // audio_service creates its cached engine with an Application context,
+        // so Flutter cannot initialize the full display until an Activity owns it.
+        if (engine != null) ViewUtils.calculateMaximumDisplayMetrics(this, engine)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -60,66 +234,45 @@ class MainActivity : FlutterActivity() {
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         imageExport?.onPermissionResult(requestCode, grantResults)
+        logExport?.onPermissionResult(requestCode, grantResults)
         downloadStorage?.onPermissionResult(requestCode)
     }
 
-    override fun onDestroy() {
-        dismissLkStoreUpdateDialog()
-        super.onDestroy()
-    }
-
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
-        dismissLkStoreUpdateDialog()
-        pendingLkStoreUpdate = null
-        lkStoreUpdateChecker = null
+        share?.setMethodCallHandler(null)
+        share = null
+        applicationExit?.setMethodCallHandler(null)
+        applicationExit = null
+        appRequestDevice?.close()
+        appRequestDevice = null
+        appUpdate?.close()
+        appUpdate = null
+        surfaceBenchmarks?.close()
+        surfaceBenchmarks = null
+        pictureInPicture?.close()
+        pictureInPicture = null
+        appIcon?.close()
+        appIcon = null
+        textInputSettings?.close()
+        textInputSettings = null
         mobileWindow?.close()
         mobileWindow = null
+        windowBrightness?.close()
+        windowBrightness = null
+        systemMediaVolume?.close()
+        systemMediaVolume = null
+        downloadStorage?.close()
+        downloadStorage = null
+        playerBattery?.setMethodCallHandler(null)
+        playerBattery = null
+        imageExport?.close()
+        imageExport = null
+        logExport?.close()
+        logExport = null
         carMedia?.close()
         carMedia = null
         credentialStorage?.close()
         credentialStorage = null
-        windowBrightness?.close()
-        windowBrightness = null
-        downloadStorage?.close()
-        downloadStorage = null
-        imageExport?.close()
-        imageExport = null
         super.cleanUpFlutterEngine(flutterEngine)
-    }
-
-    private fun scheduleLkStoreUpdateCheck() {
-        val checker = lkStoreUpdateChecker ?: LkStoreUpdateChecker(applicationContext).also {
-            lkStoreUpdateChecker = it
-        }
-        Thread(
-            {
-                val prompt = checker.checkForUpdate() ?: return@Thread
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    pendingLkStoreUpdate = prompt
-                    maybeShowPendingLkStoreUpdate()
-                }
-            },
-            "bilisail.lkstore-update",
-        ).apply {
-            isDaemon = true
-            start()
-        }
-    }
-
-    private fun maybeShowPendingLkStoreUpdate() {
-        if (!activityResumed || isFinishing || isDestroyed) return
-        if (lkStoreUpdateDialog?.isShowing == true) return
-        val prompt = pendingLkStoreUpdate ?: return
-        val checker = lkStoreUpdateChecker ?: return
-        pendingLkStoreUpdate = null
-        lkStoreUpdateDialog = LkStoreUpdateChecker.showUpdateDialog(this, prompt) { dismissedVc ->
-            checker.markDismissed(dismissedVc)
-        }
-    }
-
-    private fun dismissLkStoreUpdateDialog() {
-        runCatching { lkStoreUpdateDialog?.dismiss() }
-        lkStoreUpdateDialog = null
     }
 }

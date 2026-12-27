@@ -2,6 +2,14 @@
 cmake_minimum_required(VERSION 3.13)
 project(runner LANGUAGES CXX)
 
+# Cache the relocatable install destination before any dependency can fail.
+# The initialized-to-default flag is transient; a failed plugin download must
+# not leave /usr/local as the cached destination for its retry.
+set(BUILD_BUNDLE_DIR "${PROJECT_BINARY_DIR}/bundle")
+if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
+  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
+endif()
+
 # The name of the executable created for the application. Change this to change
 # the on-disk name of your application.
 set(BINARY_NAME "bilisail")
@@ -81,16 +89,11 @@ set_target_properties(${BINARY_NAME}
 # bundle libdartjni.so linked to the runner's libjvm.so.
 set(CMAKE_DISABLE_FIND_PACKAGE_JNI TRUE)
 include(flutter/generated_plugins.cmake)
+include(../tool/media-kit-desktop.cmake)
+bilisail_stage_video_plugin(linux)
 
 
 # === Installation ===
-# By default, "installing" just makes a relocatable bundle in the build
-# directory.
-set(BUILD_BUNDLE_DIR "${PROJECT_BINARY_DIR}/bundle")
-if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
-  set(CMAKE_INSTALL_PREFIX "${BUILD_BUNDLE_DIR}" CACHE PATH "..." FORCE)
-endif()
-
 # Start with a clean build bundle directory every time.
 install(CODE "
   file(REMOVE_RECURSE \"${BUILD_BUNDLE_DIR}/\")
@@ -98,6 +101,8 @@ install(CODE "
 
 set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
+
+install(FILES "${BILISAIL_NATIVE_BUNDLE_CATALOG}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses/mpv" COMPONENT Runtime)
 
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
@@ -118,7 +123,15 @@ endforeach(bundled_library)
 set(NATIVE_ASSETS_DIR "${PROJECT_BUILD_DIR}native_assets/linux/")
 install(DIRECTORY "${NATIVE_ASSETS_DIR}"
    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-   COMPONENT Runtime)
+  COMPONENT Runtime PATTERN "libmpv.so.2" EXCLUDE)
+if(TARGET bilisail_linux_media)
+  install(FILES "${BILISAIL_LINUX_MEDIA_DIR}/libmpv.so.2"
+    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}" COMPONENT Runtime)
+  install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/native/mpv/"
+    DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses/mpv/linux" COMPONENT Runtime)
+  install(DIRECTORY "${BILISAIL_LINUX_MEDIA_DIR}/licenses/"
+    DESTINATION "${INSTALL_BUNDLE_DATA_DIR}/licenses/mpv/linux" COMPONENT Runtime)
+endif()
 
 # Fully re-copy the assets directory on each build to avoid having stale files
 # from a previous install.

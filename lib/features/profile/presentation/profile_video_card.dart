@@ -1,20 +1,28 @@
 import 'dart:math' as math;
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../../domain/video.dart';
 import '../../../shared/ui/app_cover_image.dart';
 import '../../../shared/ui/bili_icons.dart';
 import '../../../shared/ui/video_card.dart';
 import '../../../shared/ui/video_card_cover.dart';
+import '../../../shared/ui/video_card_menu_sheet.dart';
 import '../../../shared/ui/scroll_aware_hover_region.dart';
+import '../../../shared/ui/workspace_link.dart';
 
 /// Space submissions keep their cover and metadata side by side.
 class ProfileVideoCard extends StatefulWidget {
-  const ProfileVideoCard({super.key, required this.video, required this.onTap});
+  const ProfileVideoCard({
+    super.key,
+    required this.video,
+    required this.onTap,
+    this.watchProgress,
+  });
 
   final VideoSummary video;
   final VoidCallback onTap;
+  final double? watchProgress;
 
   static double heightFor(double width, TextScaler scaler) {
     final coverHeight = math.min(200.0, width * .4) * .6;
@@ -35,6 +43,14 @@ class _ProfileVideoCardState extends State<ProfileVideoCard> {
     builder: (context, constraints) {
       final theme = Theme.of(context);
       final video = widget.video;
+      final progress = widget.watchProgress;
+      final duration = durationLabel(video.duration);
+      final coverLabel = switch (progress) {
+        1.0 => '已看完',
+        final fraction? when video.duration > Duration.zero =>
+          '${durationLabel(video.duration * fraction)}/$duration',
+        _ => duration,
+      };
       final coverWidth = math.min(200.0, constraints.maxWidth * .4);
       final date = video.publishedAt;
       return ScrollAwareHoverRegion(
@@ -44,6 +60,15 @@ class _ProfileVideoCardState extends State<ProfileVideoCard> {
           borderRadius: BorderRadius.circular(8),
           child: InkWell(
             onTap: widget.onTap,
+            onTertiaryTapUp: WorkspaceLinkScope.middleClick(
+              context,
+              widget.onTap,
+            ),
+            onLongPress: () => showVideoCardWatchLaterMenu(
+              context,
+              video.id,
+              isCurrent: () => widget.video.id == video.id,
+            ),
             hoverColor: _hovered ? theme.hoverColor : Colors.transparent,
             hoverDuration: Duration.zero,
             borderRadius: BorderRadius.circular(8),
@@ -60,6 +85,7 @@ class _ProfileVideoCardState extends State<ProfileVideoCard> {
                     height: coverWidth * .6,
                     child: VideoCardCover(
                       video: video,
+                      progress: progress,
                       hovered: _hovered,
                       borderRadius: 8,
                       child: Stack(
@@ -88,10 +114,10 @@ class _ProfileVideoCardState extends State<ProfileVideoCard> {
                           ),
                           Positioned(
                             right: 7,
-                            bottom: 5,
+                            bottom: progress == null ? 5 : 7,
                             left: 7,
                             child: Text(
-                              durationLabel(video.duration),
+                              coverLabel,
                               textAlign: TextAlign.right,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,

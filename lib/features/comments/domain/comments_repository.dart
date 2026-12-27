@@ -1,7 +1,15 @@
 import '../../../domain/user.dart';
 import '../../../domain/request_cancellation.dart';
+import 'comment_composer.dart';
+import '../../../domain/content_link.dart';
 
-enum CommentSort { hot, latest }
+enum CommentSort {
+  hot,
+  latest,
+
+  /// Only available within a reply thread.
+  earliest,
+}
 
 enum CommentVisibility { unknown, normal, restricted }
 
@@ -16,6 +24,11 @@ final class CommentEntry {
     this.ipLocation,
     this.likeCount = 0,
     this.liked = false,
+    this.isPinned = false,
+    this.isUpPinned = false,
+    this.isUpAuthor = false,
+    this.upLiked = false,
+    this.upReplied = false,
     this.replyCount = 0,
     this.rootId,
     this.parentId,
@@ -23,14 +36,17 @@ final class CommentEntry {
     this.level,
     this.verifyType,
     this.vipLabel,
+    this.nicknameColor,
     this.medalName,
     this.medalLevel,
+    this.pendantUrl,
     this.decorationImageUrl,
     this.decorationName,
     this.decorationFanNumber,
     this.decorationFanColor,
     this.emotes = const {},
     this.mentionedUsers = const {},
+    this.linkTitles = const {},
     this.pictures = const [],
     this.visibility = CommentVisibility.unknown,
     this.submissionMessage,
@@ -39,13 +55,16 @@ final class CommentEntry {
   final String? submissionMessage;
   final int? level, verifyType, medalLevel;
   final String? vipLabel, medalName;
-  final Uri? decorationImageUrl;
+  // Optional 24-bit RGB; presentation supplies the opaque alpha channel.
+  final int? nicknameColor;
+  final Uri? pendantUrl, decorationImageUrl;
   final String? decorationName, decorationFanNumber;
 
   /// 24-bit RGB; Flutter colors are constructed only in presentation.
   final int? decorationFanColor;
   final Map<String, Uri> emotes;
   final Map<String, UserId> mentionedUsers;
+  final Map<String, String> linkTitles;
   final List<Uri> pictures;
   final String id, author, message;
   final Uri? avatarUrl;
@@ -54,9 +73,24 @@ final class CommentEntry {
   final String? ipLocation;
   final int likeCount, replyCount;
   final bool liked;
+  final bool isPinned, isUpPinned, isUpAuthor, upLiked, upReplied;
   final String? rootId, parentId;
   final List<CommentEntry> replies;
-  CommentEntry withLike(bool value) => CommentEntry(
+  CommentEntry withLike(bool value) => _copy(
+    likes: (likeCount + (value ? 1 : -1)).clamp(0, 1 << 31),
+    liked: value,
+  );
+  CommentEntry withReplies(List<CommentEntry> value, {int? count}) =>
+      _copy(replies: List.unmodifiable(value), count: count);
+  CommentEntry withUpPin(bool value) => _copy(upPinned: value);
+
+  CommentEntry _copy({
+    int? likes,
+    bool? liked,
+    bool? upPinned,
+    int? count,
+    List<CommentEntry>? replies,
+  }) => CommentEntry(
     id: id,
     author: author,
     message: message,
@@ -65,56 +99,34 @@ final class CommentEntry {
     level: level,
     verifyType: verifyType,
     vipLabel: vipLabel,
+    nicknameColor: nicknameColor,
     medalName: medalName,
     medalLevel: medalLevel,
+    pendantUrl: pendantUrl,
     decorationImageUrl: decorationImageUrl,
     decorationName: decorationName,
     decorationFanNumber: decorationFanNumber,
     decorationFanColor: decorationFanColor,
     emotes: emotes,
     mentionedUsers: mentionedUsers,
+    linkTitles: linkTitles,
     pictures: pictures,
     avatarUrl: avatarUrl,
     authorId: authorId,
     publishedAt: publishedAt,
     ipLocation: ipLocation,
-    likeCount: (likeCount + (value ? 1 : -1)).clamp(0, 1 << 31),
-    liked: value,
-    replyCount: replyCount,
+    likeCount: likes ?? likeCount,
+    liked: liked ?? this.liked,
+    isPinned: upPinned ?? isPinned,
+    isUpPinned: upPinned ?? isUpPinned,
+    isUpAuthor: isUpAuthor,
+    upLiked: upLiked,
+    upReplied: upReplied,
+    replyCount: count ?? replyCount,
     rootId: rootId,
     parentId: parentId,
-    replies: replies,
+    replies: replies ?? this.replies,
   );
-  CommentEntry withReplies(List<CommentEntry> value, {int? count}) =>
-      CommentEntry(
-        id: id,
-        author: author,
-        message: message,
-        visibility: visibility,
-        submissionMessage: submissionMessage,
-        level: level,
-        verifyType: verifyType,
-        vipLabel: vipLabel,
-        medalName: medalName,
-        medalLevel: medalLevel,
-        decorationImageUrl: decorationImageUrl,
-        decorationName: decorationName,
-        decorationFanNumber: decorationFanNumber,
-        decorationFanColor: decorationFanColor,
-        emotes: emotes,
-        mentionedUsers: mentionedUsers,
-        pictures: pictures,
-        avatarUrl: avatarUrl,
-        authorId: authorId,
-        publishedAt: publishedAt,
-        ipLocation: ipLocation,
-        likeCount: likeCount,
-        liked: liked,
-        replyCount: count ?? replyCount,
-        rootId: rootId,
-        parentId: parentId,
-        replies: List.unmodifiable(value),
-      );
 }
 
 final class CommentPage {
@@ -123,7 +135,9 @@ final class CommentPage {
     required this.hasMore,
     this.totalCount,
     this.nextCursor,
+    this.upperId,
   });
+  final UserId? upperId;
   final List<CommentEntry> items;
   final bool hasMore;
   final int? totalCount;
@@ -144,12 +158,17 @@ abstract interface class CommentsRepository {
     RequestCancellation cancellation, {
     String? cursor,
   });
+
+  /// Earliest uses forward pages starting at 1. A null sort continues from
+  /// the page of a message jump. Hot and latest use the previous cursor.
   Future<CommentPage> replies(
     String oid,
-    String rootId,
+    CommentEntry thread,
     int page,
-    RequestCancellation cancellation,
-  );
+    RequestCancellation cancellation, {
+    required CommentSort? sort,
+    String? cursor,
+  });
   Future<void> like(
     String oid,
     String id,
@@ -161,8 +180,30 @@ abstract interface class CommentsRepository {
     String message, {
     String? rootId,
     String? parentId,
+    List<CommentPicture> pictures = const [],
+    Map<String, UserId> mentions = const {},
+    bool syncToDynamic = false,
     required RequestCancellation cancellation,
   });
+}
+
+final class LocatedCommentThread {
+  const LocatedCommentThread({
+    required this.root,
+    required this.page,
+    required this.pageNumber,
+  });
+  final CommentEntry root;
+  final CommentPage page;
+  final int pageNumber;
+}
+
+abstract interface class CommentLocationRepository {
+  Future<LocatedCommentThread> locate(
+    String oid,
+    CommentLocation location,
+    RequestCancellation cancellation,
+  );
 }
 
 final class CommentEmotePackage {
@@ -179,4 +220,22 @@ final class CommentEmote {
 
 abstract interface class CommentEmotesRepository {
   Future<List<CommentEmotePackage>> emotes(RequestCancellation cancellation);
+}
+
+abstract interface class CommentModerationRepository
+    implements CommentsRepository {
+  Future<void> delete(String oid, String id, RequestCancellation cancellation);
+  Future<void> setPinned(
+    String oid,
+    String id,
+    bool pinned,
+    RequestCancellation cancellation,
+  );
+  Future<void> report(
+    String oid,
+    String id,
+    int reason,
+    String description,
+    RequestCancellation cancellation,
+  );
 }

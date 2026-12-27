@@ -1,9 +1,13 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/presentation/workspace_activity.dart';
+import '../../core/presentation/motion_preferences.dart';
+import '../../core/presentation/television_grid_focus.dart';
+import '../../core/presentation/television_scope.dart';
 import 'scroll_floating_actions.dart';
+import 'scroll_collapsing_header.dart';
 
 /// Checks pagination after layout as well as when scrolling toward the end.
 /// Keep a distinct key and PageStorageKey for each independently retained list.
@@ -16,9 +20,22 @@ final class PagedScrollViewport extends StatefulWidget {
     required this.onLoadMore,
     required this.builder,
     this.onRefresh,
+    this.onReactivate,
     this.refreshTooltip = '刷新列表',
     this.keepScrollOffset = true,
   });
+
+  /// Join a scroll-triggered request instead of issuing a second page read.
+  static Future<void>? requestMore(BuildContext context) {
+    final state = context.findAncestorStateOfType<_PagedScrollViewportState>();
+    if (state == null ||
+        !state._active ||
+        !WorkspaceActivity.isActive(context)) {
+      return null;
+    }
+    state._checkForMore(force: true);
+    return state._loading;
+  }
 
   final bool active;
   final bool canLoadMore;
@@ -26,6 +43,10 @@ final class PagedScrollViewport extends StatefulWidget {
   final Future<void> Function() onLoadMore;
   final Widget Function(ScrollController controller) builder;
   final Future<void> Function()? onRefresh;
+
+  /// Recheck a retained list when selected again, without scrolling to the top.
+  /// Initial loading belongs to the provider. Back previews aren't selections.
+  final Future<void> Function()? onReactivate;
   final String refreshTooltip;
 
   /// Query replacement can opt out of restoring offsets from a previous list.
@@ -36,13 +57,17 @@ final class PagedScrollViewport extends StatefulWidget {
 }
 
 final class _PagedScrollViewportState extends State<PagedScrollViewport> {
-  late final _scrollController = ScrollController(
+  late final _scrollController = HeaderScrollController(
     keepScrollOffset: widget.keepScrollOffset,
   );
+  TelevisionGridController? _television;
   bool _active = false;
+  bool? _selected;
+  bool _reactivatePending = false;
   bool _checkScheduled = false;
   bool _forceCheck = false;
-  bool _requestPending = false;
+  Future<void>? _loading;
+  bool get _requestPending => _loading != null;
   final _showTop = ValueNotifier(false);
   (Object, double, double)? _lastRequestLayout;
 
@@ -67,14 +92,28 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
     }
   }
 
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    _syncActivity();
-  }
-
-  void _syncActivity() {
+  void _syncActivity(TelevisionGridController? toolbar) {
     final active = widget.active && WorkspaceActivity.isVisible(context);
+    final selected = widget.active && WorkspaceActivity.isActive(context);
+    if (_selected != selected) {
+      _reactivatePending =
+          _selected == false && selected && widget.onReactivate != null;
+      _selected = selected;
+      if (_reactivatePending) _scheduleCheck();
+    }
+    final tv =
+        toolbar != null &&
+            selected &&
+            TickerMode.valuesOf(context).enabled &&
+            ModalRoute.isCurrentOf(context) != false
+        ? toolbar
+        : null;
+    if (_television != tv) {
+      _television?.detachViewport(_scrollController);
+      _television = tv;
+      tv?.attachViewport(_scrollController, _refresh);
+    }
+    _scrollController.configure(context, active: selected);
     if (active != _active) {
       _active = active;
       if (active) _scheduleCheck(force: true);
@@ -91,8 +130,16 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
       _forceCheck = false;
       if (!mounted) return;
       _updateTopVisibility();
+      // Start the first-page read before auto-paging can use an old cursor.
+      if (_reactivatePending) {
+        _reactivatePending = false;
+        if (widget.onReactivate case final refresh?) {
+          unawaited(refresh());
+          return;
+        }
+      }
       _checkForMore(force: force);
-    });
+    }, debugLabel: 'PagedScrollViewport.pagination');
     // Metrics notifications can arrive after the frame has finished; request
     // one frame for this coalesced check rather than polling every frame.
     WidgetsBinding.instance.ensureVisualUpdate();
@@ -124,15 +171,14 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
     // should attempt another page once that request has completed.
     if (!force && layout == _lastRequestLayout) return;
     _lastRequestLayout = layout;
-    _requestPending = true;
-    unawaited(_loadMore());
+    _loading = _loadMore();
   }
 
   Future<void> _loadMore() async {
     try {
       await widget.onLoadMore();
     } finally {
-      _requestPending = false;
+      _loading = null;
     }
   }
 
@@ -145,12 +191,25 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
       OverscrollNotification(:final overscroll) => overscroll > 0,
       _ => false,
     };
-    if (movingDown) _scheduleCheck(force: true);
+    // Most scroll frames cannot request a page. In particular, exhausted and
+    // retained lists must not enqueue an extra post-layout check every frame.
+    if (movingDown &&
+        _active &&
+        widget.canLoadMore &&
+        !_requestPending &&
+        notification.metrics.extentAfter <= 600) {
+      _scheduleCheck(force: true);
+    }
     return false;
   }
 
   bool _onMetrics(ScrollMetricsNotification notification) {
-    if (notification.depth == 0 && notification.metrics.axis == Axis.vertical) {
+    if (notification.depth == 0 &&
+        notification.metrics.axis == Axis.vertical &&
+        _active &&
+        widget.canLoadMore &&
+        !_requestPending &&
+        notification.metrics.extentAfter <= 600) {
       _scheduleCheck();
     }
     return false;
@@ -167,6 +226,10 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
 
   void _toTop() {
     if (!_scrollController.hasClients) return;
+    if (shouldReduceMotion(context)) {
+      _scrollController.jumpTo(_scrollController.position.minScrollExtent);
+      return;
+    }
     unawaited(
       _scrollController.animateTo(
         _scrollController.position.minScrollExtent,
@@ -178,7 +241,12 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
 
   @override
   Widget build(BuildContext context) {
-    _syncActivity();
+    // A retained list detaches from the TV toolbar while hidden. It must
+    // not create a second set of focusable actions when that happens.
+    final toolbar = widget.onRefresh != null && TelevisionScope.active(context)
+        ? TelevisionGridScope.maybeOf(context)?.controller
+        : null;
+    _syncActivity(toolbar);
     return Stack(
       children: [
         TickerMode(
@@ -191,16 +259,19 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
             ),
           ),
         ),
-        if (widget.onRefresh != null)
+        if (widget.onRefresh != null && toolbar == null)
           Positioned(
             right: 20,
             bottom: 20,
-            child: ValueListenableBuilder(
-              valueListenable: _showTop,
-              builder: (context, showTop, _) => ScrollFloatingActions(
-                refreshTooltip: widget.refreshTooltip,
-                onRefresh: _refresh,
-                onToTop: showTop ? _toTop : null,
+            child: SafeArea(
+              top: false,
+              child: ValueListenableBuilder(
+                valueListenable: _showTop,
+                builder: (context, showTop, _) => ScrollFloatingActions(
+                  refreshTooltip: widget.refreshTooltip,
+                  onRefresh: _refresh,
+                  onToTop: showTop ? _toTop : null,
+                ),
               ),
             ),
           ),
@@ -210,6 +281,7 @@ final class _PagedScrollViewportState extends State<PagedScrollViewport> {
 
   @override
   void dispose() {
+    _television?.detachViewport(_scrollController);
     _scrollController
       ..removeListener(_updateTopVisibility)
       ..dispose();

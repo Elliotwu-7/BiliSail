@@ -1,3 +1,5 @@
+import '../../support/material_tooltip_finder.dart';
+
 import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
@@ -12,7 +14,7 @@ import 'package:bilisail/features/image_viewer/application/image_viewer_controll
 import 'package:bilisail/features/image_viewer/domain/original_image.dart';
 import 'package:bilisail/shared/ui/dynamic_post_card.dart';
 import 'package:bilisail/shared/ui/app_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -20,7 +22,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 void main() {
   testWidgets(
-    'large original uses thumbnail until clicking then downloads original',
+    'large original uses bounded previews until explicitly requested',
     (tester) async {
       final thumbnail = await tester.runAsync(() async {
         final recorder = ui.PictureRecorder();
@@ -91,11 +93,14 @@ void main() {
       await waitForImages();
       expect(downloaded, hasLength(1));
       expect(downloaded, isNot(contains(source)));
+      expect(originals.sources, isEmpty);
+      await tester.tap(find.text('查看原图'));
+      await tester.pumpAndSettle();
       expect(originals.sources, [source]);
       expect(find.byType(Dialog), findsOneWidget);
       expect(find.byIcon(Icons.image_not_supported_outlined), findsNothing);
       expect(tester.takeException(), isNull);
-      await tester.tap(find.byTooltip('关闭图片'));
+      await tester.tap(findMaterialTooltip('关闭图片'));
       await tester.pumpAndSettle();
       await tester.pumpWidget(const SizedBox());
       await cache.close();
@@ -140,7 +145,7 @@ void main() {
     );
     expect(tester.takeException(), isNull);
   });
-  for (final count in [4, 9]) {
+  for (final count in [4, 9, 18]) {
     testWidgets('$count pictures retain two or three columns on desktop', (
       tester,
     ) async {
@@ -161,6 +166,7 @@ void main() {
           ),
         ),
       );
+      expect(find.byType(AppNetworkImage), findsNWidgets(count));
       final columns = count == 4 ? 2 : 3;
       final first = tester.getRect(find.byType(AppNetworkImage).first);
       final lastInRow = tester.getRect(
@@ -212,7 +218,7 @@ void main() {
     expect(find.byType(Dialog), findsOneWidget);
     final dialog = tester.getRect(find.byType(Dialog));
     expect(dialog.width, lessThanOrEqualTo(375));
-    expect(find.byTooltip('关闭图片'), findsOneWidget);
+    expect(findMaterialTooltip('关闭图片'), findsOneWidget);
     expect(tester.takeException(), isNull);
     await tester.tapAt(dialog.topLeft + const Offset(12, 12));
     await tester.pumpAndSettle();
@@ -291,44 +297,54 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('long mention wraps and short rich content is never collapsed', (
-    tester,
-  ) async {
-    final id = UserId.tryParse('42');
-    UserId? opened;
-    await tester.binding.setSurfaceSize(const Size(375, 1000));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: SingleChildScrollView(
-            child: DynamicPostCard(
-              post: DynamicPost(
-                id: 'mention',
-                spans: [
-                  DynamicTextSpan(
-                    kind: DynamicTextKind.mention,
-                    text: '@${List.filled(80, '名字').join()}',
-                    userId: id,
-                  ),
-                ],
+  testWidgets(
+    'mention truncation follows rendered lines and preserves navigation',
+    (tester) async {
+      final id = UserId.tryParse('42');
+      UserId? opened;
+      await tester.binding.setSurfaceSize(const Size(375, 1000));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SingleChildScrollView(
+              child: DynamicPostCard(
+                post: DynamicPost(
+                  id: 'mention',
+                  spans: [
+                    DynamicTextSpan(
+                      kind: DynamicTextKind.mention,
+                      text: '@${List.filled(80, '名字').join()}',
+                      userId: id,
+                    ),
+                  ],
+                ),
+                onOpenUser: (value) => opened = value,
               ),
-              onOpenUser: (value) => opened = value,
             ),
           ),
         ),
-      ),
-    );
-    final rich = tester
-        .widgetList<Text>(find.byType(Text))
-        .firstWhere((text) => text.textSpan != null);
-    expect(rich.maxLines, isNull);
-    final span = (rich.textSpan as TextSpan).children!.single as TextSpan;
-    expect(span.recognizer, isNotNull);
-    (span.recognizer as TapGestureRecognizer).onTap!();
-    expect(opened, id);
-    expect(tester.takeException(), isNull);
-  });
+      );
+      final rich = tester
+          .widgetList<Text>(find.byType(Text))
+          .firstWhere((text) => text.textSpan != null);
+      expect(rich.maxLines, 6);
+      final span = (rich.textSpan as TextSpan).children!.single as TextSpan;
+      expect(span.recognizer, isNotNull);
+      (span.recognizer as TapGestureRecognizer).onTap!();
+      expect(opened, id);
+      await tester.tap(find.text('展开全文'));
+      await tester.pump();
+      expect(
+        tester
+            .widgetList<Text>(find.byType(Text))
+            .firstWhere((text) => text.textSpan != null)
+            .maxLines,
+        isNull,
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'forwarded nine images and video have correct navigation at large scale',
@@ -365,8 +381,9 @@ void main() {
       expect(find.byType(Image), findsNWidgets(9));
       await tester.tap(find.text('视频标题'));
       expect(opened, video);
-      await tester.tap(find.byTooltip('在浏览器打开原动态'));
-      expect(links.single.path, '/original');
+      expect(findMaterialTooltip('在浏览器打开原动态'), findsNothing);
+      expect(findMaterialTooltip('在浏览器打开动态'), findsNothing);
+      expect(links, isEmpty);
       expect(tester.takeException(), isNull);
     },
   );

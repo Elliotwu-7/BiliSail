@@ -2,6 +2,7 @@ import 'dart:math';
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../../domain/video.dart';
 import '../domain/watch_later_queue.dart';
 
 final watchLaterQueueRegistryProvider = Provider<WatchLaterQueueRegistry>(
@@ -29,20 +30,56 @@ final class WatchLaterQueueRegistry {
     required String scope,
     required int sessionEpoch,
     required List<WatchLaterQueueItem> items,
+    ProfileVideoQueueSource? profileSource,
+    HomeQueueSource? homeSource,
+    String? favoriteTitle,
+    bool truncated = false,
+    bool hasMore = false,
+    int nextPage = 1,
+    VideoId? current,
   }) {
-    if (!scope.startsWith('user:') || items.isEmpty) return null;
+    if ((profileSource == null &&
+            homeSource == null &&
+            !scope.startsWith('user:') &&
+            !(scope == 'guest' && favoriteTitle != null)) ||
+        items.isEmpty) {
+      return null;
+    }
     _purgeOtherSessions(scope, sessionEpoch);
     final id = 'watch-later-$_nonce-${++_nextId}';
+    final paged = profileSource != null || homeSource != null;
+    final limit = paged ? WatchLaterQueue.maximumInitialItems : maximumItems;
+    final bounded = items.take(limit).toList();
+    final page = nextPage > 1 ? nextPage - 1 : 1;
     final queue = WatchLaterQueue(
       id: id,
       scope: scope,
       sessionEpoch: sessionEpoch,
-      items: items.take(maximumItems).toList(),
+      items: bounded,
+      profileSource: profileSource,
+      homeSource: homeSource,
+      favoriteTitle: favoriteTitle,
+      truncated: truncated || items.length > limit,
+      hasMore: hasMore,
+      nextPage: nextPage,
+      pages: !paged
+          ? const []
+          : [PlaybackQueuePage(page: page, items: bounded, hasMore: hasMore)],
+      pageHints: !paged ? const {} : {current ?? bounded.first.video.id: page},
     );
     _queues[id] = queue;
     _trim();
     return queue;
   }
+
+  void update(WatchLaterQueue queue) {
+    final old = _queues[queue.id];
+    if (old?.scope == queue.scope && old?.sessionEpoch == queue.sessionEpoch) {
+      _queues[queue.id] = queue;
+    }
+  }
+
+  WatchLaterQueue? peek(String id) => _queues[id];
 
   /// Cached playback tabs hold their snapshot even if newer queues are opened.
   void retain(String id) {

@@ -3,7 +3,7 @@ import 'package:bilisail/core/presentation/page_back_scope.dart';
 import 'package:bilisail/features/playback/presentation/playback_timeline_bar.dart';
 import 'package:bilisail/features/settings/domain/app_settings.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 
@@ -130,7 +130,7 @@ void main() {
   }
 
   testWidgets(
-    'single-page Back releases visits and restores the original page',
+    'single-page Back reuses the player and releases it after the last visit',
     (tester) async {
       final router = _router();
       addTearDown(router.dispose);
@@ -144,11 +144,16 @@ void main() {
       router.go('/video/B');
       await tester.pumpAndSettle();
       final secondVideo = tester.element(find.text('page /video/B'));
+      expect(secondVideo, same(firstVideo));
 
       await _back(tester);
       expect(router.routeInformationProvider.value.uri.path, '/user/42');
       expect(tester.element(find.text('page /user/42')), same(profile));
-      expect(secondVideo.mounted, isFalse);
+      expect(find.text('page /video/B', skipOffstage: false), findsNothing);
+      expect(
+        tester.element(find.text('page /video/A', skipOffstage: false)),
+        same(firstVideo),
+      );
       await _back(tester);
       expect(router.routeInformationProvider.value.uri.path, '/video/A');
       expect(tester.element(find.text('page /video/A')), same(firstVideo));
@@ -257,7 +262,7 @@ void main() {
                   chapters: const [],
                   sourceGeneration: 1,
                   playerBoundsKey: bounds,
-                  onSeek: seeks.add,
+                  onSeek: (position) async => seeks.add(position),
                   onPreviewRequest: () {},
                 ),
               ),
