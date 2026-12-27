@@ -6534,6 +6534,48 @@ void main() {
     },
   );
 
+  for (final allowConcurrent in [false, true]) {
+    test(
+      'same-frame acquire replacement waits for outgoing stop before permitting new session (concurrent=$allowConcurrent)',
+      () async {
+        final manager = _manager();
+        addTearDown(manager.close);
+        final first = manager.acquire('tab-1');
+        await manager.updateWorkspace(
+          allowConcurrent: allowConcurrent,
+          activeTabId: 'tab-1',
+        );
+        await first.open(_detail('1'), _part('1'));
+        expect(first.snapshots.value.phase, PlaybackPhase.playing);
+
+        final stopping = Completer<void>();
+        final firstEngine = first.engine as _FakeEngine..nextStop = stopping;
+        addTearDown(() {
+          if (!stopping.isCompleted) stopping.complete();
+        });
+
+        final second = manager.acquire('tab-1');
+        manager.release('tab-1', first);
+        expect(second, isNot(same(first)));
+        expect(manager.sessionFor('tab-1'), same(second));
+
+        await second.open(_detail('2'), _part('2'));
+        await _flush();
+        final secondEngine = second.engine as _FakeEngine;
+        expect(firstEngine.stopCount, greaterThan(0));
+        expect(secondEngine.playCount, 0);
+        expect(second.snapshots.value.phase, PlaybackPhase.paused);
+
+        stopping.complete();
+        await manager.drainReleases();
+        await _flush();
+        expect(firstEngine.disposed, isTrue);
+        expect(secondEngine.disposed, isFalse);
+        expect(second.snapshots.value.phase, PlaybackPhase.playing);
+      },
+    );
+  }
+
   for (final (local, remote, remember, scope, expected)
       in <(Duration?, Duration?, bool, String, Duration)>[
         (

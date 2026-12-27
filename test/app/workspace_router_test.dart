@@ -19,7 +19,9 @@ import '../support/native_window_events.dart';
 import '../support/system_back_gesture.dart';
 
 import 'package:bilisail/app/workspace_playback_window.dart';
+import 'package:bilisail/core/network/api_requests.dart';
 import 'package:bilisail/core/platform/detached_playback_window.dart';
+import 'package:bilisail/core/platform/system_media_controls.dart';
 import 'package:bilisail/core/platform/window_service.dart';
 
 import 'package:bilisail/features/playback/application/playback_manager.dart';
@@ -3987,6 +3989,340 @@ void main() {
       expect(search.queries.length, 4);
     },
   );
+
+  for (final mode in [
+    WorkspaceNavigationMode.singlePage,
+    WorkspaceNavigationMode.dualTabs,
+  ]) {
+    for (final leaveToAccount in [true, false]) {
+      _workspaceTestWidgets(
+        'account login after opening a video replaces playback session cleanly in $mode (leaveToAccount=$leaveToAccount)',
+        (tester) async {
+          tester.view.devicePixelRatio = 1;
+          tester.view.physicalSize = const Size(1280, 900);
+          addTearDown(tester.view.resetDevicePixelRatio);
+          addTearDown(tester.view.resetPhysicalSize);
+          const videoA = VideoId('BV1234567890');
+          const videoB = VideoId('BV0987654321');
+          var scope = 'guest';
+          var epoch = 0;
+          final auth = _AuthRepository();
+          addTearDown(auth.dispose);
+          final controls = _RouterSystemMediaControls();
+          final engines = <_WindowPlaybackEngine>[];
+          final sessions = <PlaybackSession>[];
+          final playbackRepo = _TrackingWindowPlaybackRepository();
+          final manager = PlaybackManager(
+            systemMediaControls: controls,
+            createSession: (timer) {
+              final engine = _WindowPlaybackEngine(() {});
+              engines.add(engine);
+              final session = PlaybackSession(
+                engine: engine,
+                repository: playbackRepo,
+                progress: _WindowPlaybackProgress(),
+                accountScope: () => scope,
+                sessionEpoch: () => epoch,
+                sleepTimer: timer,
+              );
+              sessions.add(session);
+              return session;
+            },
+          );
+          final settings = _SettingsRepository(navigationMode: mode);
+          settings.settings = settings.settings.copyWith(
+            danmakuEnabled: false,
+            allowConcurrentPlayback: false,
+          );
+          final window = WindowService();
+          final router = createBiliRouter(
+            accountBuilder: (_) => const Text('account'),
+            playerBuilder: (_, detail, part) => PlaybackPanel(
+              detail: detail,
+              part: part,
+              settings: settings.settings,
+              onToggleComments: () {},
+              window: window,
+            ),
+          );
+          addTearDown(router.dispose);
+
+          Future<void> settle() async {
+            await tester.pumpAndSettle(
+              const Duration(milliseconds: 16),
+              EnginePhase.sendSemanticsUpdate,
+              const Duration(seconds: 5),
+            );
+          }
+
+          try {
+            await tester.pumpWidget(
+              ProviderScope(
+                overrides: [
+                  settingsRepositoryProvider.overrideWithValue(settings),
+                  playbackManagerProvider.overrideWithValue(manager),
+                  authRepositoryProvider.overrideWithValue(auth),
+                  sessionEpochProvider.overrideWithValue(() => epoch),
+                  libraryRepositoryProvider.overrideWithValue(
+                    _HistoryRepository(),
+                  ),
+                  videoRepositoryProvider.overrideWithValue(_VideoRepository()),
+                  videoDetailProvider.overrideWith(
+                    (ref, id) async =>
+                        _videoWithTitle(id, id == videoA ? '视频 A' : '视频 B'),
+                  ),
+                  relatedVideosProvider.overrideWith((ref, id) async => []),
+                  videoTagsProvider.overrideWith((ref, id) async => []),
+                  feedRepositoryProvider.overrideWithValue(_FeedRepository()),
+                  homeRepositoryProvider.overrideWithValue(_HomeRepository()),
+                ],
+                child: InputTestApp.router(routerConfig: router),
+              ),
+            );
+            await settle();
+
+            router.go('/video/${videoA.value}');
+            await settle();
+            expect(sessions, hasLength(1));
+            final firstSession = sessions.single;
+            expect(firstSession.detail?.summary.id, videoA);
+            expect(engines.first.opens, 1);
+            expect(engines.first.disposals, 0);
+            expect(controls.state?.title, '视频 A');
+
+            if (leaveToAccount) {
+              await tester.tap(
+                find.byKey(const ValueKey('workspace-nav-mine')),
+              );
+              await settle();
+            }
+
+            await manager.stop();
+            scope = 'user:42';
+            epoch++;
+            auth.setState(
+              const AuthState(
+                status: AuthStatus.signedIn,
+                mid: '42',
+                userName: '测试用户',
+              ),
+            );
+            await settle();
+            final drained = manager.drainReleases();
+            for (var frame = 0; frame < 5; frame++) {
+              await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+              await tester.pump();
+            }
+            await tester.runAsync(
+              () => drained.timeout(const Duration(seconds: 2)),
+            );
+            await settle();
+            expect(tester.takeException(), isNull);
+            expect(engines.first.disposals, 1);
+            expect(sessions.length, greaterThanOrEqualTo(2));
+            expect(sessions.last, isNot(same(firstSession)));
+            expect(engines.last.disposals, 0);
+            if (!leaveToAccount) {
+              expect(sessions.last.detail?.summary.id, videoA);
+              expect(
+                sessions.last.snapshots.value.phase,
+                PlaybackPhase.playing,
+              );
+              expect(controls.state?.title, '视频 A');
+            }
+
+            router.go('/video/${videoB.value}');
+            await settle();
+            final activeSession = manager.selectedSession;
+            expect(activeSession, isNotNull);
+            expect(activeSession, isNot(same(firstSession)));
+            expect(activeSession!.detail?.summary.id, videoB);
+            expect(activeSession.snapshots.value.phase, PlaybackPhase.playing);
+            expect(playbackRepo.resolved.last, videoB);
+            expect(
+              (activeSession.engine as _WindowPlaybackEngine).opens,
+              greaterThan(0),
+            );
+            expect(
+              (activeSession.engine as _WindowPlaybackEngine).disposals,
+              0,
+            );
+            expect(controls.state?.title, '视频 B');
+            expect(tester.takeException(), isNull);
+          } finally {
+            await tester.pumpWidget(const SizedBox());
+            await settle();
+            final closed = manager.close();
+            for (var frame = 0; frame < 5; frame++) {
+              await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+              await tester.pump();
+            }
+            await tester.runAsync(
+              () => closed.timeout(const Duration(seconds: 2)),
+            );
+            await window.dispose();
+          }
+        },
+      );
+    }
+  }
+
+  for (final mode in [
+    WorkspaceNavigationMode.singlePage,
+    WorkspaceNavigationMode.dualTabs,
+  ]) {
+    _workspaceTestWidgets(
+      'account login on featured tab replaces featured session cleanly in $mode',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(1280, 900);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        const videoA = VideoId('BV1234567890');
+        const videoB = VideoId('BV0987654321');
+        var scope = 'guest';
+        var epoch = 0;
+        final auth = _AuthRepository();
+        addTearDown(auth.dispose);
+        final controls = _RouterSystemMediaControls();
+        final feed = _FeaturedWindowFeed([
+          for (final id in [videoA, videoB])
+            VideoSummary(
+              id: id,
+              title: '精选 ${id.value}',
+              coverUrl: '',
+              author: '测试 UP',
+              duration: const Duration(minutes: 2),
+              previewCid: '1',
+            ),
+        ]);
+        final engines = <_WindowPlaybackEngine>[];
+        final sessions = <PlaybackSession>[];
+        final playbackRepo = _TrackingWindowPlaybackRepository();
+        final manager = PlaybackManager(
+          systemMediaControls: controls,
+          createSession: (timer) {
+            final engine = _WindowPlaybackEngine(() {});
+            engines.add(engine);
+            final session = PlaybackSession(
+              engine: engine,
+              repository: playbackRepo,
+              progress: _WindowPlaybackProgress(),
+              accountScope: () => scope,
+              sessionEpoch: () => epoch,
+              sleepTimer: timer,
+            );
+            sessions.add(session);
+            return session;
+          },
+        );
+        final settings = _SettingsRepository(navigationMode: mode);
+        settings.settings = settings.settings.copyWith(
+          danmakuEnabled: false,
+          allowConcurrentPlayback: false,
+        );
+        final window = WindowService();
+        final router = createBiliRouter(
+          initialLocation: '/featured',
+          accountBuilder: (_) => const Text('account'),
+          playerBuilder: (_, detail, part) => PlaybackPanel(
+            detail: detail,
+            part: part,
+            settings: settings.settings,
+            onToggleComments: () {},
+            window: window,
+          ),
+        );
+        addTearDown(router.dispose);
+
+        Future<void> settle() async {
+          await tester.pumpAndSettle(
+            const Duration(milliseconds: 16),
+            EnginePhase.sendSemanticsUpdate,
+            const Duration(seconds: 5),
+          );
+        }
+
+        try {
+          await tester.pumpWidget(
+            ProviderScope(
+              overrides: [
+                settingsRepositoryProvider.overrideWithValue(settings),
+                playbackManagerProvider.overrideWithValue(manager),
+                authRepositoryProvider.overrideWithValue(auth),
+                sessionEpochProvider.overrideWithValue(() => epoch),
+                videoRepositoryProvider.overrideWithValue(_VideoRepository()),
+                videoDetailProvider.overrideWith(
+                  (ref, id) async => _videoWithTitle(id, '精选 ${id.value}'),
+                ),
+                feedRepositoryProvider.overrideWithValue(feed),
+                homeRepositoryProvider.overrideWithValue(_HomeRepository()),
+              ],
+              child: InputTestApp.router(routerConfig: router),
+            ),
+          );
+          await settle();
+
+          final firstSession = manager.sessionFor('featured-home');
+          expect(firstSession, isNotNull);
+          expect(firstSession!.detail?.summary.id, videoA);
+          expect(firstSession.snapshots.value.phase, PlaybackPhase.playing);
+          expect(controls.state?.title, '精选 ${videoA.value}');
+
+          await manager.stop();
+          scope = 'user:42';
+          epoch++;
+          auth.setState(
+            const AuthState(
+              status: AuthStatus.signedIn,
+              mid: '42',
+              userName: '测试用户',
+            ),
+          );
+          await settle();
+          final drained = manager.drainReleases();
+          for (var frame = 0; frame < 5; frame++) {
+            await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+            await tester.pump();
+          }
+          await tester.runAsync(
+            () => drained.timeout(const Duration(seconds: 2)),
+          );
+          await settle();
+
+          final secondSession = manager.sessionFor('featured-home');
+          expect(tester.takeException(), isNull);
+          expect(engines.first.disposals, 1);
+          expect(secondSession, isNotNull);
+          expect(secondSession, isNot(same(firstSession)));
+          expect((secondSession!.engine as _WindowPlaybackEngine).disposals, 0);
+          expect(secondSession.detail?.summary.id, videoA);
+          expect(secondSession.snapshots.value.phase, PlaybackPhase.playing);
+          expect(controls.state?.title, '精选 ${videoA.value}');
+
+          await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+          await settle();
+          expect(secondSession.detail?.summary.id, videoB);
+          expect(secondSession.snapshots.value.phase, PlaybackPhase.playing);
+          expect(playbackRepo.resolved.last, videoB);
+          expect(controls.state?.title, '精选 ${videoB.value}');
+          expect(tester.takeException(), isNull);
+        } finally {
+          await tester.pumpWidget(const SizedBox());
+          await settle();
+          final closed = manager.close();
+          for (var frame = 0; frame < 5; frame++) {
+            await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+            await tester.pump();
+          }
+          await tester.runAsync(
+            () => closed.timeout(const Duration(seconds: 2)),
+          );
+          await window.dispose();
+        }
+      },
+    );
+  }
 }
 
 final class _UnusedPlaybackRepository extends Fake
@@ -4270,6 +4606,41 @@ final class _WindowPlaybackRepository extends Fake
     String cid, {
     required RequestCancellation cancellation,
   }) async => [];
+}
+
+final class _TrackingWindowPlaybackRepository
+    extends _WindowPlaybackRepository {
+  final resolved = <VideoId>[];
+  @override
+  Future<PlaybackMedia> resolve(
+    VideoId video,
+    String cid, {
+    required int quality,
+    VideoCodecPreference preferredCodec = VideoCodecPreference.h264,
+    required RequestCancellation cancellation,
+  }) async {
+    resolved.add(video);
+    return super.resolve(
+      video,
+      cid,
+      quality: quality,
+      preferredCodec: preferredCodec,
+      cancellation: cancellation,
+    );
+  }
+}
+
+final class _RouterSystemMediaControls extends SystemMediaControls {
+  SystemMediaState? state;
+  bool closed = false;
+  @override
+  void publish(SystemMediaState? value) => state = value;
+  @override
+  Future<void> close() async {
+    publish(null);
+    closed = true;
+    onCommand = null;
+  }
 }
 
 final class _WindowPlaybackProgress extends Fake

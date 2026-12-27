@@ -556,6 +556,96 @@ void main() {
       expect(controls.onCommand, isNull);
     },
   );
+
+  test('same-frame acquire replacement retires old session without system media use-after-dispose', () async {
+    final first = await open('tab-1', concurrent: false);
+    expect(controls.state?.title, 'tab-1');
+    expect(controls.state?.playing, isTrue);
+    final staleId = controls.state!.id;
+
+    var syncNotifications = 0;
+    void countListener() => syncNotifications++;
+    manager.addListener(countListener);
+    addTearDown(() => manager.removeListener(countListener));
+
+    // New ProviderScope acquires the same tabId before the outgoing scope
+    // disposes at finalizeTree(), so release(tabId, first) arrives after.
+    final second = manager.acquire('tab-1');
+    expect(syncNotifications, 0);
+    expect(second, isNot(same(first)));
+    expect(manager.sessionFor('tab-1'), same(second));
+
+    // Outgoing scope's ref.onDispose must be a safe no-op for the new owner.
+    manager.release('tab-1', first);
+    expect(manager.sessionFor('tab-1'), same(second));
+
+    await manager.drainReleases();
+    await Future<void>.delayed(Duration.zero);
+    expect(engines.first.disposals, 1);
+    expect(engines.last.disposals, 0);
+    expect(controls.state, isNull);
+    await controls.onCommand!(
+      SystemMediaCommand(staleId, SystemMediaAction.play),
+    );
+
+    await second.open(systemMediaVideo('after-login'), systemMediaPart);
+    expect(controls.state?.title, 'after-login');
+    expect(controls.state?.playing, isTrue);
+    expect(engines.last.opens, 1);
+
+    await controls.command(SystemMediaAction.pause);
+    expect(second.snapshots.value.desiredPlaying, isFalse);
+    expect(controls.state?.playing, isFalse);
+    await controls.command(SystemMediaAction.play);
+    expect(second.snapshots.value.desiredPlaying, isTrue);
+    expect(controls.state?.playing, isTrue);
+  });
+
+  test('same-frame acquire replacement for foregroundOnly featured session preserves controls', () async {
+    final first = manager.acquire('featured-home', foregroundOnly: true);
+    await manager.updateWorkspace(
+      allowConcurrent: false,
+      activeTabId: 'featured-home',
+    );
+    await first.open(systemMediaVideo('featured-before'), systemMediaPart);
+    expect(controls.state?.title, 'featured-before');
+
+    final second = manager.acquire('featured-home', foregroundOnly: true);
+    manager.release('featured-home', first);
+    await manager.drainReleases();
+    await Future<void>.delayed(Duration.zero);
+    expect(engines.first.disposals, 1);
+    expect(engines.last.disposals, 0);
+    expect(manager.sessionFor('featured-home'), same(second));
+
+    await second.open(systemMediaVideo('featured-after'), systemMediaPart);
+    expect(controls.state?.title, 'featured-after');
+    expect(controls.state?.playing, isTrue);
+    await controls.command(SystemMediaAction.pause);
+    expect(second.snapshots.value.desiredPlaying, isFalse);
+  });
+
+  test('rapid same-frame acquire replacements and immediate manager.close never throw', () async {
+    final first = await open('tab-1', concurrent: false);
+    final second = manager.acquire('tab-1');
+    final third = manager.acquire('tab-1');
+    manager.release('tab-1', first);
+    manager.release('tab-1', second);
+    await manager.drainReleases();
+    await Future<void>.delayed(Duration.zero);
+    expect(engines[0].disposals, 1);
+    expect(engines[1].disposals, 1);
+    expect(engines[2].disposals, 0);
+    await third.open(systemMediaVideo('third'), systemMediaPart);
+    expect(controls.state?.title, 'third');
+
+    final fourth = manager.acquire('tab-1');
+    expect(fourth, isNot(same(third)));
+    // Close immediately in the same tick before acquire()'s microtask runs.
+    await manager.close();
+    expect(engines.every((e) => e.disposals == 1), isTrue);
+    expect(controls.closed, isTrue);
+  });
 }
 
 class _Controls extends SystemMediaControls {

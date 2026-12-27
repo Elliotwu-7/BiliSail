@@ -1,5 +1,6 @@
 import '../core/presentation/motion_preferences.dart';
 
+import 'dart:async';
 import 'dart:ui' show ViewFocusEvent, ViewFocusState;
 
 import 'package:bili_player/bili_player.dart' show PlaybackPhase;
@@ -18,7 +19,7 @@ import '../core/platform/window_service.dart';
 import '../core/platform/window_size_policy.dart';
 import '../features/feed/domain/home_channel.dart';
 import '../features/playback/application/playback_manager.dart';
-import '../features/playback/presentation/playback_snapshot_builder.dart';
+import '../features/playback/application/playback_session.dart';
 import '../features/search/presentation/search_category_bar.dart';
 import '../features/search/presentation/search_entry_header.dart';
 import '../core/presentation/workspace_activity.dart';
@@ -3299,39 +3300,98 @@ class _SelectionSurface extends StatelessWidget {
   }
 }
 
-class _TabSoundButton extends StatelessWidget {
+class _TabSoundButton extends StatefulWidget {
   const _TabSoundButton({required this.manager, required this.tab});
 
   final PlaybackManager manager;
   final WorkspaceTab tab;
 
   @override
-  Widget build(BuildContext context) => StreamBuilder<void>(
-    stream: manager.sessionChanges,
-    builder: (context, _) {
-      final session = manager.sessionFor(tab.id);
-      if (session == null) return const SizedBox.shrink();
-      return PlaybackSnapshotBuilder(
-        snapshots: session.snapshots,
-        select: (snapshot) =>
-            (snapshot.phase == PlaybackPhase.playing, snapshot.volume == 0),
-        builder: (context, snapshot) {
-          if (snapshot.phase != PlaybackPhase.playing) {
-            return const SizedBox.shrink();
-          }
-          final muted = snapshot.volume == 0;
-          return IconButton(
-            tooltip: muted ? '取消标签页静音' : '将标签页静音',
-            onPressed: () => session.toggleMute(tabOnly: true),
-            constraints: const BoxConstraints.tightFor(width: 30, height: 30),
-            padding: EdgeInsets.zero,
-            icon: Icon(
-              muted ? Icons.volume_off_outlined : Icons.volume_up_outlined,
-              size: 16,
-            ),
-          );
-        },
-      );
-    },
-  );
+  State<_TabSoundButton> createState() => _TabSoundButtonState();
+}
+
+class _TabSoundButtonState extends State<_TabSoundButton> {
+  StreamSubscription<void>? _changes;
+  PlaybackSession? _session;
+  bool _playing = false;
+  bool _muted = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _subscribe();
+    _syncSession();
+  }
+
+  @override
+  void didUpdateWidget(covariant _TabSoundButton oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.manager, widget.manager)) {
+      _changes?.cancel();
+      _subscribe();
+    }
+    _syncSession();
+  }
+
+  void _subscribe() {
+    _changes = widget.manager.sessionChanges.listen((_) {
+      if (_syncSession() && mounted) setState(() {});
+    }, onDone: _detachSession);
+  }
+
+  bool _syncSession() {
+    final next = widget.manager.sessionFor(widget.tab.id);
+    if (identical(_session, next)) return false;
+    _detachSession();
+    _session = next;
+    if (next != null) {
+      next.snapshots.addListener(_onSnapshot);
+      final snapshot = next.snapshots.value;
+      _playing = snapshot.phase == PlaybackPhase.playing;
+      _muted = snapshot.volume == 0;
+    }
+    return true;
+  }
+
+  void _detachSession() {
+    _session?.snapshots.removeListener(_onSnapshot);
+    _session = null;
+    _playing = false;
+    _muted = false;
+  }
+
+  void _onSnapshot() {
+    final session = _session;
+    if (session == null) return;
+    final snapshot = session.snapshots.value;
+    final playing = snapshot.phase == PlaybackPhase.playing;
+    final muted = snapshot.volume == 0;
+    if (playing == _playing && muted == _muted) return;
+    _playing = playing;
+    _muted = muted;
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    _changes?.cancel();
+    _detachSession();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final session = _session;
+    if (session == null || !_playing) return const SizedBox.shrink();
+    return IconButton(
+      tooltip: _muted ? '取消标签页静音' : '将标签页静音',
+      onPressed: () => session.toggleMute(tabOnly: true),
+      constraints: const BoxConstraints.tightFor(width: 30, height: 30),
+      padding: EdgeInsets.zero,
+      icon: Icon(
+        _muted ? Icons.volume_off_outlined : Icons.volume_up_outlined,
+        size: 16,
+      ),
+    );
+  }
 }
