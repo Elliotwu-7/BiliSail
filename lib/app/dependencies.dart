@@ -308,7 +308,11 @@ class AppDependencies {
       ),
     );
     final webDevice = WebDeviceStore(
-      SystemCredentialStore(keyPrefix: 'bilisail.web_device.v1'),
+      Platform.isAndroid
+          ? AndroidCompatibleCredentialStore(
+              keyPrefix: 'bilisail.web_device.v1',
+            )
+          : SystemCredentialStore(keyPrefix: 'bilisail.web_device.v1'),
     );
     late final SessionRepository session;
     final api = BiliApiClient(
