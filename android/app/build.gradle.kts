@@ -70,6 +70,10 @@ if (isDevelopmentBuild && hasAnyReleaseSigning) {
     throw GradleException("Development builds must not receive the Android release signing key.")
 }
 
+val targetPlatforms = providers.gradleProperty("target-platform").getOrElse("")
+    .split(",").map { it.trim() }.filter { it.isNotEmpty() }
+val enableImpeller = targetPlatforms.isNotEmpty() && targetPlatforms.all { it == "android-x64" }
+
 android {
     namespace = "dev.bilisail.bilisail"
     compileSdk = flutter.compileSdkVersion
@@ -93,6 +97,7 @@ android {
         applicationId = "dev.bilisail.bilisail"
         applicationIdSuffix = if (isDevelopmentBuild) ".test" else null
         manifestPlaceholders["bilisailAppLabel"] = if (isDevelopmentBuild) "BiliSail 测试版" else "BiliSail"
+        manifestPlaceholders["bilisailEnableImpeller"] = enableImpeller.toString()
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = 24

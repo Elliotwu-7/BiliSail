@@ -17,10 +17,11 @@ mkv.VideoControllerConfiguration videoDecoderConfiguration({
   bool? isAndroidX64,
 }) {
   final x64 = isAndroid && (isAndroidX64 ?? Abi.current() == Abi.androidX64);
-  // Some Android x86_64 vehicle builds (e.g. E371 Mesa 23.2.1) crash inside
-  // legacy vo=gpu (NULL glGetTexLevelParameteriv in ra_gl.c) and inside vendor
-  // MediaCodec OMX when releasing buffers. Force gpu-next + software decode
-  // across all decoding modes (both automatic and explicit software).
+  // Some Android x86_64 vehicle builds (e.g. E371) expose an incomplete EGL
+  // interface to legacy gpu output and crash inside vendor MediaCodec OMX when
+  // releasing buffers. Force gpu-next + software decode across all decoding
+  // modes on Android x86_64 so switching to software mode cannot fall back to
+  // the crashing legacy vo=gpu path.
   final useX64Fallback = x64;
 
   return isAndroid && usesDolbyVisionRenderer != null
@@ -34,7 +35,9 @@ mkv.VideoControllerConfiguration videoDecoderConfiguration({
       : mkv.VideoControllerConfiguration(
           // Software decoding still uses the GPU video output. Desktop defaults remain
           // owned by the SDK; Android follows PiliPlus's MediaCodec preference order.
-          enableAndroidSurfaceProducer: false,
+          // Android x86_64 uses gpu-next (Vulkan RADV on E371), which requires
+          // ImageReader SurfaceProducer rather than legacy GLES SurfaceTexture.
+          enableAndroidSurfaceProducer: useX64Fallback,
           hwdec: decoding == VideoDecodingMode.software || useX64Fallback
               ? 'no'
               : isAndroid
@@ -72,7 +75,7 @@ final class _AndroidSourceVideoConfiguration
            decoding == VideoDecodingMode.automatic &&
            androidOutput == AndroidVideoOutputMode.directTexture,
        super(
-         enableAndroidSurfaceProducer: false,
+         enableAndroidSurfaceProducer: forceGpuNext,
          hwdec: decoding == VideoDecodingMode.software || forceGpuNext
              ? 'no'
              : debugMode

@@ -1,6 +1,33 @@
+diff --git a/android/src/main/java/com/alexmercerind/media_kit_video/MediaKitVideoPlugin.java b/android/src/main/java/com/alexmercerind/media_kit_video/MediaKitVideoPlugin.java
+index 456527f..76a9755 100644
+--- a/android/src/main/java/com/alexmercerind/media_kit_video/MediaKitVideoPlugin.java
++++ b/android/src/main/java/com/alexmercerind/media_kit_video/MediaKitVideoPlugin.java
+@@ -65,6 +65,20 @@ public class MediaKitVideoPlugin implements FlutterPlugin, MethodCallHandler {
+                 result.success(null);
+                 break;
+             }
++            case "BiliSail.BeginFrames":
++            case "BiliSail.WaitForFrame": {
++                final long handle = Long.parseLong(call.argument("handle"));
++                final long generation = Long.parseLong(call.argument("generation"));
++                videoOutputManager.frame(handle, generation, call.method.equals("BiliSail.BeginFrames"), result);
++                break;
++            }
++            case "BiliSail.CaptureFrame": {
++                long handle = Long.parseLong(call.argument("handle"));
++                long generation = Long.parseLong(call.argument("generation"));
++                VideoFrameCapture.capture(videoOutputManager.captureSurface(handle, generation),
++                        call.argument("width"), call.argument("height"), result);
++                break;
++            }
+             case "VideoOutputManager.Dispose": {
+                 final long handle = Long.parseLong(call.argument("handle"));
+                 videoOutputManager.dispose(handle);
+diff --git a/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutput.java b/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutput.java
+index 0a003a5..a587f31 100644
 --- a/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutput.java
 +++ b/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutput.java
-@@ -35,6 +35,11 @@
+@@ -35,6 +35,11 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
      private Surface surfaceTextureSurface;
      private int surfaceTextureWidth = 1;
      private int surfaceTextureHeight = 1;
@@ -12,17 +39,27 @@
      private boolean surfaceTextureNotified = false;
  
      private final Object lock = new Object();
-@@ -57,8 +62,51 @@
+@@ -57,8 +62,64 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
          }
      }
  
 +    // Flutter owns SurfaceTexture's available listener. Its public consumed
 +    // callback runs after the raster thread has actually acquired the buffer.
++    // SurfaceProducer (ImageReader) has no frame-consumed callback; release
++    // waiters once its surface has valid dimensions (Dart still gates on mpv's
++    // decoded source frame).
 +    void beginFrames(long source) {
 +        synchronized (lock) {
 +            finishWaiters(false);
 +            generation = source;
 +            consumed = false;
++            if (enableSurfaceProducer) {
++                if (surfaceProducer != null && surfaceProducer.getWidth() >= 2 && surfaceProducer.getHeight() >= 2) {
++                    consumed = true;
++                    finishWaiters(true);
++                }
++                return;
++            }
 +            surfaceTextureEntry.setOnFrameConsumedListener(() -> handler.post(() -> {
 +                synchronized (lock) {
 +                    if (source != generation || surfaceTextureWidth < 2 || surfaceTextureHeight < 2) return;
@@ -44,7 +81,10 @@
 +
 +    Surface captureSurface(long source) {
 +        synchronized (lock) {
-+            return source == generation && consumed ? surfaceTextureSurface : null;
++            if (source != generation || !consumed) return null;
++            return enableSurfaceProducer
++                    ? (surfaceProducer != null ? surfaceProducer.getSurface() : null)
++                    : surfaceTextureSurface;
 +        }
 +    }
 +
@@ -64,9 +104,22 @@
              if (enableSurfaceProducer) {
                  try {
                      surfaceProducer.getSurface().release();
+@@ -123,6 +184,10 @@ public class VideoOutput implements TextureRegistry.SurfaceProducer.Callback {
+             id = surfaceProducer.id();
+             wid = newGlobalObjectRef(surfaceProducer.getSurface());
+             textureUpdateCallback.onTextureUpdate(id, wid, surfaceProducer.getWidth(), surfaceProducer.getHeight());
++            if (generation >= 0 && !consumed && surfaceProducer.getWidth() >= 2 && surfaceProducer.getHeight() >= 2) {
++                consumed = true;
++                finishWaiters(true);
++            }
+         }
+     }
+ 
+diff --git a/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutputManager.java b/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutputManager.java
+index 8dae97f..723a363 100644
 --- a/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutputManager.java
 +++ b/android/src/main/java/com/alexmercerind/media_kit_video/VideoOutputManager.java
-@@ -46,6 +46,24 @@
+@@ -46,6 +46,24 @@ public class VideoOutputManager {
          }
      }
  
@@ -91,26 +144,3 @@
      public void setSurfaceSize(long handle, int width, int height) {
          synchronized (lock) {
              Log.i(TAG, String.format(Locale.ENGLISH, "com.alexmercerind.media_kit_video.VideoOutputManager.setSurfaceSize: %d %d %d", handle, width, height));
---- a/android/src/main/java/com/alexmercerind/media_kit_video/MediaKitVideoPlugin.java
-+++ b/android/src/main/java/com/alexmercerind/media_kit_video/MediaKitVideoPlugin.java
-@@ -65,6 +65,20 @@
-                 result.success(null);
-                 break;
-             }
-+            case "BiliSail.BeginFrames":
-+            case "BiliSail.WaitForFrame": {
-+                final long handle = Long.parseLong(call.argument("handle"));
-+                final long generation = Long.parseLong(call.argument("generation"));
-+                videoOutputManager.frame(handle, generation, call.method.equals("BiliSail.BeginFrames"), result);
-+                break;
-+            }
-+            case "BiliSail.CaptureFrame": {
-+                long handle = Long.parseLong(call.argument("handle"));
-+                long generation = Long.parseLong(call.argument("generation"));
-+                VideoFrameCapture.capture(videoOutputManager.captureSurface(handle, generation),
-+                        call.argument("width"), call.argument("height"), result);
-+                break;
-+            }
-             case "VideoOutputManager.Dispose": {
-                 final long handle = Long.parseLong(call.argument("handle"));
-                 videoOutputManager.dispose(handle);
