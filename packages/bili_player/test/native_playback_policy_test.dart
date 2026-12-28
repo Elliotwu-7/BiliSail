@@ -252,8 +252,9 @@ void main() {
     );
     expect(written, androidX64FastRenderProperties);
     expect(written['scale'], 'bilinear');
-    expect(written['vd-lavc-fast'], 'yes');
-    expect(written['vd-lavc-threads'], '8');
+    expect(written['vd-lavc-dr'], 'no');
+    expect(written['vd-lavc-threads'], '6');
+    expect(written, isNot(contains('vd-lavc-fast')));
     expect(written['framedrop'], 'decoder+vo');
   });
 }

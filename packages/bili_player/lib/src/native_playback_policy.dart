@@ -174,8 +174,14 @@ const androidX64FastRenderProperties = <String, String>{
   'hdr-compute-peak': 'no',
   'allow-delayed-peak-detect': 'no',
   'fbo-format': 'rgba8',
-  'vd-lavc-fast': 'yes',
-  'vd-lavc-threads': '8',
+  // Disable FFmpeg direct rendering into vo=gpu-next buffers. On AMD RADV
+  // (e.g. E371), libplacebo allocates uncached Write-Combined GPU memory
+  // without VK_MEMORY_PROPERTY_HOST_CACHED_BIT; FFmpeg motion compensation,
+  // deblocking, and reference-frame reads from WC memory collapse ~10x.
+  'vd-lavc-dr': 'no',
+  // Use 6 of 8 threads on 4C/8T Zen 2 (E371) with standard compliant decoding
+  // (default vd-lavc-fast=no), leaving headroom for Flutter and vehicle apps.
+  'vd-lavc-threads': '6',
   'framedrop': 'decoder+vo',
 };
 
