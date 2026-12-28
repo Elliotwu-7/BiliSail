@@ -17,10 +17,11 @@ mkv.VideoControllerConfiguration videoDecoderConfiguration({
   bool? isAndroidX64,
 }) {
   final x64 = isAndroid && (isAndroidX64 ?? Abi.current() == Abi.androidX64);
-  // Some Android x86_64 vehicle builds (e.g. E371) expose an incomplete EGL
-  // interface to legacy gpu output and crash inside vendor MediaCodec OMX when
-  // releasing buffers. Force gpu-next + software decode in automatic mode.
-  final useX64Fallback = x64 && decoding == VideoDecodingMode.automatic;
+  // Some Android x86_64 vehicle builds (e.g. E371 Mesa 23.2.1) crash inside
+  // legacy vo=gpu (NULL glGetTexLevelParameteriv in ra_gl.c) and inside vendor
+  // MediaCodec OMX when releasing buffers. Force gpu-next + software decode
+  // across all decoding modes (both automatic and explicit software).
+  final useX64Fallback = x64;
 
   return isAndroid && usesDolbyVisionRenderer != null
       ? _AndroidSourceVideoConfiguration(
@@ -49,7 +50,8 @@ mkv.VideoControllerConfiguration videoDecoderConfiguration({
               ? 'mediacodec_embed'
               : null,
           androidAttachSurfaceAfterVideoParameters:
-              isAndroid && decoding == VideoDecodingMode.automatic
+              isAndroid &&
+                  (decoding == VideoDecodingMode.automatic || useX64Fallback)
               ? false
               : null,
         );

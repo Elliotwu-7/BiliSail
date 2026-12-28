@@ -107,29 +107,45 @@ void main() {
     },
   );
 
-  test('Android x86_64 automatic decoding avoids broken GPU and OMX paths', () {
-    for (final sourceAware in [false, true]) {
-      for (final output in AndroidVideoOutputMode.values) {
-        final configuration = videoDecoderConfiguration(
-          isAndroid: true,
-          decoding: VideoDecodingMode.automatic,
-          androidOutput: output,
-          debugMode: false,
-          usesDolbyVisionRenderer: sourceAware ? () => false : null,
-          isAndroidX64: true,
-        );
-        expect(configuration.hwdec, 'no');
-        expect(configuration.androidAttachSurfaceAfterVideoParameters, isFalse);
-        expect(configuration.enableHardwareAcceleration, isTrue);
-        expect(configuration.enableAndroidSurfaceProducer, isFalse);
-        expect(configuration.vo, 'gpu-next');
-        if (sourceAware) {
-          final resolved = configuration.copyWith(vo: configuration.vo);
-          expect(resolved.vo, 'gpu-next');
-          expect(resolved.hwdec, 'no');
+  test('Android x86_64 avoids broken vo=gpu and OMX paths in all decoding modes', () {
+    for (final decoding in VideoDecodingMode.values) {
+      for (final sourceAware in [false, true]) {
+        for (final output in AndroidVideoOutputMode.values) {
+          final configuration = videoDecoderConfiguration(
+            isAndroid: true,
+            decoding: decoding,
+            androidOutput: output,
+            debugMode: false,
+            usesDolbyVisionRenderer: sourceAware ? () => false : null,
+            isAndroidX64: true,
+          );
+          expect(configuration.hwdec, 'no');
+          expect(
+            configuration.androidAttachSurfaceAfterVideoParameters,
+            isFalse,
+          );
+          expect(configuration.enableHardwareAcceleration, isTrue);
+          expect(configuration.enableAndroidSurfaceProducer, isFalse);
+          expect(configuration.vo, 'gpu-next');
+          if (sourceAware) {
+            final resolved = configuration.copyWith(vo: configuration.vo);
+            expect(resolved.vo, 'gpu-next');
+            expect(resolved.hwdec, 'no');
+          }
         }
       }
     }
+  });
+
+  test('non-x64 Android software decoding retains default vo=null', () {
+    final configuration = videoDecoderConfiguration(
+      isAndroid: true,
+      decoding: VideoDecodingMode.software,
+      isAndroidX64: false,
+    );
+    expect(configuration.hwdec, 'no');
+    expect(configuration.vo, isNull);
+    expect(configuration.androidAttachSurfaceAfterVideoParameters, isNull);
   });
 
   test('desktop automatic decoding retains SDK defaults', () {

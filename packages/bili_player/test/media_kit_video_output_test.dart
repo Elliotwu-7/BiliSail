@@ -708,4 +708,132 @@ void main() {
     expect(identical(tester.state(find.byType(mkv.Video)), state), isTrue);
     expect(tester.widget<Texture>(find.byType(Texture)).textureId, 33);
   });
+
+  testWidgets(
+    'Android x86_64 bindPlayer pins gpu-api=opengl and gpu-context=android before SetSurfaceSize',
+    (tester) async {
+      const channel = MethodChannel('com.alexmercerind/media_kit_video');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final player = _Player()..publishDimensions(1920, 1080);
+      final controller = _Controller(player, 44);
+      final sdk = controller.player as _SdkPlayer;
+      final properties = <String, String>{
+        'force-window': 'yes',
+        'gpu-api': 'vulkan,opengl',
+        'gpu-context': 'auto',
+      };
+      final events = <String>[];
+      final output = MediaKitVideoOutput(
+        isAndroid: true,
+        isAndroidX64: true,
+        playerHandle: (_) => 123,
+        readPropertyAsync: (_, key) async => properties[key] ?? '',
+        writePropertyAsync: (_, key, value) async {
+          events.add('setAsync:$key=$value');
+          properties[key] = value;
+        },
+        readProperty: (_, key) => properties[key] ?? '',
+        writeProperty: (_, key, value) {
+          events.add('setSync:$key=$value');
+          properties[key] = value;
+        },
+      );
+      final surface = output.buildVideoSurface();
+      final controllers =
+          (surface as ValueListenableBuilder<mkv.VideoController?>)
+                  .valueListenable
+              as ValueNotifier<mkv.VideoController?>;
+      controllers.value = controller;
+      addTearDown(() async {
+        messenger.setMockMethodCallHandler(channel, null);
+        await tester.pumpWidget(const SizedBox());
+        output.dispose();
+        controller.dispose();
+        await player.dispose();
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        events.add('channel:${call.method}');
+        return null;
+      });
+
+      await output.bindPlayer(
+        sdk,
+        generation: 1,
+        decoding: VideoDecodingMode.automatic,
+      );
+      final gpuApiIndex = events.indexOf('setAsync:gpu-api=opengl');
+      final gpuContextIndex = events.indexOf('setAsync:gpu-context=android');
+      final setSurfaceSizeIndex = events.indexOf(
+        'channel:VideoOutputManager.SetSurfaceSize',
+      );
+      expect(gpuApiIndex, greaterThan(events.indexOf('setAsync:force-window=no')));
+      expect(gpuContextIndex, greaterThan(gpuApiIndex));
+      expect(setSurfaceSizeIndex, greaterThan(gpuContextIndex));
+      expect(properties['gpu-api'], 'opengl');
+      expect(properties['gpu-context'], 'android');
+
+      // Rebinding the same controller skips redundant gpu-api/gpu-context writes.
+      events.clear();
+      await output.bindPlayer(
+        sdk,
+        generation: 2,
+        decoding: VideoDecodingMode.software,
+      );
+      expect(events, isNot(contains('setAsync:gpu-api=opengl')));
+      expect(events, isNot(contains('setAsync:gpu-context=android')));
+      expect(events, contains('channel:VideoOutputManager.SetSurfaceSize'));
+    },
+  );
+
+  testWidgets(
+    'non-x64 Android bindPlayer leaves gpu-api and gpu-context untouched',
+    (tester) async {
+      const channel = MethodChannel('com.alexmercerind/media_kit_video');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      final player = _Player()..publishDimensions(1920, 1080);
+      final controller = _Controller(player, 44);
+      final sdk = controller.player as _SdkPlayer;
+      final properties = <String, String>{
+        'force-window': 'yes',
+        'gpu-api': 'vulkan,opengl',
+        'gpu-context': 'auto',
+      };
+      final writes = <String>[];
+      final output = MediaKitVideoOutput(
+        isAndroid: true,
+        isAndroidX64: false,
+        playerHandle: (_) => 123,
+        readPropertyAsync: (_, key) async => properties[key] ?? '',
+        writePropertyAsync: (_, key, value) async {
+          writes.add('$key=$value');
+          properties[key] = value;
+        },
+        readProperty: (_, key) => properties[key] ?? '',
+        writeProperty: (_, key, value) => properties[key] = value,
+      );
+      final surface = output.buildVideoSurface();
+      final controllers =
+          (surface as ValueListenableBuilder<mkv.VideoController?>)
+                  .valueListenable
+              as ValueNotifier<mkv.VideoController?>;
+      controllers.value = controller;
+      addTearDown(() async {
+        messenger.setMockMethodCallHandler(channel, null);
+        await tester.pumpWidget(const SizedBox());
+        output.dispose();
+        controller.dispose();
+        await player.dispose();
+      });
+      messenger.setMockMethodCallHandler(channel, (call) async => null);
+
+      await output.bindPlayer(
+        sdk,
+        generation: 1,
+        decoding: VideoDecodingMode.automatic,
+      );
+      expect(writes, ['force-window=no']);
+      expect(properties['gpu-api'], 'vulkan,opengl');
+      expect(properties['gpu-context'], 'auto');
+    },
+  );
 }

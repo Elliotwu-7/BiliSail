@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
@@ -17,6 +18,7 @@ import 'mobile_screen_wake_lock.dart';
 import 'native_video_surface.dart';
 import 'native_hdr_output.dart';
 import 'native_video_color.dart';
+import 'native_playback_policy.dart';
 import 'native_player_properties.dart';
 import 'playback_backend.dart';
 import 'video_composition.dart';
@@ -76,16 +78,49 @@ final class MediaKitVideoOutput
       ? null
       : _player?.nativeHandle;
 
-  MediaKitVideoOutput({bool? limitAndroidOutputToViewport})
-    : limitAndroidOutputToViewport =
-          limitAndroidOutputToViewport ??
-          const bool.fromEnvironment('BILISAIL_ANDROID_VIEWPORT') {
+  MediaKitVideoOutput({
+    bool? limitAndroidOutputToViewport,
+    @visibleForTesting bool? isAndroid,
+    @visibleForTesting bool? isAndroidX64,
+    @visibleForTesting int Function(mk.Player)? playerHandle,
+    @visibleForTesting
+    Future<String> Function(mk.Player, String)? readPropertyAsync,
+    @visibleForTesting
+    Future<void> Function(mk.Player, String, String)? writePropertyAsync,
+    @visibleForTesting String Function(mk.Player, String)? readProperty,
+    @visibleForTesting void Function(mk.Player, String, String)? writeProperty,
+  }) : limitAndroidOutputToViewport =
+           limitAndroidOutputToViewport ??
+           const bool.fromEnvironment('BILISAIL_ANDROID_VIEWPORT'),
+       _isAndroid = isAndroid ?? Platform.isAndroid,
+       _isAndroidX64 =
+           (isAndroid ?? Platform.isAndroid) &&
+           (isAndroidX64 ?? Abi.current() == Abi.androidX64),
+       _playerHandle = playerHandle ?? ((player) => player.nativeHandle),
+       _readPropertyAsync =
+           readPropertyAsync ??
+           ((player, name) => player.getPropertyAsync(name)),
+       _writePropertyAsync =
+           writePropertyAsync ??
+           ((player, name, value) => player.setPropertyAsync(name, value)),
+       _readProperty =
+           readProperty ?? ((player, name) => player.getProperty(name)),
+       _writeProperty =
+           writeProperty ??
+           ((player, name, value) => player.setProperty(name, value)) {
     _controller.addListener(_observeFrameReadiness);
     _frameReady.addListener(_updateExport);
   }
 
   /// Keep this candidate opt-in until device resize/color acceptance completes.
   final bool limitAndroidOutputToViewport;
+  final bool _isAndroid;
+  final bool _isAndroidX64;
+  final int Function(mk.Player) _playerHandle;
+  final Future<String> Function(mk.Player, String) _readPropertyAsync;
+  final Future<void> Function(mk.Player, String, String) _writePropertyAsync;
+  final String Function(mk.Player, String) _readProperty;
+  final void Function(mk.Player, String, String) _writeProperty;
 
   final ValueNotifier<mkv.VideoController?> _controller = ValueNotifier(null);
   final ValueNotifier<bool> _frameReady = ValueNotifier(false);
@@ -662,7 +697,7 @@ final class MediaKitVideoOutput
     // it while presentation is still gated by the current source's readiness.
     await _viewportChannel
         .invokeMethod<void>('VideoOutputManager.SetSurfaceSize', {
-          'handle': player.nativeHandle.toString(),
+          'handle': _playerHandle(player).toString(),
           'width': dimensions.width.toString(),
           'height': dimensions.height.toString(),
         })
@@ -673,12 +708,13 @@ final class MediaKitVideoOutput
         !identical(_player, player)) {
       return;
     }
-    player.setProperty(
+    _writeProperty(
+      player,
       'android-surface-size',
       '${dimensions.width}x${dimensions.height}',
     );
     if (viewport &&
-        player.getProperty('android-surface-size') !=
+        _readProperty(player, 'android-surface-size') !=
             '${dimensions.width}x${dimensions.height}') {
       throw StateError(
         'The native backend rejected the Android viewport size.',
@@ -763,10 +799,11 @@ final class MediaKitVideoOutput
         mkv.VideoController(
           player,
           configuration: videoDecoderConfiguration(
-            isAndroid: Platform.isAndroid,
+            isAndroid: _isAndroid,
             decoding: decoding,
             androidOutput: androidOutput,
             usesDolbyVisionRenderer: () => _androidGpuNext,
+            isAndroidX64: _isAndroidX64,
           ),
         );
     WidgetsBinding.instance.ensureVisualUpdate();
@@ -775,27 +812,43 @@ final class MediaKitVideoOutput
       requestBackgroundPlaybackFrame();
     }
     await controller.platform.future;
-    if (_disposed ||
-        revision != _bindingRevision ||
-        !identical(_player, player)) {
+    bool isCurrent() =>
+        !_disposed &&
+        revision == _bindingRevision &&
+        identical(_player, player);
+    if (!isCurrent()) {
       return;
     }
-    if (Platform.isAndroid) {
+    if (_isAndroid) {
       await _viewportChannel.invokeMethod<void>('BiliSail.BeginFrames', {
-        'handle': player.nativeHandle.toString(),
+        'handle': _playerHandle(player).toString(),
         'generation': generation.toString(),
       });
+      if (!isCurrent()) {
+        return;
+      }
       // Idle VO dimensions must not size a newly loaded source.
-      await player.setPropertyAsync('force-window', 'no');
-      if (await player.getPropertyAsync('force-window') != 'no') {
+      await _writePropertyAsync(player, 'force-window', 'no');
+      if (await _readPropertyAsync(player, 'force-window') != 'no') {
         throw StateError(
           'The native backend rejected idle video output policy.',
         );
       }
-      if (_disposed ||
-          revision != _bindingRevision ||
-          !identical(_player, player)) {
+      if (!isCurrent()) {
         return;
+      }
+      if (_isAndroidX64) {
+        // Override media_kit's gpu-api=vulkan,opengl BEFORE SetSurfaceSize
+        // emits wid and initializes vo=gpu-next, keeping producer and Flutter's
+        // Skia OpenGL SurfaceTexture on the same Mesa EGL/GLES stack.
+        await configureAndroidX64GpuContext(
+          read: (key) => _readPropertyAsync(player, key),
+          write: (key, value) => _writePropertyAsync(player, key, value),
+          isCurrent: isCurrent,
+        );
+        if (!isCurrent()) {
+          return;
+        }
       }
       // Size SurfaceTexture before the SDK attaches it to the decoder. Track
       // discovery is too late for the GPU's initial buffer while paused.
@@ -819,9 +872,7 @@ final class MediaKitVideoOutput
         VideoDimensions(width, height),
         revision,
       );
-      if (_disposed ||
-          revision != _bindingRevision ||
-          !identical(_player, player)) {
+      if (!isCurrent()) {
         return;
       }
     }
