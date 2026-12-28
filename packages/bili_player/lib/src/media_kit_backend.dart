@@ -550,6 +550,18 @@ final class MediaKitBackend
     );
     final audioOnly = source is ProgressiveSource && source.isAudioOnly;
     if (!audioOnly) {
+      // Configure fast gpu-next and FFmpeg decoder options BEFORE bindPlayer
+      // sizes the Android surface and opens vo=gpu-next.
+      if (Platform.isAndroid && Abi.current() == Abi.androidX64) {
+        await configureAndroidX64FastRender(
+          write: player.setPropertyAsync,
+          isCurrent: () =>
+              generation == _generation &&
+              !_disposed &&
+              identical(_player, player),
+          timeout: _remaining(watch, openBudget),
+        );
+      }
       await waitForNativeSignal(
         signal: _videoOutput.bindPlayer(
           player,
@@ -561,16 +573,6 @@ final class MediaKitBackend
         changes: [_generationChanges.stream],
         timeout: _remaining(watch, openBudget),
       );
-      if (Platform.isAndroid && Abi.current() == Abi.androidX64) {
-        await configureAndroidX64FastRender(
-          write: player.setPropertyAsync,
-          isCurrent: () =>
-              generation == _generation &&
-              !_disposed &&
-              identical(_player, player),
-          timeout: _remaining(watch, openBudget),
-        );
-      }
     }
     if (experimentalVideoFrameQueue && source is DashPairSource) {
       await configureNativeVideoFrameQueue(

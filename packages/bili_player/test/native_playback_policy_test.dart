@@ -217,6 +217,32 @@ void main() {
     expect(reads, ['curl-enabled']);
   });
 
+  test('Android x86_64 uses audio sync and OpenSL ES auto audio driver', () async {
+    final writes = <String, String>{};
+    await configureNativePlaybackPolicy(
+      isAndroid: true,
+      isMacOS: false,
+      isAndroidX64: true,
+      write: (key, value) async => writes[key] = value,
+      read: (key) async => key == 'curl-enabled' ? 'no' : writes[key] ?? '',
+      isCurrent: () => true,
+      timeout: const Duration(seconds: 2),
+    );
+    expect(writes['video-sync'], 'audio');
+    expect(writes['autosync'], '0');
+    expect(writes['ao'], 'opensles,aaudio,audiotrack');
+
+    final applied = <String, String>{'ao': 'audiotrack,aaudio,opensles'};
+    await applyAndroidAudioOutput(
+      defaultAndroidAudioOutput,
+      isAndroidX64: true,
+      read: (key) => applied[key] ?? '',
+      write: (key, value) => applied[key] = value,
+      reload: () async {},
+    );
+    expect(applied['ao'], 'opensles,aaudio,audiotrack');
+  });
+
   test('Android x86_64 fast-render configuration writes all gpu-next and lavc options', () async {
     final written = <String, String>{};
     await configureAndroidX64FastRender(
@@ -227,7 +253,7 @@ void main() {
     expect(written, androidX64FastRenderProperties);
     expect(written['scale'], 'bilinear');
     expect(written['vd-lavc-fast'], 'yes');
-    expect(written['vd-lavc-threads'], '4');
+    expect(written['vd-lavc-threads'], '8');
     expect(written['framedrop'], 'decoder+vo');
   });
 }

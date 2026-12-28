@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ffi' show Abi;
 
 import '../android_audio_output.dart';
 import 'native_readiness.dart';
@@ -42,6 +43,20 @@ final class MobileAudioRoute {
   }
 }
 
+/// Resolve the Android mpv audio driver string. On Android x86_64 vehicle
+/// builds (e.g. E371), mpv's audiotrack AO busy-spins (~60% CPU) and starves
+/// the audio queue; prefer OpenSL ES when Auto is selected.
+String resolveAndroidAudioDriverValue(
+  AndroidAudioDriver driver, {
+  bool? isAndroidX64,
+}) {
+  final x64 = isAndroidX64 ?? Abi.current() == Abi.androidX64;
+  if (x64 && driver == AndroidAudioDriver.auto) {
+    return 'opensles,aaudio,audiotrack';
+  }
+  return driver.mpvValue;
+}
+
 /// The ao option itself reloads mpv's output. A mode-only change needs an
 /// explicit reload only when the active output's mode changes.
 Future<void> applyAndroidAudioOutput(
@@ -49,6 +64,7 @@ Future<void> applyAndroidAudioOutput(
   required String Function(String) read,
   required void Function(String, String) write,
   required Future<void> Function() reload,
+  bool? isAndroidX64,
 }) async {
   final activeDriver = read('current-ao');
   final modes = {
@@ -64,8 +80,12 @@ Future<void> applyAndroidAudioOutput(
     write(property, entry.value);
     activeModeChanged |= activeDriver == entry.key;
   }
-  if (read('ao') != output.driver.mpvValue) {
-    write('ao', output.driver.mpvValue);
+  final targetAo = resolveAndroidAudioDriverValue(
+    output.driver,
+    isAndroidX64: isAndroidX64,
+  );
+  if (read('ao') != targetAo) {
+    write('ao', targetAo);
   } else if (activeModeChanged) {
     await reload();
   }
@@ -81,7 +101,10 @@ Future<void> configureNativePlaybackPolicy({
   required bool Function() isCurrent,
   required Duration timeout,
   int? experimentalAutosync,
+  bool? isAndroidX64,
 }) async {
+  final x64Android =
+      isAndroid && (isAndroidX64 ?? Abi.current() == Abi.androidX64);
   final watch = Stopwatch()..start();
   Duration remaining() {
     if (!isCurrent()) throw const SourceSuperseded();
@@ -105,9 +128,17 @@ Future<void> configureNativePlaybackPolicy({
     // EOF. Bound that loop too, so lavf can reconnect from the received offset
     // instead of leaving an empty demuxer cache paused indefinitely.
     'stream-lavf-o': _lavfTimeout,
-    'video-sync': 'display-resample',
-    'autosync': '${experimentalAutosync ?? (isAndroid ? 30 : 0)}',
-    if (isAndroid) 'ao': defaultAndroidAudioOutput.driver.mpvValue,
+    // Android x86_64 uses ImageReader SurfaceProducer without hardware vsync
+    // pacing; display-resample chases a synthetic clock and triggers avDesync
+    // and frame drops. Keep audio sync like v1.2.4+5 on Android x86_64.
+    'video-sync': x64Android ? 'audio' : 'display-resample',
+    'autosync':
+        '${experimentalAutosync ?? (isAndroid && !x64Android ? 30 : 0)}',
+    if (isAndroid)
+      'ao': resolveAndroidAudioDriverValue(
+        defaultAndroidAudioOutput.driver,
+        isAndroidX64: x64Android,
+      ),
     // CoreAudio can reject 48 kHz planar float when setting the channel layout.
     // mpv applies this option only to decoded PCM, including fallback from JOC.
     if (isMacOS) 'audio-format': 'float',
@@ -144,7 +175,7 @@ const androidX64FastRenderProperties = <String, String>{
   'allow-delayed-peak-detect': 'no',
   'fbo-format': 'rgba8',
   'vd-lavc-fast': 'yes',
-  'vd-lavc-threads': '4',
+  'vd-lavc-threads': '8',
   'framedrop': 'decoder+vo',
 };
 

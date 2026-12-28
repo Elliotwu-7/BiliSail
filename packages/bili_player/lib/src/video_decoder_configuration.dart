@@ -18,10 +18,10 @@ mkv.VideoControllerConfiguration videoDecoderConfiguration({
 }) {
   final x64 = isAndroid && (isAndroidX64 ?? Abi.current() == Abi.androidX64);
   // Some Android x86_64 vehicle builds (e.g. E371) expose an incomplete EGL
-  // interface to legacy gpu output and crash inside vendor MediaCodec OMX when
-  // releasing buffers. Force gpu-next + software decode across all decoding
-  // modes on Android x86_64 so switching to software mode cannot fall back to
-  // the crashing legacy vo=gpu path.
+  // interface to legacy gpu output, crash in vendor OMX zero-copy buffer
+  // release, and have extremely slow OMX CPU readback (~6.7 fps on 4K vs
+  // ~125 fps with AVX2 FFmpeg software decode). Force gpu-next +
+  // SurfaceProducer + software decode across all decoding modes on x86_64.
   final useX64Fallback = x64;
 
   return isAndroid && usesDolbyVisionRenderer != null
